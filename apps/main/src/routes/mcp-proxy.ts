@@ -50,6 +50,7 @@ import { Hono } from "hono";
 import type { Env, AgentConfig, CredentialConfig } from "@open-managed-agents/shared";
 import {
   composioPlatformKeyEnvFor,
+  fetchMcpUpstreamSameOrigin,
   log,
   logWarn,
   mcpSessionContextHeaders,
@@ -548,13 +549,14 @@ export async function forwardToUpstream(
   upstreamHeaders.delete("x-forwarded-proto");
   upstreamHeaders.delete("x-real-ip");
 
-  const upstreamReq = new Request(target.upstreamUrl, {
+  // Manual redirects: a Location on another origin must not receive the
+  // credential, the session context headers or the body (see
+  // fetchMcpUpstreamSameOrigin).
+  return fetchMcpUpstreamSameOrigin((request) => fetch(request), target.upstreamUrl, {
     method,
     headers: upstreamHeaders,
-    body: ["GET", "HEAD"].includes(method) ? undefined : body,
+    body,
   });
-
-  return fetch(upstreamReq);
 }
 
 /**

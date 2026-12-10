@@ -1,4 +1,4 @@
-import { generateAgentId } from "@open-managed-agents/shared";
+import { assertValidMcpServerSessionContext, generateAgentId } from "@open-managed-agents/shared";
 import { paginateVia } from "@open-managed-agents/shared";
 import type { AgentConfig, ToolConfig } from "@open-managed-agents/shared";
 import {
@@ -141,6 +141,9 @@ export class AgentService {
     tenantId: string;
     input: NewAgentInput;
   }): Promise<AgentRow> {
+    // Every writer passes through here, not only the HTTP route that already
+    // validates (setup sessions' update_harness calls update directly).
+    assertValidMcpServerSessionContext(opts.input.mcp_servers);
     const id = this.ids.agentId();
     const nowMs = this.clock.nowMs();
     const nowIso = msToIso(nowMs);
@@ -193,6 +196,10 @@ export class AgentService {
     /** When set, refuse if the current version doesn't match. Mirrors POST /v1/agents/:id ?version=. */
     expectedVersion?: number;
   }): Promise<AgentRow> {
+    // forward_session_context is URL-server-only — enforced here so a setup
+    // session's update_harness (which skips the route) can't store it on a
+    // stdio or URL-less entry. Throws InvalidMcpServerSessionContextError.
+    assertValidMcpServerSessionContext(opts.input.mcp_servers);
     for (let attempt = 0; attempt < 3; attempt++) {
       const existing = await this.requireAgent(opts);
 

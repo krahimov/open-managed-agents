@@ -60,7 +60,7 @@ import {
   type SessionEvent,
 } from "@open-managed-agents/api-types";
 import type { AgentConfig } from "@open-managed-agents/shared";
-import { generateId, mcpServerMayAsk, mcpSessionContextHeaders } from "@open-managed-agents/shared";
+import { generateId, mcpServerMayAsk } from "@open-managed-agents/shared";
 import type { HarnessPatch, McpTarget } from "./claude-agent-sdk-harness.js";
 import { startMcpHttpBridge, type BridgeTool, type McpHttpBridge } from "./mcp-http-bridge.js";
 import { codexComputerTools, computerCodexEnv, COMPUTER_CODEX_FEATURES } from "./codex-computer-tools.js";
@@ -331,9 +331,10 @@ export class CodexSdkHarness {
         };
         out[server.name] = {
           url: target.upstreamUrl,
-          // Opt-in session identity (forward_session_context), then auth.
+          // Opt-in session identity, exactly as the resolver decided it for
+          // this URL (see McpTarget.sessionContextHeaders), then auth.
           http_headers: {
-            ...mcpSessionContextHeaders(server, { sessionId, agentId: ctx.agent.id, tenantId }),
+            ...(target.sessionContextHeaders ?? {}),
             [auth.name]: auth.value,
           },
         };

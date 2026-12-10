@@ -1,4 +1,5 @@
 import {
+  fetchMcpUpstreamSameOrigin,
   isComposioMcpUrl,
   isGenericComposioMcpUrl,
   normalizeMcpServerUrl,
@@ -274,11 +275,14 @@ export async function forwardNodeMcpRequest(
   upstreamHeaders.delete("x-forwarded-proto");
   upstreamHeaders.delete("x-real-ip");
 
-  return fetcher(new Request(buildNodeMcpForwardUrl(target, incomingUrl), {
+  // Manual redirects: a Location on another origin must not receive the
+  // credential, the session context headers or the body (see
+  // fetchMcpUpstreamSameOrigin).
+  return fetchMcpUpstreamSameOrigin((request) => fetcher(request), buildNodeMcpForwardUrl(target, incomingUrl), {
     method,
     headers: upstreamHeaders,
-    body: ["GET", "HEAD"].includes(method) ? undefined : body,
-  }));
+    body,
+  });
 }
 
 function normalizePath(pathname: string): string {

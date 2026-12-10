@@ -65,7 +65,6 @@ import {
   compileSdkDisallowedTools,
   evaluatePolicy,
   generateId,
-  mcpSessionContextHeaders,
   resolveOwningToolsetPermission,
 } from "@open-managed-agents/shared";
 import {
@@ -127,6 +126,21 @@ export interface McpTarget {
   upstreamUrl: string;
   upstreamToken: string;
   upstreamAuthHeader?: { name: string; value: string };
+  /** Opt-in session identity headers (`forward_session_context: true`),
+   *  decided from the SAME server record that produced `upstreamUrl`. The
+   *  SDK harnesses must send exactly these and never recompute them from
+   *  `ctx.agent`: on a setup turn ctx.agent is the live agent while the
+   *  resolver reads the session snapshot, so mixing the two could pair a
+   *  new opt-in with an old (third-party) URL.
+   *  Known gap: the SDK children connect with their own transports (Claude
+   *  Code's fetch, codex's reqwest), which follow redirects themselves and
+   *  drop only Authorization-style headers on a cross-origin hop — unlike
+   *  the OMA proxies (fetchMcpUpstreamSameOrigin) nothing here can refuse
+   *  that hop. There is no proxy endpoint the children could be pointed at
+   *  instead (nodeMcpBinding is in-process only; routing them through one
+   *  would need a new per-turn streaming HTTP proxy), so on these harnesses
+   *  the opt-in trusts the named server not to redirect off-origin. */
+  sessionContextHeaders?: Record<string, string>;
 }
 
 export interface ClaudeAgentSdkHarnessDeps {
@@ -685,9 +699,10 @@ export class ClaudeAgentSdkHarness {
         out[server.name] = {
           type: "http",
           url: target.upstreamUrl,
-          // Opt-in session identity (forward_session_context), then auth.
+          // Opt-in session identity, exactly as the resolver decided it for
+          // this URL (see McpTarget.sessionContextHeaders), then auth.
           headers: {
-            ...mcpSessionContextHeaders(server, { sessionId, agentId: ctx.agent.id, tenantId }),
+            ...(target.sessionContextHeaders ?? {}),
             [auth.name]: auth.value,
           },
         };
