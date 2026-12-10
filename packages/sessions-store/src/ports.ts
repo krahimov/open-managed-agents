@@ -50,6 +50,9 @@ export interface SessionUpdateFields {
    */
   metadata?: Record<string, unknown> | null;
   agentSnapshot?: AgentConfig | null;
+  /** Moves the session to another environment; set together with
+   *  `environmentSnapshot` (the runtime builds its sandbox from the snapshot). */
+  environmentId?: string;
   environmentSnapshot?: EnvironmentConfig | null;
   /** Full replacement of the session's vault list (null clears). */
   vaultIds?: string[] | null;

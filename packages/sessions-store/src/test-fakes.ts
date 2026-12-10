@@ -195,6 +195,7 @@ export class InMemorySessionRepo implements SessionRepo {
     if (update.status !== undefined) row.status = update.status;
     if (update.metadata !== undefined) row.metadata = update.metadata;
     if (update.agentSnapshot !== undefined) row.agent_snapshot = update.agentSnapshot;
+    if (update.environmentId !== undefined) row.environment_id = update.environmentId;
     if (update.environmentSnapshot !== undefined) row.environment_snapshot = update.environmentSnapshot;
     if (update.vaultIds !== undefined) row.vault_ids = update.vaultIds;
     row.updated_at = update.updatedAt;

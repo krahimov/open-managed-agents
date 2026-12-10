@@ -119,6 +119,12 @@ export interface SessionRouter {
    *  sandbox.destroy + clear registry entry. */
   destroy(sessionId: string): Promise<void>;
 
+  /** Drop the session's realized sandbox WITHOUT closing its event
+   *  streams, so the next turn builds a fresh one from the session's
+   *  current environment (after POST /v1/sessions/:id moved it). Runtimes
+   *  without it pick the new environment up whenever they next rebuild. */
+  releaseSandbox?(sessionId: string): Promise<void>;
+
   /** Refresh live session resources after POST/PUT /resources. Runtime
    *  implementations may no-op when the sandbox is not realized. */
   refreshResources?(sessionId: string): Promise<void>;

@@ -814,16 +814,60 @@ export function buildSessionRoutes(deps: SessionRoutesDeps) {
     const body = await c.req.json<{
       title?: string;
       metadata?: Record<string, unknown>;
+      /** Move an idle session to another environment (see below). */
+      environment_id?: string;
     }>();
     const overrideError = invalidSessionModelOverride(body.metadata);
     if (overrideError) return c.json({ error: overrideError }, 400);
+    const t = c.var.tenant_id;
+    const id = c.req.param("id");
+
+    // Moving a session: the next turn runs in the new environment's sandbox
+    // (e.g. an existing chat adopting the agent's new computer). Only while
+    // idle, so no turn loses its sandbox mid-flight; the event history and
+    // streams are untouched.
+    let move: { environmentId: string; environmentSnapshot: EnvironmentConfig } | null = null;
+    if (body.environment_id !== undefined) {
+      if (typeof body.environment_id !== "string" || !body.environment_id.trim()) {
+        return c.json({ error: "environment_id must be a non-empty string" }, 400);
+      }
+      const sess = await services.sessions.get({ tenantId: t, sessionId: id });
+      if (!sess) return c.json({ error: "Session not found" }, 404);
+      const row = sess as unknown as {
+        environment_id?: string | null;
+        status?: string;
+        archived_at?: string | null;
+        terminated_at?: string | null;
+      };
+      if (row.environment_id !== body.environment_id) {
+        if (row.archived_at || row.terminated_at || row.status === "terminated") {
+          return c.json({ error: "Session is closed and cannot change environment" }, 409);
+        }
+        if (row.status === "running" || row.status === "rescheduling") {
+          return c.json(
+            { error: "Session is busy. Move it to another environment once it is idle.", code: "session_busy" },
+            409,
+          );
+        }
+        const snapshot = deps.loadEnvironment
+          ? await deps.loadEnvironment({ tenantId: t, environmentId: body.environment_id })
+          : null;
+        if (!snapshot) return c.json({ error: "Environment not found" }, 404);
+        move = { environmentId: body.environment_id, environmentSnapshot: snapshot };
+      }
+    }
     try {
       const updated = await services.sessions.update({
-        tenantId: c.var.tenant_id,
-        sessionId: c.req.param("id"),
+        tenantId: t,
+        sessionId: id,
         title: body.title,
         metadata: body.metadata,
+        ...(move ?? {}),
       });
+      if (move) {
+        const router = resolveRouter(deps.router, c);
+        await router.releaseSandbox?.(id).catch(() => undefined);
+      }
       return c.json(toApiSession(updated as never));
     } catch (err) {
       return mapSessionError(c, err);

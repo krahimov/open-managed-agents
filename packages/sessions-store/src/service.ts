@@ -167,6 +167,8 @@ export class SessionService {
     metadata?: Record<string, unknown>;
     status?: SessionStatus;
     agentSnapshot?: AgentConfig;
+    /** Moves the session to another environment (pass its snapshot too). */
+    environmentId?: string;
     environmentSnapshot?: EnvironmentConfig;
     /** Replaces the session's vault list (credentials its MCP servers use). */
     vaultIds?: string[];
@@ -176,6 +178,7 @@ export class SessionService {
     if (opts.title !== undefined) update.title = opts.title;
     if (opts.status !== undefined) update.status = opts.status;
     if (opts.agentSnapshot !== undefined) update.agentSnapshot = opts.agentSnapshot;
+    if (opts.environmentId !== undefined) update.environmentId = opts.environmentId;
     if (opts.environmentSnapshot !== undefined) update.environmentSnapshot = opts.environmentSnapshot;
     if (opts.vaultIds !== undefined) update.vaultIds = opts.vaultIds;
     if (opts.metadata !== undefined) {

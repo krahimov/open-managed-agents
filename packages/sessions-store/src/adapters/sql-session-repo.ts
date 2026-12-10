@@ -233,6 +233,7 @@ export class SqlSessionRepo implements SessionRepo {
     if (update.vaultIds !== undefined) {
       set.vault_ids = update.vaultIds !== null ? JSON.stringify(update.vaultIds) : null;
     }
+    if (update.environmentId !== undefined) set.environment_id = update.environmentId;
     if (update.environmentSnapshot !== undefined) {
       set.environment_snapshot =
         update.environmentSnapshot !== null
