@@ -230,6 +230,24 @@ describe("SessionService — update", () => {
     expect(updated.metadata).toEqual({ stays: true });
   });
 
+  it("replaces vault_ids only when given", async () => {
+    const { service } = createInMemorySessionService();
+    const { session } = await service.create({
+      tenantId: TENANT,
+      agentId: AGENT,
+      environmentId: ENV_ID,
+      vaultIds: ["vlt_a"],
+    });
+    const titled = await service.update({ tenantId: TENANT, sessionId: session.id, title: "t" });
+    expect(titled.vault_ids).toEqual(["vlt_a"]);
+    const updated = await service.update({
+      tenantId: TENANT,
+      sessionId: session.id,
+      vaultIds: ["vlt_a", "vlt_b"],
+    });
+    expect(updated.vault_ids).toEqual(["vlt_a", "vlt_b"]);
+  });
+
   it("throws SessionNotFoundError for missing id", async () => {
     const { service } = createInMemorySessionService();
     await expect(

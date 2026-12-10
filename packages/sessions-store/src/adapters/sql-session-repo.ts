@@ -224,6 +224,9 @@ export class SqlSessionRepo implements SessionRepo {
       set.agent_snapshot =
         update.agentSnapshot !== null ? JSON.stringify(update.agentSnapshot) : null;
     }
+    if (update.vaultIds !== undefined) {
+      set.vault_ids = update.vaultIds !== null ? JSON.stringify(update.vaultIds) : null;
+    }
     if (update.environmentSnapshot !== undefined) {
       set.environment_snapshot =
         update.environmentSnapshot !== null

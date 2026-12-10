@@ -165,6 +165,8 @@ export class SessionService {
     status?: SessionStatus;
     agentSnapshot?: AgentConfig;
     environmentSnapshot?: EnvironmentConfig;
+    /** Replaces the session's vault list (credentials its MCP servers use). */
+    vaultIds?: string[];
   }): Promise<SessionRow> {
     const existing = await this.requireSession(opts);
     const update: SessionUpdateFields = { updatedAt: this.clock.nowMs() };
@@ -172,6 +174,7 @@ export class SessionService {
     if (opts.status !== undefined) update.status = opts.status;
     if (opts.agentSnapshot !== undefined) update.agentSnapshot = opts.agentSnapshot;
     if (opts.environmentSnapshot !== undefined) update.environmentSnapshot = opts.environmentSnapshot;
+    if (opts.vaultIds !== undefined) update.vaultIds = opts.vaultIds;
     if (opts.metadata !== undefined) {
       update.metadata = mergeMetadata(existing.metadata, opts.metadata);
     }

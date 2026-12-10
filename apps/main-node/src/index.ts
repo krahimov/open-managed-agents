@@ -116,6 +116,7 @@ import {
   attachGrantToAgent,
   describeSetupAccessStatus,
 } from "./lib/setup-harness.js";
+import { refreshSessionsAfterGraft } from "./lib/session-graft-refresh.js";
 import { ALL_TOOLS, buildTools, getEnabledTools } from "@open-managed-agents/agent/harness/tools";
 import { resolveModel, type ApiCompat } from "@open-managed-agents/agent/harness/provider";
 import { composeSystemPrompt } from "@open-managed-agents/agent/harness/platform-guidance";
@@ -2176,12 +2177,31 @@ composioGraftRoutes.post("/:id/composio/graft", async (c) => {
     agentId: agent.id,
     input: { mcp_servers: servers, metadata },
   });
+  // Sessions freeze the agent at creation: without this the chat that asked
+  // for access kept running with no Composio tools while new sessions had
+  // them. Merge the same wiring into this session and the agent's other open
+  // ones so their next turn sees the toolkit.
+  const refreshedSessions = await refreshSessionsAfterGraft(
+    sessionsService,
+    {
+      tenantId,
+      agentId: agent.id,
+      sessionId,
+      server: { name: "composio", type: "url", url: COMPOSIO_TOOL_ROUTER_URL },
+      isComposioServer: (s) => typeof s?.url === "string" && s.url.includes("composio.dev/tool_router"),
+      vaultId,
+      toolkits: allToolkits,
+    },
+    (sid, err) =>
+      logger.warn({ err, op: "composio.graft_session_refresh_failed", session_id: sid }, "graft: session snapshot refresh failed"),
+  );
   return c.json({
     ok: true,
     attached_server: !hasComposio,
     credential_created: credentialCreated,
     toolkits: allToolkits,
     connected_accounts: connectedAccounts,
+    refreshed_sessions: refreshedSessions,
   });
 });
 

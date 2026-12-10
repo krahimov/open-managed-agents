@@ -51,6 +51,8 @@ export interface SessionUpdateFields {
   metadata?: Record<string, unknown> | null;
   agentSnapshot?: AgentConfig | null;
   environmentSnapshot?: EnvironmentConfig | null;
+  /** Full replacement of the session's vault list (null clears). */
+  vaultIds?: string[] | null;
   updatedAt: number;
 }
 

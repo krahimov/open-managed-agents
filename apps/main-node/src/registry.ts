@@ -677,10 +677,6 @@ export class SessionRegistry {
         };
       }
 
-      // Per-machine cache for the session's frozen agent snapshot —
-      // loadAgent runs every turn; the snapshot never changes.
-      let agentSnapshot: AgentConfig | null | undefined;
-
       // Per-session model / reasoning override (`session.metadata.model`
       // + `session.metadata.reasoning_level`, written by the console
       // composer picker) beats the agent's configured values for THIS
@@ -732,12 +728,6 @@ export class SessionRegistry {
             const live = await this.deps.agentsService.get({ tenantId, agentId });
             if (live) return applySessionReasoningOverride(live);
           }
-          if (
-            sessionRuntime.agentSnapshot &&
-            (!sessionRuntime.agentSnapshot.id || sessionRuntime.agentSnapshot.id === agentId)
-          ) {
-            return applySessionReasoningOverride(sessionRuntime.agentSnapshot);
-          }
           // Prefer the session's frozen agent snapshot (CF SessionDO
           // parity). The snapshot carries per-session enrichments the live
           // row never sees: the Slack signal-protocol prompt the install
@@ -746,24 +736,15 @@ export class SessionRegistry {
           // and console-injected per-session mcp_servers. Snapshot use is
           // safe again now that model-card lookups thread tenantId
           // explicitly instead of reading it off the agent object.
-          if (agentSnapshot === undefined) {
-            const row = await this.deps.sql
-              .prepare(
-                `SELECT agent_snapshot FROM sessions WHERE tenant_id = ? AND id = ?`,
-              )
-              .bind(tenantId, sessionId)
-              .first<{ agent_snapshot: string | Record<string, unknown> | null }>();
-            const raw = row?.agent_snapshot ?? null;
-            try {
-              agentSnapshot =
-                raw == null
-                  ? null
-                  : ((typeof raw === "string" ? JSON.parse(raw) : raw) as AgentConfig);
-            } catch {
-              agentSnapshot = null;
-            }
-          }
-          if (agentSnapshot && agentSnapshot.id === agentId) {
+          //
+          // Read it fresh every turn (one PK lookup), never from a copy
+          // taken when this machine was built: the snapshot can be refreshed
+          // in place — a Composio graft attaches newly connected apps to the
+          // agent's OPEN sessions (refreshSessionsAfterGraft) — and a cached
+          // copy hid those tools from a long-lived chat until a restart,
+          // while new sessions already had them.
+          const agentSnapshot = await this.loadAgentSnapshot(sessionId, tenantId);
+          if (agentSnapshot && (!agentSnapshot.id || agentSnapshot.id === agentId)) {
             return applySessionReasoningOverride(agentSnapshot);
           }
           const row = await this.deps.agentsService.get({ tenantId, agentId });
@@ -810,6 +791,17 @@ export class SessionRegistry {
       }
       throw err;
     }
+  }
+
+  private async loadAgentSnapshot(sessionId: string, tenantId: string): Promise<AgentConfig | null> {
+    const row = await this.deps.sql
+      .prepare(`SELECT agent_snapshot FROM sessions WHERE tenant_id = ? AND id = ?`)
+      .bind(tenantId, sessionId)
+      .first<{ agent_snapshot: string | Record<string, unknown> | null }>();
+    const raw = row?.agent_snapshot ?? null;
+    // Postgres JSON columns can come back already parsed.
+    if (raw !== null && typeof raw === "object") return raw as unknown as AgentConfig;
+    return parseAgentSnapshot(raw);
   }
 
   private async loadSessionRuntimeContext(
