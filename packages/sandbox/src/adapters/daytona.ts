@@ -555,7 +555,15 @@ export class DaytonaSandbox implements SandboxExecutor {
     storeId: string;
     readOnly: boolean;
   }): Promise<void> {
-    this.memoryBucketConfig("mountMemoryStore");
+    // An agent's own computer is persistent and belongs to that agent alone,
+    // so without an S3/R2 bucket its memory stores simply live on its disk
+    // (kept across sessions, gone with the computer). A per-session box is
+    // thrown away, so there the bucket stays required.
+    if (this.box.scope !== "agent" || this.opts.memoryBucket) this.memoryBucketConfig("mountMemoryStore");
+    else if (!this.warnedLocalMemory) {
+      this.warnedLocalMemory = true;
+      this.logger.warn(`no S3/R2 bucket configured: memory store ${opts.storeName} is kept on the agent computer's own disk`);
+    }
     await this.withSandboxRecovery("mountMemoryStore", async (sb) => {
       const mountPoint = `/mnt/memory/${opts.storeName}`;
       await this.runSetup(
@@ -597,6 +605,7 @@ export class DaytonaSandbox implements SandboxExecutor {
   // ── helpers ──────────────────────────────────────────────────────────────
 
   private pendingCaUpload: { hostPath: string } | null = null;
+  private warnedLocalMemory = false;
 
   /** Daytona 404s a deleted/archived box with messages like
    *  "not found: sandbox <uuid> not found (it has been deleted)". Keep the
@@ -837,7 +846,9 @@ export class DaytonaSandbox implements SandboxExecutor {
       `mkdir -p ${shellEscape(mount.mountPoint)} && chmod -R u+w ${shellEscape(mount.mountPoint)} 2>/dev/null || true`,
       `prepare memory mount ${mount.storeName}`,
     );
-    await this.syncS3PrefixToDirectory(sb, `${mount.storeId}/`, mount.mountPoint);
+    // Without a bucket (agent computers only, see mountMemoryStore) the
+    // store's files are already on this disk.
+    if (this.opts.memoryBucket) await this.syncS3PrefixToDirectory(sb, `${mount.storeId}/`, mount.mountPoint);
     if (mount.readOnly) {
       await this.runSetup(
         sb,
