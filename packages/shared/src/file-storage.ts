@@ -50,6 +50,19 @@ export const SESSION_OUTPUT_MIME_GUESS: Record<string, string> = {
   zip: "application/zip", tar: "application/x-tar", gz: "application/gzip",
 };
 
+/**
+ * A file path relative to a session's outputs folder: "report.md" or "charts/q3.png". Segments
+ * are non-empty and never "." or ".."; no backslashes, NULs, or a leading slash. This is the
+ * only check outputs adapters need before joining the path under their root.
+ */
+export const SESSION_OUTPUT_MAX_DEPTH = 8;
+export function isSafeSessionOutputPath(path: string): boolean {
+  if (!path || path.length > 1024 || path.includes("\\") || path.includes("\0")) return false;
+  const parts = path.split("/");
+  if (parts.length > SESSION_OUTPUT_MAX_DEPTH) return false;
+  return parts.every((p) => p !== "" && p !== "." && p !== "..");
+}
+
 export function guessSessionOutputMime(filename: string): string {
   const ext = filename.toLowerCase().split(".").pop() || "";
   return SESSION_OUTPUT_MIME_GUESS[ext] || "application/octet-stream";

@@ -19,6 +19,7 @@ import {
   generateFileId,
   generateEventId,
   guessSessionOutputMime,
+  isSafeSessionOutputPath,
   REASONING_LEVELS,
   isReasoningLevel,
   withVaultMcpServers,
@@ -1478,8 +1479,10 @@ export function buildSessionRoutes(deps: SessionRoutesDeps) {
     if (!deps.outputs) return c.json({ error: "outputs not configured" }, 404);
     const services = resolveServices(deps.services, c);
     const id = c.req.param("id");
+    // A path relative to the outputs folder; sub-folders arrive percent-encoded
+    // ("charts%2Fq3.png" → "charts/q3.png") so the route stays one segment.
     const filename = c.req.param("filename");
-    if (filename.includes("..") || filename.includes("/") || filename.includes("\\")) {
+    if (!isSafeSessionOutputPath(filename)) {
       return c.json({ error: "Invalid filename" }, 400);
     }
     const sess = await services.sessions.get({
@@ -1493,7 +1496,7 @@ export function buildSessionRoutes(deps: SessionRoutesDeps) {
       headers: {
         "Content-Type": obj.contentType,
         "Content-Length": String(obj.size),
-        "Content-Disposition": `attachment; filename="${filename}"`,
+        "Content-Disposition": `attachment; filename="${(filename.split("/").pop() ?? filename).replace(/["\r\n]/g, "_")}"`,
       },
     });
   });

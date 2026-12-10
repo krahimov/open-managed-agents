@@ -1,6 +1,6 @@
 import type { OutputsAdapter } from "@open-managed-agents/http-routes";
 import type { SandboxExecutor } from "@open-managed-agents/sandbox";
-import { guessSessionOutputMime } from "@open-managed-agents/shared";
+import { guessSessionOutputMime, isSafeSessionOutputPath } from "@open-managed-agents/shared";
 
 export interface AgentComputerOutputsOptions {
   resolve(tenantId: string, sessionId: string): Promise<{
@@ -146,7 +146,11 @@ export function agentComputerOutputsAdapter(options: AgentComputerOutputsOptions
         .sort((left, right) => left.filename.localeCompare(right.filename));
     },
     async read(tenantId, sessionId, filename) {
-      if (!flatFilename(filename)) return null;
+      // The computer's file script lists and reads the top level only; files in sub-folders
+      // come from the session outputs backend (local folder or S3 mount).
+      if (!flatFilename(filename)) {
+        return isSafeSessionOutputPath(filename) ? options.fallback.read(tenantId, sessionId, filename) : null;
+      }
       const target = await options.resolve(tenantId, sessionId);
       if (!target) return options.fallback.read(tenantId, sessionId, filename);
       const request = { operation: "read", path: target.outputsPath, filename, limit: CHUNK_BYTES };
