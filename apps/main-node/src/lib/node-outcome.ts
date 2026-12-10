@@ -136,8 +136,9 @@ export function createNodeOutcomeRunner(deps: NodeOutcomeRunnerDeps) {
         makeJudgeFn: () => makeJudge(800),
         runHarnessTurn: async (msg: UserMessageEvent) => {
           await writes;
-          await input.runHarnessTurn(msg);
+          const turn = await input.runHarnessTurn(msg);
           events = await readEvents(input);
+          return turn;
         },
       });
     } catch (err) {

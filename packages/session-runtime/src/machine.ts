@@ -146,7 +146,8 @@ export interface SessionMachineDeps {
     abortSignal: AbortSignal;
     appendAndPublish(event: SessionEvent): Promise<SessionEvent>;
     publish(event: SessionEvent): void;
-    runHarnessTurn(msg: UserMessageEvent): Promise<void>;
+    /** Resolves `{ waiting: true }` when the revision turn stopped on the client. */
+    runHarnessTurn(msg: UserMessageEvent): Promise<{ waiting: boolean }>;
   }): Promise<void>;
 
   /** Publish a synthetic event to the hub (e.g. session.error,
@@ -507,6 +508,9 @@ export class SessionStateMachine {
         // turn and drive revision turns until a terminal verdict. Only on
         // end_turn — a turn waiting on the client isn't done yet.
         if (stopReason.type === "end_turn" && this.deps.runOutcome) {
+          // Pending client actions of the last revision turn (a gated tool
+          // call there ends this turn as requires_action, not end_turn).
+          let revisionPending: string[] | null = [];
           await this.deps.runOutcome({
             agent,
             eventLog: log,
@@ -514,11 +518,13 @@ export class SessionStateMachine {
             appendAndPublish: (ev) => this.appendAndPublish(log, ev),
             publish: (ev) => this.deps.publish(ev),
             runHarnessTurn: async (msg) => {
-              await this.runHarnessOnce(agent, tools, msg, controller.signal, log);
+              revisionPending = await this.runHarnessOnce(agent, tools, msg, controller.signal, log);
+              const sr = computeStopReason(await this.readEvents(log, turnFromSeq), revisionPending);
+              return { waiting: sr.type !== "end_turn" };
             },
           });
           if (controller.signal.aborted) throw controller.signal.reason ?? new Error("aborted");
-          stopReason = computeStopReason(await this.readEvents(log, turnFromSeq), []);
+          stopReason = computeStopReason(await this.readEvents(log, turnFromSeq), revisionPending);
         }
       }
     } catch (err) {

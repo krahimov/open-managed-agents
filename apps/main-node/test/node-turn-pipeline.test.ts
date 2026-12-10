@@ -312,4 +312,75 @@ describe("Node turn pipeline", () => {
     expect(events.filter((e) => e.type === "agent.message").map(text)).toEqual(["attempt 1", "attempt 2"]);
     expect(events.at(-1)).toMatchObject({ type: "session.status_idle", stop_reason: { type: "end_turn" } });
   });
+
+  it("a revision turn that hits a gated tool waits for the client, then grading resumes", async () => {
+    const verdicts = [
+      { result: "needs_revision", explanation: "too short" },
+      { result: "satisfied", explanation: "long enough now" },
+    ];
+    let judged = 0;
+    const usage = { inputTokens: { total: 1, noCache: 1, cacheRead: 0, cacheWrite: 0 }, outputTokens: { total: 1, text: 1, reasoning: 0 } };
+    const judge = new MockLanguageModelV3({
+      doGenerate: async () => {
+        judged += 1;
+        return {
+          content: [{ type: "text", text: JSON.stringify(verdicts.shift()) }],
+          finishReason: { unified: "stop", raw: "stop" },
+          usage,
+          warnings: [],
+        };
+      },
+    });
+    const runner = createNodeOutcomeRunner({
+      resolveJudgeModel: async () => ({ model: judge, modelId: "judge" }),
+      loadRubricFile: async () => null,
+      runExec: async () => ({ exit_code: 0, output: "" }),
+    });
+    const p = await setup(
+      async (rt, turn) => {
+        if (turn === 2) {
+          // Revision turn: the bot runs a gated shell command.
+          rt.broadcast({
+            type: "agent.tool_use",
+            id: "toolu_rev",
+            name: "bash",
+            input: { command: "cat poem.md" },
+            evaluated_permission: "ask",
+          } as unknown as SessionEvent);
+          rt.pendingConfirmations.push("toolu_rev");
+          return;
+        }
+        rt.broadcast({ type: "agent.message", content: [{ type: "text", text: `attempt ${turn}` }] } as SessionEvent);
+      },
+      { runOutcome: (input) => runner({ ...input, tenantId: "t", sessionId: SID }) },
+    );
+    await p.router.appendEvent(SID, {
+      type: "user.define_outcome",
+      description: "write a poem",
+      rubric: "at least 6 lines",
+    } as unknown as SessionEvent);
+    await p.router.appendEvent(SID, userMsg("write it"));
+    await until(async () => (await p.log()).some((e) => e.type === "session.status_idle"));
+
+    let events = await p.log();
+    // Graded once; the revision turn stops on the approval instead of being
+    // graded half-done or fed another feedback message.
+    expect(judged).toBe(1);
+    expect(events.filter((e) => e.type === "span.outcome_evaluation_end").map((e) => e.result)).toEqual(["needs_revision"]);
+    expect(events.filter((e) => e.type === "session.error")).toHaveLength(0);
+    expect(events.at(-1)).toMatchObject({
+      type: "session.status_idle",
+      stop_reason: { type: "requires_action", action_type: "tool_confirmation", event_ids: ["toolu_rev"] },
+    });
+
+    await p.router.appendEvent(SID, { type: "user.tool_confirmation", tool_use_id: "toolu_rev", result: "allow" } as unknown as SessionEvent);
+    await until(async () => (await p.log()).filter((e) => e.type === "session.status_idle").length === 2);
+    events = await p.log();
+    expect(events.filter((e) => e.type === "span.outcome_evaluation_end").map((e) => [e.result, e.iteration])).toEqual([
+      ["needs_revision", 0],
+      ["satisfied", 1],
+    ]);
+    expect(events.filter((e) => e.type === "session.error")).toHaveLength(0);
+    expect(events.at(-1)).toMatchObject({ type: "session.status_idle", stop_reason: { type: "end_turn" } });
+  });
 });

@@ -50,7 +50,7 @@ function makeFakeHarness(opts: {
   onHarnessTurn?: (
     msg: any,
     h: FakeHarness,
-  ) => Promise<void> | void;
+  ) => Promise<void | { waiting?: boolean }> | void | { waiting?: boolean };
 }): FakeHarness {
   const ctrl = new AbortController();
   const h: FakeHarness = {
@@ -102,7 +102,7 @@ function makeFakeHarness(opts: {
         }),
       })),
     runHarnessTurn: async (msg) => {
-      if (opts.onHarnessTurn) await opts.onHarnessTurn(msg, h);
+      if (opts.onHarnessTurn) return await opts.onHarnessTurn(msg, h);
     },
   };
   return h;
@@ -424,5 +424,39 @@ describe("runOutcomeSupervisor", () => {
     const report = await runOutcomeSupervisor(h.deps as any);
     expect(report.terminal.result).toBe("failed");
     expect(report.terminal.explanation).toMatch(/rubric file fetch failed/);
+  });
+
+  // A revision turn that stops on a gated tool call (tool confirmation)
+  // must hand control back: no grading of the half-done turn, no further
+  // feedback message (the model would see an unanswered tool_use).
+  it("revision turn waiting on the client hands control back without grading", async () => {
+    let judged = 0;
+    let turns = 0;
+    const h = makeFakeHarness({
+      outcome: {
+        outcome_id: "outc_wait",
+        description: "Write a poem",
+        rubric: { type: "text", content: "At least 6 lines" },
+        max_iterations: 5,
+      },
+      initialEvents: [agentMessage("two lines")],
+      judge: async () => {
+        judged += 1;
+        return { text: JSON.stringify({ result: "needs_revision", explanation: "too short" }) };
+      },
+      onHarnessTurn: () => {
+        turns += 1;
+        return { waiting: true };
+      },
+    });
+    const report = await runOutcomeSupervisor(h.deps as any);
+    expect(report.waiting).toBe(true);
+    expect(report.terminal.result).toBe("needs_revision");
+    expect(judged).toBe(1);
+    expect(turns).toBe(1);
+    const feedback = h.events.filter((e: any) => e.type === "user.message");
+    expect(feedback).toHaveLength(1);
+    const ends = h.events.filter((e: any) => e.type === "span.outcome_evaluation_end");
+    expect(ends.map((e: any) => e.result)).toEqual(["needs_revision"]);
   });
 });

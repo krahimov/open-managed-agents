@@ -107,8 +107,12 @@ export interface OutcomeSupervisorDeps {
   makeJudgeFn: () => JudgeFn;
   /** Optional model identifier used for the verifier id (logs / metadata). */
   judgeModelId?: string;
-  /** Run another harness turn after a needs_revision verdict. */
-  runHarnessTurn: (msg: UserMessageEvent) => Promise<void>;
+  /** Run another harness turn after a needs_revision verdict. Resolve
+   *  `{ waiting: true }` when that turn stopped on the client (a gated tool
+   *  call awaiting confirmation, a custom tool result): the supervisor then
+   *  hands control back without grading, and the caller re-enters it when
+   *  the client's answer finishes the turn. */
+  runHarnessTurn: (msg: UserMessageEvent) => Promise<void | { waiting?: boolean }>;
   /** Persist a delta back to SessionState. Caller decides what to merge. */
   persistState: (delta: {
     outcome?: ActiveOutcomeState | null;
@@ -130,7 +134,10 @@ const TERMINAL_RESULTS = new Set([
 
 export interface OutcomeSupervisorReport {
   iterations: OutcomeEvaluationRecord[];
+  /** The terminal verdict; when `waiting`, the last (needs_revision) one. */
   terminal: OutcomeEvaluationRecord;
+  /** A revision turn is waiting on the client; no terminal verdict yet. */
+  waiting?: boolean;
 }
 
 /**
@@ -293,7 +300,15 @@ export async function runOutcomeSupervisor(
     deps.appendAndBroadcast(feedbackMsg);
 
     try {
-      await deps.runHarnessTurn(feedbackMsg);
+      const turn = await deps.runHarnessTurn(feedbackMsg);
+      if (turn && turn.waiting) {
+        // The revision turn stopped on a gated tool call. Grading now would
+        // judge a half-done turn, and a further revision message would reach
+        // the model with an unanswered tool_use (the harness then fails).
+        // Stop here; the turn that carries the client's answer re-enters the
+        // supervisor at the next iteration (derived from the event log).
+        return { iterations: evaluations, terminal: record, waiting: true };
+      }
     } catch (err) {
       // Harness crash mid-revision. Emit a `failed` end span so callers
       // see a terminal outcome; surface the underlying error in
