@@ -86,6 +86,12 @@ export interface AgentConfig {
      *  in that case the URL is derived from the spawned process's localhost port. */
     url?: string;
     authorization_token?: string;
+    /** URL servers only, opt-in: send the calling session's identity
+     *  upstream as `X-OMA-Session-Id`, `X-OMA-Agent-Id` and
+     *  `X-OMA-Tenant-Id` on every MCP request, so a first-party server can
+     *  key state per session without the model passing ids. Off by default;
+     *  the values are identifiers, never credentials. */
+    forward_session_context?: boolean;
     /** Spawn this MCP server in the sandbox container. The process binds to
      *  127.0.0.1:port using its built-in SSE transport, and OMA routes the
      *  existing HTTP-based MCP tool wiring at it. Lets us host stdio-only

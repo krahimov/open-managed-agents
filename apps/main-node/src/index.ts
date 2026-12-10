@@ -87,7 +87,7 @@ import { toFileRecord } from "@open-managed-agents/files-store";
 import { SqlEventLog } from "@open-managed-agents/event-log/sql";
 import { sessionErrorAlreadyEmitted } from "@open-managed-agents/session-runtime";
 import type { AgentConfig, CredentialConfig, EnvironmentConfig, SessionEvent, Trajectory } from "@open-managed-agents/shared";
-import { generateEventId, extractTextFromContent, extractTraceFacts, composioPlatformKeyEnvFor, isComposioMcpUrl, normalizeMcpServerUrl, vaultMcpServersMayAdd, withVaultMcpServers } from "@open-managed-agents/shared";
+import { generateEventId, extractTextFromContent, extractTraceFacts, composioPlatformKeyEnvFor, isComposioMcpUrl, mcpSessionContextHeaders, normalizeMcpServerUrl, vaultMcpServersMayAdd, withVaultMcpServers } from "@open-managed-agents/shared";
 import type { TraceFacts, VaultMcpCredentialGroups } from "@open-managed-agents/shared";
 import { DefaultHarness } from "@open-managed-agents/agent/harness/default-loop";
 import { CodexSdkHarness } from "./lib/codex-sdk-harness.js";
@@ -1194,6 +1194,12 @@ const sessionRegistry: SessionRegistry = new SessionRegistry({
       findSkills: (tenantId, query) => findSkillsForTenant(tenantId, query),
       requestSkill: (tenantId, agentId, sessionId, a) =>
         postSkillRequest(tenantId, agentId, sessionId, a),
+      // Self-wakeups on the in-process oma_platform server — same durable
+      // session_wakeups store as the DefaultHarness and codex-sdk paths.
+      scheduleWakeup: (tenantId, sessionId, agentId, a) =>
+        sessionWakeups.schedule({ tenantId, sessionId, agentId, ...a }),
+      cancelWakeup: (sessionId, id) => sessionWakeups.cancel(sessionId, id),
+      listWakeups: (sessionId) => sessionWakeups.list(sessionId),
       recordUsage: (tenantId, sessionId, agentId, u) =>
         usageTracker
           .record({ tenantId, sessionId, agentId, harness: "claude-agent-sdk", ...u })
@@ -4290,6 +4296,9 @@ type NodeMcpProxyTarget = {
   upstreamAuthHeader?: { name: string; value: string };
   /** mcp_oauth credentials: lets the proxy renew expired access tokens. */
   refresh?: NodeMcpProxyRefresh;
+  /** Opt-in (`forward_session_context: true`) X-OMA-Session-Id /
+   *  X-OMA-Agent-Id / X-OMA-Tenant-Id for the upstream request. */
+  sessionContextHeaders?: Record<string, string>;
 };
 
 const nodeMcpBinding = {
@@ -4339,6 +4348,32 @@ async function resolveNodeMcpProxyTarget(
   const server = (agent?.mcp_servers ?? []).find((s) => s.name === serverName);
   if (!server?.url) return null;
 
+  // Opt-in session identity for the upstream (empty unless the declared
+  // server set forward_session_context: true). Taken from the session row,
+  // never from the caller.
+  const contextHeaders = mcpSessionContextHeaders(server, {
+    sessionId,
+    agentId: agent?.id || session.agent_id,
+    tenantId,
+  });
+  const target = await resolveNodeMcpCredentialTarget(tenantId, session, agent, {
+    url: server.url,
+    authorization_token: server.authorization_token,
+  });
+  if (!target) return null;
+  return Object.keys(contextHeaders).length > 0
+    ? { ...target, sessionContextHeaders: contextHeaders }
+    : target;
+}
+
+/** The upstream URL + auth for a declared server: inline token, else the
+ *  first usable vault credential (see orderMatchingCredentials). */
+async function resolveNodeMcpCredentialTarget(
+  tenantId: string,
+  session: { vault_ids?: string[] | null },
+  agent: AgentConfig | null | undefined,
+  server: { url: string; authorization_token?: string },
+): Promise<NodeMcpProxyTarget | null> {
   if (server.authorization_token) {
     return { upstreamUrl: server.url, upstreamToken: server.authorization_token };
   }

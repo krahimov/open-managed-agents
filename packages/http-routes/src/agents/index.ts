@@ -24,6 +24,7 @@ import type {
 } from "@open-managed-agents/shared";
 import {
   AGENT_MEMORY_MODES,
+  invalidMcpServerSessionContext,
   MCP_TOOL_LOADING_MODES,
   REASONING_LEVELS,
   VAULT_MCP_SERVERS_MODES,
@@ -329,6 +330,8 @@ export function buildAgentRoutes(deps: AgentRoutesDeps) {
     if (mtlError) return c.json({ error: mtlError }, 400);
     const vmsError = invalidVaultMcpServers(raw._oma?.vault_mcp_servers);
     if (vmsError) return c.json({ error: vmsError }, 400);
+    const mcpCtxError = invalidMcpServerSessionContext(raw.mcp_servers);
+    if (mcpCtxError) return c.json({ error: mcpCtxError }, 400);
 
     const body = {
       ...raw,
@@ -765,6 +768,8 @@ export function buildAgentRoutes(deps: AgentRoutesDeps) {
     if (mtlError) return c.json({ error: mtlError }, 400);
     const vmsError = invalidVaultMcpServers(raw._oma?.vault_mcp_servers);
     if (vmsError) return c.json({ error: vmsError }, 400);
+    const mcpCtxError = invalidMcpServerSessionContext(raw.mcp_servers);
+    if (mcpCtxError) return c.json({ error: mcpCtxError }, 400);
 
     const body = {
       ...raw,

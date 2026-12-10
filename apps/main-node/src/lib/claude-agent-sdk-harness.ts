@@ -65,6 +65,7 @@ import {
   compileSdkDisallowedTools,
   evaluatePolicy,
   generateId,
+  mcpSessionContextHeaders,
   resolveOwningToolsetPermission,
 } from "@open-managed-agents/shared";
 import {
@@ -256,6 +257,21 @@ export interface ClaudeAgentSdkHarnessDeps {
     sessionId: string,
     args: { skill_name: string; reason: string },
   ) => Promise<{ request_id: string; status: string; note?: string }>;
+  /** Self-scheduling (the `schedule` / `cancel_schedule` / `list_schedules`
+   *  tools) — backed by NodeSessionWakeups, same as the codex-sdk harness and
+   *  the DefaultHarness hooks; a fired wakeup enqueues a synthetic user
+   *  message that runs a normal turn on this harness. cancel/list are only
+   *  served alongside schedule. */
+  scheduleWakeup?: (
+    tenantId: string,
+    sessionId: string,
+    agentId: string,
+    args: { delay_seconds?: number; at?: string; cron?: string; prompt: string },
+  ) => Promise<{ id: string; fire_at?: string; cron?: string; kind: "one_shot" | "cron" }>;
+  cancelWakeup?: (sessionId: string, id: string) => Promise<{ cancelled: boolean }>;
+  listWakeups?: (
+    sessionId: string,
+  ) => Promise<Array<{ id: string; fire_at?: string; cron?: string; prompt: string; kind: "one_shot" | "cron" }>>;
   /** Usage analytics tap: called per model on each SDK result message
    *  (its modelUsage map, or the aggregate usage when the map is empty).
    *  Best-effort; a failure never fails the turn. */
@@ -669,7 +685,11 @@ export class ClaudeAgentSdkHarness {
         out[server.name] = {
           type: "http",
           url: target.upstreamUrl,
-          headers: { [auth.name]: auth.value },
+          // Opt-in session identity (forward_session_context), then auth.
+          headers: {
+            ...mcpSessionContextHeaders(server, { sessionId, agentId: ctx.agent.id, tenantId }),
+            [auth.name]: auth.value,
+          },
         };
       } catch {
         // Unresolvable server (no vault credential, archived, …) — skip; the
@@ -940,7 +960,87 @@ export class ClaudeAgentSdkHarness {
       );
     }
 
+    if (this.#deps.scheduleWakeup) {
+      tools.push(...this.#scheduleTools(ctx, sessionId));
+    }
+
     return inProcessServer("oma_platform", tools, gate);
+  }
+
+  /** schedule / cancel_schedule / list_schedules — self-wakeups of THIS
+   *  session, tool-for-tool with the codex-sdk harness's bridge tools. A
+   *  rejected schedule (bad cron, two of delay/at/cron, …) comes back to the
+   *  model as a tool error it can correct, not a failed turn. */
+  #scheduleTools(ctx: HarnessContext, sessionId: string): SdkTool[] {
+    const tenantId = ctx.tenant_id ?? "default";
+    const agentId = ctx.agent.id;
+    const deps = this.#deps;
+    const text = (t: string, isError = false) => ({
+      content: [{ type: "text" as const, text: t }],
+      ...(isError ? { isError: true } : {}),
+    });
+    const attempt = async (fn: () => Promise<unknown>) => {
+      try {
+        return text(JSON.stringify(await fn()));
+      } catch (err) {
+        return text(err instanceof Error ? err.message : String(err), true);
+      }
+    };
+
+    const tools: SdkTool[] = [
+      tool(
+        "schedule",
+        "Schedule a future wake-up of THIS session: at the given time (or on the given cron), the " +
+          "platform injects `prompt` as a new user message and you run a normal turn on it. Use for " +
+          "self-scheduled follow-ups (\"check the deploy in 10 minutes\", \"poll until the PR is merged\"). " +
+          "Pass exactly one of delay_seconds, at, or cron.",
+        {
+          delay_seconds: z.number().int().min(5).max(604800).optional()
+            .describe("Fire once, N seconds from now (5s – 7 days)"),
+          at: z.string().optional().describe("Fire once at this ISO-8601 datetime"),
+          cron: z.string().optional().describe('Fire repeatedly on this 5-field cron (e.g. "*/15 * * * *")'),
+          prompt: z.string().min(1).max(4000)
+            .describe("The message future-you receives when the wake-up fires — the task, written to future-you"),
+        } as unknown as SdkToolSchema,
+        async (args) => {
+          const a = args as { delay_seconds?: number; at?: string; cron?: string; prompt?: string };
+          if (!a.prompt?.trim()) return text("prompt is required", true);
+          return attempt(() =>
+            deps.scheduleWakeup!(tenantId, sessionId, agentId, {
+              delay_seconds: a.delay_seconds,
+              at: a.at,
+              cron: a.cron,
+              prompt: a.prompt!,
+            }),
+          );
+        },
+      ),
+    ];
+    if (deps.cancelWakeup) {
+      tools.push(
+        tool(
+          "cancel_schedule",
+          "Cancel a pending wake-up created with the schedule tool.",
+          { id: z.string().describe("Schedule id returned by the schedule tool") } as unknown as SdkToolSchema,
+          async (args) => {
+            const a = args as { id?: string };
+            if (!a.id?.trim()) return text("id is required", true);
+            return attempt(() => deps.cancelWakeup!(sessionId, a.id!));
+          },
+        ),
+      );
+    }
+    if (deps.listWakeups) {
+      tools.push(
+        tool(
+          "list_schedules",
+          "List this session's pending wake-ups.",
+          {} as unknown as SdkToolSchema,
+          async () => attempt(async () => ({ schedules: await deps.listWakeups!(sessionId) })),
+        ),
+      );
+    }
+    return tools;
   }
 
   /** `restart`: how many times this turn has already been started again to

@@ -48,7 +48,13 @@
 
 import { Hono } from "hono";
 import type { Env, AgentConfig, CredentialConfig } from "@open-managed-agents/shared";
-import { composioPlatformKeyEnvFor, log, logWarn } from "@open-managed-agents/shared";
+import {
+  composioPlatformKeyEnvFor,
+  log,
+  logWarn,
+  mcpSessionContextHeaders,
+  stripMcpSessionContextHeaders,
+} from "@open-managed-agents/shared";
 import type { Services } from "@open-managed-agents/services";
 import type { KvStore } from "@open-managed-agents/kv-store";
 import { builtinSpecs, createSpecRegistry } from "@open-managed-agents/cap";
@@ -69,6 +75,9 @@ export interface ProxyTarget {
     name: string;
     value: string;
   };
+  /** X-OMA-Session-Id / X-OMA-Agent-Id / X-OMA-Tenant-Id, present only when
+   *  the declared server opted in (`forward_session_context: true`). */
+  sessionContextHeaders?: Record<string, string>;
   /** Set when the matched credential has the bits needed to refresh on
    *  401 (refresh_token + token_endpoint). Used by `forwardWithRefresh`
    *  to retry once with a fresh token if the upstream rejects the
@@ -235,6 +244,31 @@ export async function resolveProxyTargetByTenant(
   const server = (agent.mcp_servers ?? []).find((s) => s.name === serverName);
   if (!server || !server.url) return null;
 
+  // Opt-in session identity for the upstream (empty unless the server set
+  // forward_session_context: true), from the session row, not the caller.
+  const contextHeaders = mcpSessionContextHeaders(server, {
+    sessionId: sid,
+    agentId: agent.id || (session as { agent_id?: string | null }).agent_id,
+    tenantId,
+  });
+  const target = await resolveCredentialTarget(env, services, tenantId, sessionAny.vault_ids ?? [], {
+    url: server.url,
+    authorization_token: server.authorization_token,
+  });
+  if (!target) return null;
+  return Object.keys(contextHeaders).length > 0
+    ? { ...target, sessionContextHeaders: contextHeaders }
+    : target;
+}
+
+/** Inline token, else the first usable vault credential for `server.url`. */
+async function resolveCredentialTarget(
+  env: Env,
+  services: Services,
+  tenantId: string,
+  vaultIds: string[],
+  server: { url: string; authorization_token?: string },
+): Promise<ProxyTarget | null> {
   // 3. Resolve credential. agent.mcp_servers[].authorization_token, if set,
   //    is the literal token we should inject. Otherwise look up an active
   //    credential matching the server URL across the session's vault_ids.
@@ -242,7 +276,6 @@ export async function resolveProxyTargetByTenant(
     return { upstreamUrl: server.url, upstreamToken: server.authorization_token };
   }
 
-  const vaultIds = sessionAny.vault_ids ?? [];
   if (vaultIds.length === 0) return null;
   const grouped = await services.credentials
     .listByVaults({ tenantId, vaultIds })
@@ -501,6 +534,11 @@ export async function forwardToUpstream(
 ): Promise<Response> {
   const upstreamHeaders = new Headers(inboundHeaders);
   for (const h of SENSITIVE_UPSTREAM_AUTH_HEADERS) upstreamHeaders.delete(h);
+  // Session context only from the resolved session, and only when opted in.
+  stripMcpSessionContextHeaders(upstreamHeaders);
+  for (const [name, value] of Object.entries(target.sessionContextHeaders ?? {})) {
+    upstreamHeaders.set(name, value);
+  }
   const authHeader = target.upstreamAuthHeader ?? exactBearerHeader(target.upstreamToken);
   upstreamHeaders.set(authHeader.name, authHeader.value);
   upstreamHeaders.delete("host");

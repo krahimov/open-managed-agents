@@ -1,4 +1,9 @@
-import { isComposioMcpUrl, isGenericComposioMcpUrl, normalizeMcpServerUrl } from "@open-managed-agents/shared";
+import {
+  isComposioMcpUrl,
+  isGenericComposioMcpUrl,
+  normalizeMcpServerUrl,
+  stripMcpSessionContextHeaders,
+} from "@open-managed-agents/shared";
 
 export const SENSITIVE_UPSTREAM_AUTH_HEADERS = ["authorization", "x-api-key"] as const;
 
@@ -13,6 +18,10 @@ export type NodeMcpProxyTarget = {
    *  or on a 401) instead of failing every call until the user reconnects
    *  — Sentry's MCP tokens live one hour. */
   refresh?: NodeMcpProxyRefresh;
+  /** X-OMA-Session-Id / X-OMA-Agent-Id / X-OMA-Tenant-Id, present only when
+   *  the declared server opted in (`forward_session_context: true`; see
+   *  mcpSessionContextHeaders). Identifiers, not credentials. */
+  sessionContextHeaders?: Record<string, string>;
 };
 
 export type NodeMcpProxyRefresh = {
@@ -247,6 +256,12 @@ export async function forwardNodeMcpRequest(
 ): Promise<Response> {
   const upstreamHeaders = new Headers(inboundHeaders);
   for (const header of SENSITIVE_UPSTREAM_AUTH_HEADERS) upstreamHeaders.delete(header);
+  // Session context comes only from the resolved session, never the caller,
+  // and only for servers that opted in.
+  stripMcpSessionContextHeaders(upstreamHeaders);
+  for (const [name, value] of Object.entries(target.sessionContextHeaders ?? {})) {
+    upstreamHeaders.set(name, value);
+  }
   const authHeader = target.upstreamAuthHeader ?? {
     name: "authorization",
     value: `Bearer ${target.upstreamToken}`,
