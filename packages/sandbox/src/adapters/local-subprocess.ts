@@ -13,9 +13,11 @@
 // Outside a container the host's `/mnt` is usually not writable as the
 // `node` user — we fall back to the workdir-relative `.mnt/...` path
 // rewriter so dev workflows still work. Shell commands get the same
-// mapping (rewriteSandboxPaths): `/workspace`, `/mnt/session/outputs` and
-// `/mnt/memory` in a bash command become the session's real host dirs,
-// also exported as $OMA_WORKSPACE_DIR / $OMA_OUTPUTS_DIR / $OMA_MEMORY_DIR.
+// mapping where the shell would open them as paths (rewriteSandboxPaths in
+// shell-path-rewrite.ts: path words and code literals, never single-quoted
+// text, quoted heredocs or URLs). The real dirs are always exported as
+// $OMA_WORKSPACE_DIR / $OMA_OUTPUTS_DIR / $OMA_MEMORY_DIR, and commands run
+// with cwd = the workspace dir.
 //
 // SECURITY: this adapter has zero process isolation. An agent that runs
 // `rm -rf /` will hit the host. ONLY use for trusted local development.
@@ -47,6 +49,9 @@ import { dirname, isAbsolute, join, resolve } from "node:path";
 import type { ProcessHandle, SandboxExecOptions, SandboxExecutor, SandboxFactory } from "../ports";
 import { getLogger } from "@open-managed-agents/observability";
 import { withSessionProxyContext } from "./outbound-proxy";
+import { rewriteSandboxPaths } from "./shell-path-rewrite";
+
+export { rewriteSandboxPaths } from "./shell-path-rewrite";
 
 const moduleLogger = getLogger("local-sandbox");
 
@@ -488,7 +493,9 @@ export class LocalSubprocessSandbox implements SandboxExecutor {
   /**
    * Shell commands get the same virtual-path mapping resolvePath gives the
    * file tools: `/workspace`, `/mnt/session/outputs` and `/mnt/memory` are
-   * rewritten to this session's real host directories. Without it, bash on
+   * rewritten to this session's real host directories where the shell would
+   * open them as paths (see shell-path-rewrite.ts for what is left literal:
+   * single-quoted text, quoted heredocs, URLs, prose). Without it, bash on
    * a host where `/mnt` is read-only (macOS, most dev boxes) failed with
    * `mkdir: /mnt: Read-only file system` while the write tool succeeded on
    * the very same path — agents then told users the outputs/memory dirs
@@ -582,39 +589,13 @@ export class LocalSubprocessSandbox implements SandboxExecutor {
       sandboxEnv: {
         OMA_WORKSPACE_DIR: this.workdir,
         OMA_OUTPUTS_DIR: join(this.workdir, ".mnt", "session", "outputs"),
+        OMA_MEMORY_DIR: join(this.workdir, ".mnt", "memory"),
         ...this.envVars,
       },
       workdir: this.workdir,
       passthrough: this.envPassthrough,
     });
   }
-}
-
-/** Virtual sandbox paths, matched only as whole path components: not inside
- *  a longer path (`/home/x/workspace`, `file:///workspace`) or name
- *  (`/workspace-old`, `/mnt/memory2`). */
-const VIRTUAL_PATH_RE = /(?<![\w.~/-])(\/mnt\/session\/outputs|\/mnt\/memory|\/workspace)(?![\w.-])/g;
-/** Host paths we splice into a shell command verbatim: no quoting needed in
- *  any context (bare, '…' or "…"). A path with anything else is skipped. */
-const SHELL_SAFE_PATH_RE = /^[\w./+@%,:-]+$/;
-
-/**
- * Rewrite the sandbox's virtual absolute paths in a shell command to real
- * host directories, in one pass (a replacement is never rewritten again).
- * A null / shell-unsafe target leaves that virtual path untouched.
- */
-export function rewriteSandboxPaths(
-  command: string,
-  dirs: { workspace: string; outputs?: string | null; memory?: string | null },
-): string {
-  const target = (virtual: string): string | null => {
-    const dir =
-      virtual === "/workspace" ? dirs.workspace
-        : virtual === "/mnt/session/outputs" ? dirs.outputs
-          : dirs.memory;
-    return dir && SHELL_SAFE_PATH_RE.test(dir) ? dir : null;
-  };
-  return command.replace(VIRTUAL_PATH_RE, (match: string) => target(match) ?? match);
 }
 
 /**
