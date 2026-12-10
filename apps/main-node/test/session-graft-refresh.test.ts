@@ -224,6 +224,60 @@ describe("refreshSessionsAfterGraft (SQLite sessions)", () => {
     }
   });
 
+  it("walks every page: an older open session behind 200+ newer ones is refreshed", async () => {
+    const { db, drz, cleanup } = await bootstrapTestDb();
+    try {
+      const sessions = createSqliteSessionService({ db });
+      const AGENT = "agt_many";
+      const mk = async (title: string, createdAt: number) => {
+        const s = (await sessions.create({
+          tenantId: TENANT,
+          agentId: AGENT,
+          environmentId: "env_local",
+          title,
+          vaultIds: ["vlt_bot"],
+          agentSnapshot: { id: AGENT, mcp_servers: [], metadata: {} } as unknown as AgentConfig,
+        })).session;
+        // Deterministic created_at order (the list is newest first).
+        drz.$client.prepare(`UPDATE sessions SET created_at = ? WHERE id = ?`).run(createdAt, s.id);
+        return s;
+      };
+      const oldest = await mk("oldest open", 1_000);
+      const newerOpen = [];
+      for (let i = 0; i < 230; i++) newerOpen.push(await mk(`open ${i}`, 10_000 + i));
+      const newerTerminated = [];
+      for (let i = 0; i < 60; i++) {
+        const t = await mk(`terminated ${i}`, 50_000 + i);
+        await sessions.update({ tenantId: TENANT, sessionId: t.id, status: "terminated" });
+        newerTerminated.push(t);
+      }
+      const requesting = newerOpen[newerOpen.length - 1]!;
+
+      const changed = await refreshSessionsAfterGraft(sessions, {
+        tenantId: TENANT,
+        agentId: AGENT,
+        sessionId: requesting.id,
+        ...wiring,
+      });
+      expect(changed).toHaveLength(231);
+      expect(changed).toContain(oldest.id);
+      expect((await sessions.get({ tenantId: TENANT, sessionId: oldest.id }))!.vault_ids).toEqual(["vlt_bot", "vlt_apps"]);
+      for (const t of newerTerminated) expect(changed).not.toContain(t.id);
+
+      // Terminated sessions are filtered in the query, not after the page.
+      const firstPage = await sessions.listPage({
+        tenantId: TENANT,
+        agentId: AGENT,
+        excludeTerminated: true,
+        limit: 200,
+      });
+      expect(firstPage.items).toHaveLength(200);
+      expect(firstPage.items.every((r) => r.status !== "terminated")).toBe(true);
+    } finally {
+      cleanup();
+    }
+  });
+
   it("one failing session does not stop the rest", async () => {
     const row = (id: string) => ({
       id,
@@ -234,7 +288,7 @@ describe("refreshSessionsAfterGraft (SQLite sessions)", () => {
     const errors: string[] = [];
     const changed = await refreshSessionsAfterGraft(
       {
-        list: async () => [row("s1"), row("s2")],
+        listPage: async () => ({ items: [row("s1"), row("s2")] }),
         mergeOpenConfig: async ({ sessionId, merge }) => {
           if (sessionId === "s1") throw new Error("db busy");
           return { outcome: merge(row(sessionId)) ? "updated" : "unchanged" };
@@ -251,7 +305,7 @@ describe("refreshSessionsAfterGraft (SQLite sessions)", () => {
     const errors: string[] = [];
     const changed = await refreshSessionsAfterGraft(
       {
-        list: async () => {
+        listPage: async () => {
           throw new Error("list down");
         },
         mergeOpenConfig: async () => ({ outcome: "updated" }),
@@ -323,5 +377,29 @@ const pgEnabled = PG_URL.startsWith("postgres://") || PG_URL.startsWith("postgre
     expect(row.vault_ids).toHaveLength(n + 1);
     const meta = row.agent_snapshot!.metadata as { composio_toolkits: string[] };
     expect(new Set(meta.composio_toolkits)).toEqual(new Set(Array.from({ length: n }, (_, i) => `kit_${i}`)));
+  });
+
+  it("walks every page past the newest 200", async () => {
+    const sessions = createSqliteSessionService({ db });
+    const ids: string[] = [];
+    for (let i = 0; i < 205; i++) {
+      const s = (await sessions.create({
+        tenantId: tenant,
+        agentId: "agt_pg_many",
+        environmentId: "env_local",
+        vaultIds: [],
+        agentSnapshot: { id: "agt_pg_many", mcp_servers: [], metadata: {} } as unknown as AgentConfig,
+      })).session;
+      await client.unsafe(`UPDATE sessions SET created_at = $1 WHERE id = $2`, [1_000 + i, s.id]);
+      ids.push(s.id);
+    }
+    const changed = await refreshSessionsAfterGraft(sessions, {
+      tenantId: tenant,
+      agentId: "agt_pg_many",
+      sessionId: ids[ids.length - 1]!,
+      ...wiring,
+    });
+    expect(changed).toHaveLength(205);
+    expect(changed).toContain(ids[0]);
   });
 });

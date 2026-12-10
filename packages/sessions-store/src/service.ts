@@ -302,6 +302,8 @@ export class SessionService {
     cursor?: string;
     status?: SessionStatus;
     q?: string;
+    /** Leave out terminated sessions (status or terminated_at). */
+    excludeTerminated?: boolean;
   }): Promise<{ items: SessionRow[]; nextCursor?: string }> {
     return paginateVia({
       cursor: opts.cursor,
@@ -314,6 +316,7 @@ export class SessionService {
           after,
           status: opts.status,
           q: opts.q,
+          excludeTerminated: opts.excludeTerminated,
         }),
       extractCursor: (r) => ({
         createdAt: new Date(r.created_at).getTime(),

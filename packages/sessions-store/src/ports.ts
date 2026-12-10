@@ -132,6 +132,9 @@ export interface SessionRepo {
       /** Case-insensitive substring filter against session title. Trimmed
        *  blank → unfiltered. Used by the SessionsList search box. */
       q?: string;
+      /** Only sessions that are not terminated (status != terminated and no
+       *  terminated_at). Combine with includeArchived=false for "open". */
+      excludeTerminated?: boolean;
     },
   ): Promise<{ items: SessionRow[]; hasMore: boolean }>;
 

@@ -328,6 +328,19 @@ describe("SessionService — mergeOpenConfig", () => {
       service.mergeOpenConfig({ tenantId: TENANT, sessionId: session.id, merge: addVault("w"), maxAttempts: 3 }),
     ).rejects.toBeInstanceOf(SessionConfigConflictError);
   });
+
+  it("listPage excludeTerminated filters terminated sessions in the query", async () => {
+    const { service } = createInMemorySessionService();
+    const mk = async () =>
+      (await service.create({ tenantId: TENANT, agentId: AGENT, environmentId: ENV_ID })).session;
+    const open = await mk();
+    const done = await mk();
+    await service.updateStatus({ tenantId: TENANT, sessionId: done.id, status: "terminated" });
+    const page = await service.listPage({ tenantId: TENANT, agentId: AGENT, excludeTerminated: true });
+    expect(page.items.map((r) => r.id)).toEqual([open.id]);
+    const all = await service.listPage({ tenantId: TENANT, agentId: AGENT });
+    expect(all.items).toHaveLength(2);
+  });
 });
 
 describe("SessionService — archive vs delete", () => {

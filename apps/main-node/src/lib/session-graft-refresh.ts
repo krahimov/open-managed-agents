@@ -60,7 +60,14 @@ export interface GraftSessionRow {
 
 /** Structural subset of SessionService this needs. */
 export interface GraftSessionsPort {
-  list(opts: { tenantId: string; agentId?: string; limit?: number }): Promise<GraftSessionRow[]>;
+  listPage(opts: {
+    tenantId: string;
+    agentId?: string;
+    includeArchived?: boolean;
+    excludeTerminated?: boolean;
+    limit?: number;
+    cursor?: string;
+  }): Promise<{ items: GraftSessionRow[]; nextCursor?: string }>;
   /**
    * Compare-and-swap merge into an OPEN session: `merge` runs against the
    * current row (again on every retry) and nothing is written if the session
@@ -73,15 +80,16 @@ export interface GraftSessionsPort {
   }): Promise<{ outcome: "updated" | "unchanged" | "closed" | "not_found" }>;
 }
 
-/** How many of the agent's most recent sessions a graft refreshes. */
-export const GRAFT_REFRESH_SESSION_LIMIT = 200;
+/** Page size while walking the agent's open sessions (the list API max). */
+export const GRAFT_REFRESH_PAGE_SIZE = 200;
 
 /**
- * Merge the graft into the requesting session and the agent's other open
- * sessions. Each session is merged against its current row with
- * compare-and-swap, so two grafts racing (different vaults / toolkits) both
- * land. Returns the ids actually changed. A failure on one session never
- * stops the others (the agent row already carries the graft).
+ * Merge the graft into the requesting session and EVERY other open session
+ * of the agent (all pages, terminated ones filtered in the query). Each
+ * session is merged against its current row with compare-and-swap, so two
+ * grafts racing (different vaults / toolkits) both land. Returns the ids
+ * actually changed. A failure on one session never stops the others (the
+ * agent row already carries the graft).
  */
 export async function refreshSessionsAfterGraft(
   sessions: GraftSessionsPort,
@@ -90,13 +98,30 @@ export async function refreshSessionsAfterGraft(
 ): Promise<string[]> {
   const { tenantId, agentId, sessionId } = input;
   const ids = new Set<string>([sessionId]);
-  const siblings = await sessions
-    .list({ tenantId, agentId, limit: GRAFT_REFRESH_SESSION_LIMIT })
-    .catch((err) => {
-      onError?.(sessionId, err);
-      return [] as GraftSessionRow[];
-    });
-  for (const row of siblings) ids.add(row.id);
+  try {
+    const seenCursors = new Set<string>();
+    let cursor: string | undefined;
+    do {
+      const page = await sessions.listPage({
+        tenantId,
+        agentId,
+        includeArchived: false,
+        excludeTerminated: true,
+        limit: GRAFT_REFRESH_PAGE_SIZE,
+        cursor,
+      });
+      for (const row of page.items) ids.add(row.id);
+      cursor = page.nextCursor;
+      // A cursor that does not advance would loop forever.
+      if (cursor !== undefined) {
+        if (seenCursors.has(cursor)) break;
+        seenCursors.add(cursor);
+      }
+    } while (cursor !== undefined);
+  } catch (err) {
+    // Still refresh the requesting session (and whatever pages were read).
+    onError?.(sessionId, err);
+  }
 
   const merge = (row: GraftSessionRow) => {
     if (row.agent_id !== agentId) return null;

@@ -126,12 +126,16 @@ export class SqlSessionRepo implements SessionRepo {
       after?: PageCursor;
       status?: SessionStatus;
       q?: string;
+      excludeTerminated?: boolean;
     },
   ): Promise<{ items: SessionRow[]; hasMore: boolean }> {
     const conds = [eq(sessions.tenant_id, tenantId)];
     if (opts.agentId) conds.push(eq(sessions.agent_id, opts.agentId));
     if (!opts.includeArchived) conds.push(isNull(sessions.archived_at));
     if (opts.status) conds.push(eq(sessions.status, opts.status));
+    if (opts.excludeTerminated) {
+      conds.push(isNull(sessions.terminated_at), ne(sessions.status, "terminated"));
+    }
     if (opts.q) {
       // title is a regular TEXT column, no json_extract needed. SQLite LIKE
       // is ASCII-case-insensitive; ESCAPE '\' keeps any user-supplied %/_

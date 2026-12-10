@@ -118,6 +118,7 @@ export class InMemorySessionRepo implements SessionRepo {
       after?: import("@open-managed-agents/shared").PageCursor;
       status?: SessionStatus;
       q?: string;
+      excludeTerminated?: boolean;
     },
   ): Promise<{ items: SessionRow[]; hasMore: boolean }> {
     let rows = Array.from(this.sessions.values()).filter(
@@ -126,6 +127,9 @@ export class InMemorySessionRepo implements SessionRepo {
     if (opts.agentId) rows = rows.filter((s) => s.agent_id === opts.agentId);
     if (!opts.includeArchived) rows = rows.filter((s) => s.archived_at === null);
     if (opts.status) rows = rows.filter((s) => s.status === opts.status);
+    if (opts.excludeTerminated) {
+      rows = rows.filter((s) => s.terminated_at === null && s.status !== "terminated");
+    }
     if (opts.q) {
       const qLower = opts.q.toLowerCase();
       rows = rows.filter((s) => s.title.toLowerCase().includes(qLower));
