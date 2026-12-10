@@ -42,6 +42,44 @@ describe("agent computer memory without an S3 bucket", () => {
     expect(warnings.filter((w) => w.includes("own disk")).length).toBeGreaterThan(0);
   });
 
+  it("records the memory and outputs mounts at session setup and creates them on first use", async () => {
+    const { fake, adapter } = fixture();
+    const a = adapter("sess-a");
+    await a.mountMemoryStore({ storeName: "notes", storeId: "store-1", readOnly: false });
+    await a.mountSessionOutputs({ tenantId: "tenant-a", sessionId: "sess-a" });
+    // Session setup alone never creates (or starts) the agent's computer.
+    expect(fake.createCalls).toHaveLength(0);
+    const out = await a.exec(`test -d /mnt/memory/notes && test -d ${a.sessionOutputsPath()} && echo mounted`);
+    expect(out).toBe("mounted");
+    expect(fake.createCalls).toHaveLength(1);
+    // A file tool reaches the mount directly too.
+    await a.writeFile("/mnt/memory/notes/prefs.md", "likes tea");
+    expect(await a.readFile("/mnt/memory/notes/prefs.md")).toBe("likes tea");
+  });
+
+  it("fails the operation when a deferred mount cannot be created, and retries it on the next one", async () => {
+    const { fake, adapter } = fixture();
+    // Another session already created the computer.
+    await adapter("sess-b").writeFile("/workspace/x.txt", "x");
+    const sb = [...fake.sandboxes.values()][0];
+    const a = adapter("sess-a");
+    await a.mountMemoryStore({ storeName: "notes", storeId: "store-1", readOnly: false });
+    const real = sb.process.executeCommand.bind(sb.process);
+    let failed = 0;
+    const spy = vi.spyOn(sb.process, "executeCommand").mockImplementation(async (command, ...rest) => {
+      if (!failed && command.includes("/mnt/memory/notes")) {
+        failed++;
+        return { exitCode: 1, result: "disk full", artifacts: { stdout: "disk full" } };
+      }
+      return real(command, ...rest);
+    });
+    await expect(a.readFile("/workspace/x.txt")).rejects.toThrow(/memory mount/);
+    expect(await a.readFile("/workspace/x.txt")).toBe("x");
+    expect(await a.exec("test -d /mnt/memory/notes && echo ok")).toBe("ok");
+    expect(failed).toBe(1);
+    spy.mockRestore();
+  });
+
   it("still requires the bucket for a per-session box", async () => {
     const fake = new FakeDaytona();
     const a = new DaytonaSandbox({ sessionId: "sess-1", apiKey: "k", daytonaModule: fakeDaytonaModule(fake), logger: { log() {}, warn() {} } });

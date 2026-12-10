@@ -539,24 +539,20 @@ export class AgentBoxProvider implements SandboxBoxProvider {
     }).catch((err) => { (this.manager.options.logger ?? console).warn("machine activity update failed", err); });
   }
 
+  /**
+   * Mark this session's turn as running or finished. A turn never creates,
+   * starts or waits for the computer by itself: a reply that needs no tool
+   * must not wait a minute for a new box, or for a lease another session
+   * holds while it creates or uses one. The flag is kept here; once this
+   * session has attached the computer (its first tool call, whose acquire()
+   * publishes the flags under the lifecycle lease) every change is published
+   * right away, so the idle stop and `stop` see an active turn. A stop that
+   * lands before the turn's first tool call only means that call starts the
+   * computer again.
+   */
   async setTurnActive(active: boolean): Promise<void> {
-    const update = async () => {
-      this.setActivityKey(`turn:${this.input.sessionId}`, active);
-      await this.pendingActivity;
-    };
-    if (active) {
-      // A turn may begin before any file/output/tool access attached this
-      // executor. Acquire and publish its activity under the same lease
-      // that stop uses, before allowing the model to run.
-      await this.lockShared(async () => {
-        await this.acquire();
-        await update();
-      });
-    } else {
-      const row = await this.manager.get(this.input.tenantId, this.input.agentId);
-      if (row) await this.manager.withLock(row.id, update);
-      else await update();
-    }
+    this.setActivityKey(`turn:${this.input.sessionId}`, active);
+    await this.pendingActivity;
   }
 
   watchProcess(id: string, poll: () => Promise<string>): void { this.processPollers.set(id, poll); }
