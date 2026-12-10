@@ -18,12 +18,20 @@
 // @ts-nocheck
 import { describe, it, expect } from "vitest";
 import {
+  buildOutcomeEvidence,
+  EVIDENCE_JUDGE_NOTE,
+  REVISION_GUIDANCE,
   runOutcomeSupervisor,
+  withOutcomeEvidence,
   type ActiveOutcomeState,
   type OutcomeEvaluationRecord,
   type OutcomeSupervisorDeps,
 } from "../src/runtime/outcome-supervisor";
 import type { JudgeFn } from "@open-managed-agents/shared";
+// Real engine event logs (Aurra e2e, 2026-12-10) where the judge, seeing
+// only agent.message text, kept asking for proof of work done via tools.
+import mcpToolsSession from "./fixtures/outcome-mcp-tools-session.json";
+import fileWriteSession from "./fixtures/outcome-file-write-session.json";
 
 // ---------- shared fake harness ----------
 
@@ -458,5 +466,114 @@ describe("runOutcomeSupervisor", () => {
     expect(feedback).toHaveLength(1);
     const ends = h.events.filter((e: any) => e.type === "span.outcome_evaluation_end");
     expect(ends.map((e: any) => e.result)).toEqual(["needs_revision"]);
+  });
+});
+
+// ---------- Evidence: the judge sees tool calls, results and output files ----------
+
+/** The fixture's events up to the first grading (what the judge saw at iteration 0). */
+function beforeFirstGrading(events: any[]): any[] {
+  const i = events.findIndex((e) => e.type === "span.outcome_evaluation_ongoing");
+  return events.slice(0, i);
+}
+
+function outcomeOf(events: any[]): ActiveOutcomeState {
+  const def = events.find((e) => e.type === "user.define_outcome");
+  return {
+    outcome_id: def.outcome_id,
+    description: def.description,
+    rubric: { type: "text", content: def.rubric },
+    max_iterations: def.max_iterations,
+  };
+}
+
+describe("outcome evidence", () => {
+  it("real MCP-tool session: the judge prompt shows post_update and complete_task with their results", async () => {
+    const events = beforeFirstGrading(mcpToolsSession as any[]);
+    const prompts: Array<{ system: string; user: string }> = [];
+    const h = makeFakeHarness({
+      outcome: outcomeOf(events),
+      initialEvents: events,
+      judge: async (prompt) => {
+        prompts.push(prompt);
+        return { text: JSON.stringify({ result: "satisfied", explanation: "bullets delivered via complete_task" }) };
+      },
+    });
+    const report = await runOutcomeSupervisor(h.deps as any);
+    expect(report.terminal.result).toBe("satisfied");
+    expect(prompts).toHaveLength(1);
+    const { system, user } = prompts[0]!;
+    expect(system).toContain(EVIDENCE_JUDGE_NOTE);
+    expect(user).toContain("## Evidence (recorded by the platform)");
+    expect(user).toContain("### Tool calls (2, oldest first)");
+    expect(user).toMatch(/1\. mcp__aurra__post_update \{"text":"Drafting the three-bullet bicycle history summary\.".*→ ok: Update posted\. Keep going\./);
+    expect(user).toMatch(/2\. mcp__aurra__complete_task \{"summary":"- 1817–1860s: Karl von Drais.*→ ok: Marked done\./);
+    // After the transcript, before the closing instruction.
+    expect(user.indexOf("## Agent transcript")).toBeLessThan(user.indexOf("## Evidence"));
+    expect(user.trimEnd().endsWith("Respond with the JSON object only.")).toBe(true);
+  });
+
+  it("real file-write session: the saved output file and the later shell check are evidence", () => {
+    const evidence = buildOutcomeEvidence(fileWriteSession as any[]);
+    expect(evidence).toContain('1. write {"file_path":"/mnt/session/outputs/polish/haiku.md"');
+    expect(evidence).toContain("2. mcp__aurra__complete_task");
+    expect(evidence).toMatch(/3\. bash \{"command":"ls -l \/mnt\/session\/outputs\/polish\/haiku\.md.*→ ok: exit=0/);
+    expect(evidence).toContain("### Files saved to the outputs directory\n- /mnt/session/outputs/polish/haiku.md");
+  });
+
+  it("reads the StoredEvent envelope and marks errors, denials and missing results", () => {
+    const wrap = (e: any, seq: number) => ({ seq, type: e.type, data: JSON.stringify(e), ts: "" });
+    const evidence = buildOutcomeEvidence([
+      { type: "agent.tool_use", id: "t1", name: "read", input: { file_path: "/mnt/session/outputs/old.md" } },
+      { type: "agent.tool_result", tool_use_id: "t1", content: [{ type: "text", text: "old" }, { type: "image" }] },
+      { type: "agent.tool_use", id: "t2", name: "bash", input: { command: "rm -rf /" } },
+      { type: "user.tool_confirmation", tool_use_id: "t2", result: "deny" },
+      { type: "agent.mcp_tool_use", id: "t3", mcp_server_name: "github", name: "create_issue", input: { title: "x" } },
+      { type: "agent.mcp_tool_result", mcp_tool_use_id: "t3", content: "403 Forbidden", is_error: true },
+      { type: "agent.tool_use", id: "t4", name: "browser_screenshot", input: { save_path: "/mnt/sessions/s1/outputs/shot.png" } },
+      { type: "agent.tool_result", tool_use_id: "t4", content: "saved" },
+      { type: "agent.custom_tool_use", id: "t5", name: "lookup", input: { q: "y" } },
+    ].map(wrap));
+    expect(evidence).toContain("1. read {\"file_path\":\"/mnt/session/outputs/old.md\"} → ok: old [image]");
+    expect(evidence).toContain("2. bash {\"command\":\"rm -rf /\"} → denied by the user");
+    expect(evidence).toContain("3. github.create_issue {\"title\":\"x\"} → error: 403 Forbidden");
+    expect(evidence).toContain("5. lookup {\"q\":\"y\"} → no result recorded");
+    // A read is not a saved file; a screenshot's save_path is.
+    expect(evidence).toContain("### Files saved to the outputs directory\n- /mnt/sessions/s1/outputs/shot.png");
+    expect(evidence).not.toContain("- /mnt/session/outputs/old.md");
+  });
+
+  it("says so when there were no tool calls, and keeps the newest calls over budget", () => {
+    expect(buildOutcomeEvidence([agentMessage("hi")])).toContain("The agent made no tool calls in this session.");
+    const many: any[] = [];
+    for (let i = 0; i < 200; i++) {
+      many.push({ type: "agent.tool_use", id: `t${i}`, name: "bash", input: { command: `echo ${i} ${"x".repeat(300)}` } });
+      many.push({ type: "agent.tool_result", tool_use_id: `t${i}`, content: "y".repeat(800) });
+    }
+    const evidence = buildOutcomeEvidence(many);
+    expect(evidence.length).toBeLessThan(26_000);
+    expect(evidence).toMatch(/### Tool calls \(200, oldest first; the \d+ earliest are omitted for length\)/);
+    expect(evidence).toContain("200. bash");
+    expect(evidence).not.toContain("\n1. bash");
+  });
+
+  it("withOutcomeEvidence appends when the closing line is missing", () => {
+    const out = withOutcomeEvidence({ system: "S.", user: "U" }, "## Evidence\nnone");
+    expect(out).toEqual({ system: `S. ${EVIDENCE_JUDGE_NOTE}`, user: "U\n\n## Evidence\nnone" });
+  });
+
+  it("revision feedback tells the agent the check is automatic and not to argue with it", async () => {
+    let n = 0;
+    const h = makeFakeHarness({
+      outcome: { outcome_id: "outc_fb", description: "d", rubric: { type: "text", content: "r" }, max_iterations: 3 },
+      initialEvents: [agentMessage("v1")],
+      judge: async () => ({ text: JSON.stringify(n++ === 0 ? { result: "needs_revision", explanation: "add a title" } : { result: "satisfied", explanation: "ok" }) }),
+      onHarnessTurn: (_m, hh) => { hh.events.push(agentMessage("v2")); },
+    });
+    await runOutcomeSupervisor(h.deps as any);
+    const fb = h.events.find((e: any) => e.type === "user.message");
+    expect(fb.content[0].text).toBe(
+      `<outcome_feedback iteration="0">\nadd a title\n\n${REVISION_GUIDANCE}\nAddress the feedback and try again.\n</outcome_feedback>`,
+    );
   });
 });

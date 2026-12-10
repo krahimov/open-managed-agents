@@ -24,6 +24,12 @@
 //     ONLY if the start span already fired this iteration (per AMA spec).
 //   - Every terminal verdict appends to `state.outcome_evaluations[]`
 //     for the GET /v1/sessions/:id aggregate.
+//   - The LLM judge's transcript is the agent's messages only, so each
+//     iteration also hands it an Evidence section built from the event log
+//     (buildOutcomeEvidence): every tool call with the result the platform
+//     recorded, and the files saved to the outputs directory. Without it
+//     the judge cannot see work done through tools, keeps asking for
+//     proof, and the agent ends up arguing with it instead of finishing.
 
 import type {
   AgentMessageEvent,
@@ -184,11 +190,14 @@ export async function runOutcomeSupervisor(
       }
     }
     if (rubricContent && !preflightFailure) {
+      const judge = deps.makeJudgeFn();
       verifier = createLlmJudgeVerifier({
         rubric: rubricContent,
         description: outcome.description,
         modelId: deps.judgeModelId,
-        judge: deps.makeJudgeFn(),
+        // Each grading reads the evidence of the log as it stands then.
+        judge: (prompt, signal) =>
+          judge(withOutcomeEvidence(prompt, buildOutcomeEvidence(deps.getEvents())), signal),
         abortSignal: deps.abortSignal,
       });
     }
@@ -292,6 +301,7 @@ export async function runOutcomeSupervisor(
           text:
             `<outcome_feedback iteration="${iteration - 1}">\n` +
             `${explanation || "(no explanation)"}\n\n` +
+            `${REVISION_GUIDANCE}\n` +
             `Address the feedback and try again.\n` +
             `</outcome_feedback>`,
         },
@@ -491,4 +501,192 @@ function makeMinimalTrajectory(
       },
     },
   };
+}
+
+// ── Evidence for the LLM judge ──────────────────────────────────────────
+
+/**
+ * Appended to every revision request. The feedback comes from this grader,
+ * not the user; without this the agent tends to answer the grader ("the
+ * grader can't see my tool calls…"), and that reply is the last thing the
+ * user reads.
+ */
+export const REVISION_GUIDANCE =
+  "This feedback comes from an automatic check of your result, not from the user. " +
+  "The check sees your tool calls, their results and the files you saved, so do not repeat calls just to prove them. " +
+  "Fix what it names by doing the work, and do not discuss the check: end with your result for the user.";
+
+/** Told to the judge alongside the Evidence section. */
+export const EVIDENCE_JUDGE_NOTE =
+  "The agent transcript holds only the agent's own messages. " +
+  "The Evidence section lists the tool calls the agent made in this session with the results the platform recorded, " +
+  "and the files it saved to its outputs directory. That evidence is recorded by the platform, not claimed by the agent: " +
+  "count a criterion as met when the evidence shows it, and never ask the agent to repeat or restate a call the evidence already shows.";
+
+const EVIDENCE_CHAR_BUDGET = 24_000;
+const EVIDENCE_INPUT_CHARS = 400;
+const EVIDENCE_RESULT_CHARS = 600;
+const JUDGE_CLOSING = "\n\nRespond with the JSON object only.";
+/** Tool input keys that always name a file the call writes. */
+const SAVE_PATH_KEY = /^(save_?path|output_?path|destination)$/i;
+/** Keys that name a file the call writes only when the tool writes (write, edit, …), not when it reads. */
+const FILE_PATH_KEY = /^(file_?path|path)$/i;
+const WRITER_TOOL = /write|edit|create|save|upload|download|export|copy|move|apply_patch/i;
+/** A path inside an outputs directory (`/mnt/session/outputs/…`, `/mnt/sessions/<id>/outputs/…`, `outputs/…`). */
+const OUTPUTS_PATH = /(^|\/)outputs\/./;
+
+interface EvidenceCall {
+  id: string;
+  label: string;
+  input: unknown;
+  result?: { text: string; isError: boolean };
+  denied?: boolean;
+}
+
+/**
+ * Digest of what the agent actually did, for the outcome judge: each tool
+ * call (built-in, MCP and custom) with the result the platform recorded,
+ * and the output files the calls saved. Newest calls win when the digest
+ * runs over budget. Accepts both deserialized events and the StoredEvent
+ * envelope (`data` as a JSON string).
+ */
+export function buildOutcomeEvidence(
+  events: ReadonlyArray<StoredEvent | SessionEvent>,
+): string {
+  const calls: EvidenceCall[] = [];
+  const byId = new Map<string, EvidenceCall>();
+  for (const raw of events) {
+    const e = eventPayload(raw);
+    if (!e) continue;
+    const type = typeof e.type === "string" ? e.type : (raw as { type?: string }).type;
+    if (type === "agent.tool_use" || type === "agent.mcp_tool_use" || type === "agent.custom_tool_use") {
+      const id = str(e.id);
+      const name = str(e.name) || "tool";
+      const server = str(e.mcp_server_name);
+      const label =
+        type === "agent.mcp_tool_use" && server && !name.includes(server) ? `${server}.${name}` : name;
+      const call: EvidenceCall = { id, label, input: e.input };
+      calls.push(call);
+      if (id) byId.set(id, call);
+      continue;
+    }
+    const resultFor =
+      type === "agent.tool_result" ? str(e.tool_use_id)
+      : type === "agent.mcp_tool_result" ? str(e.mcp_tool_use_id)
+      : type === "user.custom_tool_result" ? str(e.custom_tool_use_id)
+      : "";
+    if (resultFor) {
+      const call = byId.get(resultFor);
+      if (call) call.result = { text: contentText(e.content), isError: e.is_error === true };
+      continue;
+    }
+    if (type === "user.tool_confirmation" && e.result === "deny") {
+      const call = byId.get(str(e.tool_use_id));
+      if (call) call.denied = true;
+    }
+  }
+
+  const lines = calls.map((c, i) => `${i + 1}. ${c.label} ${clip(compactJson(c.input), EVIDENCE_INPUT_CHARS)} → ${outcomeOf(c)}`);
+  let start = 0;
+  let size = lines.reduce((n, l) => n + l.length + 1, 0);
+  while (start < lines.length && size > EVIDENCE_CHAR_BUDGET) {
+    size -= lines[start]!.length + 1;
+    start += 1;
+  }
+
+  const files: string[] = [];
+  for (const c of calls) {
+    if (c.denied || !c.result || c.result.isError) continue;
+    for (const p of outputPathsIn(c.label, c.input)) if (!files.includes(p)) files.push(p);
+  }
+
+  const out = ["## Evidence (recorded by the platform)"];
+  if (calls.length === 0) {
+    out.push("The agent made no tool calls in this session.");
+  } else {
+    out.push(
+      `### Tool calls (${calls.length}, oldest first${start > 0 ? `; the ${start} earliest are omitted for length` : ""})`,
+      ...lines.slice(start),
+    );
+  }
+  out.push(
+    "### Files saved to the outputs directory",
+    files.length ? files.map((f) => `- ${f}`).join("\n") : "(none written by a file tool; a shell command above may still have written some)",
+  );
+  return out.join("\n");
+}
+
+/** The judge prompt with the evidence section placed after the transcript. */
+export function withOutcomeEvidence(
+  prompt: { system: string; user: string },
+  evidence: string,
+): { system: string; user: string } {
+  const at = prompt.user.lastIndexOf(JUDGE_CLOSING);
+  const user =
+    at >= 0
+      ? `${prompt.user.slice(0, at)}\n\n${evidence}${prompt.user.slice(at)}`
+      : `${prompt.user}\n\n${evidence}`;
+  return { system: `${prompt.system} ${EVIDENCE_JUDGE_NOTE}`, user };
+}
+
+function eventPayload(raw: StoredEvent | SessionEvent): Record<string, unknown> | null {
+  const data = (raw as { data?: unknown }).data;
+  if (typeof data === "string") {
+    try {
+      const parsed = JSON.parse(data) as unknown;
+      return parsed && typeof parsed === "object" ? (parsed as Record<string, unknown>) : null;
+    } catch {
+      return null;
+    }
+  }
+  return raw as unknown as Record<string, unknown>;
+}
+
+function str(v: unknown): string {
+  return typeof v === "string" ? v : "";
+}
+
+function outcomeOf(c: EvidenceCall): string {
+  if (c.denied) return "denied by the user";
+  if (!c.result) return "no result recorded";
+  const text = clip(c.result.text.replace(/\s+/g, " ").trim(), EVIDENCE_RESULT_CHARS);
+  return `${c.result.isError ? "error" : "ok"}${text ? `: ${text}` : ""}`;
+}
+
+function contentText(content: unknown): string {
+  if (typeof content === "string") return content;
+  if (!Array.isArray(content)) return "";
+  return content
+    .map((b) => {
+      if (!b || typeof b !== "object") return "";
+      const block = b as { type?: string; text?: unknown };
+      if (typeof block.text === "string") return block.text;
+      return block.type ? `[${block.type}]` : "";
+    })
+    .filter(Boolean)
+    .join(" ");
+}
+
+function compactJson(v: unknown): string {
+  if (v === undefined) return "{}";
+  try {
+    return JSON.stringify(v) ?? "";
+  } catch {
+    return String(v);
+  }
+}
+
+function clip(s: string, max: number): string {
+  return s.length <= max ? s : `${s.slice(0, max - 1)}…`;
+}
+
+function outputPathsIn(tool: string, input: unknown): string[] {
+  if (!input || typeof input !== "object") return [];
+  const writer = WRITER_TOOL.test(tool);
+  const found: string[] = [];
+  for (const [k, v] of Object.entries(input as Record<string, unknown>)) {
+    if (typeof v !== "string" || !OUTPUTS_PATH.test(v)) continue;
+    if (SAVE_PATH_KEY.test(k) || (writer && FILE_PATH_KEY.test(k))) found.push(v);
+  }
+  return found;
 }
