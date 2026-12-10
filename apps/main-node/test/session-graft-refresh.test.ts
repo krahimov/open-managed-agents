@@ -3,7 +3,8 @@
 // open sessions) must get the tool-router server + vault too, not only the
 // sessions created afterwards.
 
-import { describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import type { OmaDb } from "@open-managed-agents/db-schema";
 import type { AgentConfig } from "@open-managed-agents/shared";
 import { createSqliteAgentService } from "@open-managed-agents/agents-store";
 import { createSqliteSessionService } from "@open-managed-agents/sessions-store";
@@ -127,22 +128,116 @@ describe("refreshSessionsAfterGraft (SQLite sessions)", () => {
     }
   });
 
+  it("two concurrent grafts adding different vaults / toolkits both land", async () => {
+    const { db, cleanup } = await bootstrapTestDb();
+    try {
+      const sessions = createSqliteSessionService({ db });
+      const s = (await sessions.create({
+        tenantId: TENANT,
+        agentId: "agt_race",
+        environmentId: "env_local",
+        vaultIds: ["vlt_bot"],
+        agentSnapshot: { id: "agt_race", mcp_servers: [], metadata: {} } as unknown as AgentConfig,
+      })).session;
+      const graft = (vaultId: string, toolkits: string[]) =>
+        refreshSessionsAfterGraft(sessions, {
+          tenantId: TENANT,
+          agentId: "agt_race",
+          sessionId: s.id,
+          ...wiring,
+          vaultId,
+          toolkits,
+        });
+      // Interleaved on purpose: both read the row before either writes.
+      const [a, b] = await Promise.all([graft("vlt_gmail", ["gmail"]), graft("vlt_slack", ["slack"])]);
+      expect(a).toEqual([s.id]);
+      expect(b).toEqual([s.id]);
+      const row = (await sessions.get({ tenantId: TENANT, sessionId: s.id }))!;
+      expect([...row.vault_ids!].sort()).toEqual(["vlt_bot", "vlt_gmail", "vlt_slack"]);
+      const meta = row.agent_snapshot!.metadata as { composio_toolkits: string[]; default_vault_ids: string[] };
+      expect([...meta.composio_toolkits].sort()).toEqual(["gmail", "slack"]);
+      expect([...meta.default_vault_ids].sort()).toEqual(["vlt_gmail", "vlt_slack"]);
+      expect(row.agent_snapshot!.mcp_servers).toHaveLength(1);
+    } finally {
+      cleanup();
+    }
+  });
+
+  it("a write between read and swap is merged, not overwritten (compare-and-swap retry)", async () => {
+    const { db, drz, cleanup } = await bootstrapTestDb();
+    try {
+      const sessions = createSqliteSessionService({ db });
+      const s = (await sessions.create({
+        tenantId: TENANT,
+        agentId: "agt_cas",
+        environmentId: "env_local",
+        vaultIds: ["vlt_bot"],
+        agentSnapshot: { id: "agt_cas", mcp_servers: [], metadata: {} } as unknown as AgentConfig,
+      })).session;
+      let calls = 0;
+      const result = await sessions.mergeOpenConfig({
+        tenantId: TENANT,
+        sessionId: s.id,
+        merge: (row) => {
+          calls++;
+          // Another writer lands after this read, before the swap.
+          if (calls === 1) {
+            drz.$client
+              .prepare(`UPDATE sessions SET vault_ids = ? WHERE id = ?`)
+              .run(JSON.stringify(["vlt_bot", "vlt_other"]), s.id);
+          }
+          return { vaultIds: [...(row.vault_ids ?? []), "vlt_apps"] };
+        },
+      });
+      expect(calls).toBe(2);
+      expect(result.outcome).toBe("updated");
+      const row = (await sessions.get({ tenantId: TENANT, sessionId: s.id }))!;
+      expect(row.vault_ids).toEqual(["vlt_bot", "vlt_other", "vlt_apps"]);
+    } finally {
+      cleanup();
+    }
+  });
+
+  it("a session terminated between read and swap is left alone", async () => {
+    const { db, drz, cleanup } = await bootstrapTestDb();
+    try {
+      const sessions = createSqliteSessionService({ db });
+      const s = (await sessions.create({
+        tenantId: TENANT,
+        agentId: "agt_close",
+        environmentId: "env_local",
+        vaultIds: ["vlt_bot"],
+        agentSnapshot: { id: "agt_close", mcp_servers: [], metadata: {} } as unknown as AgentConfig,
+      })).session;
+      const result = await sessions.mergeOpenConfig({
+        tenantId: TENANT,
+        sessionId: s.id,
+        merge: (row) => {
+          drz.$client.prepare(`UPDATE sessions SET terminated_at = ? WHERE id = ?`).run(Date.now(), s.id);
+          return { vaultIds: [...(row.vault_ids ?? []), "vlt_apps"] };
+        },
+      });
+      expect(result.outcome).toBe("closed");
+      expect((await sessions.get({ tenantId: TENANT, sessionId: s.id }))!.vault_ids).toEqual(["vlt_bot"]);
+    } finally {
+      cleanup();
+    }
+  });
+
   it("one failing session does not stop the rest", async () => {
     const row = (id: string) => ({
       id,
       agent_id: "agt_1",
-      status: "idle",
       vault_ids: [],
       agent_snapshot: { id: "agt_1", mcp_servers: [] } as unknown as AgentConfig,
-      archived_at: null,
     });
     const errors: string[] = [];
     const changed = await refreshSessionsAfterGraft(
       {
-        get: async () => row("s1"),
         list: async () => [row("s1"), row("s2")],
-        update: async ({ sessionId }) => {
+        mergeOpenConfig: async ({ sessionId, merge }) => {
           if (sessionId === "s1") throw new Error("db busy");
+          return { outcome: merge(row(sessionId)) ? "updated" : "unchanged" };
         },
       },
       { tenantId: "t", agentId: "agt_1", sessionId: "s1", ...wiring },
@@ -150,5 +245,83 @@ describe("refreshSessionsAfterGraft (SQLite sessions)", () => {
     );
     expect(changed).toEqual(["s2"]);
     expect(errors).toEqual(["s1"]);
+  });
+
+  it("a failing list still refreshes the requesting session", async () => {
+    const errors: string[] = [];
+    const changed = await refreshSessionsAfterGraft(
+      {
+        list: async () => {
+          throw new Error("list down");
+        },
+        mergeOpenConfig: async () => ({ outcome: "updated" }),
+      },
+      { tenantId: "t", agentId: "agt_1", sessionId: "s1", ...wiring },
+      (sid) => errors.push(sid),
+    );
+    expect(changed).toEqual(["s1"]);
+    expect(errors).toEqual(["s1"]);
+  });
+});
+
+// Same convention as sandbox-sweeper.test.ts: skipped unless PG_TEST_URL
+// points at a throwaway Postgres. The compare-and-swap is a conditional
+// UPDATE … RETURNING on the TEXT columns, so it must hold on postgres-js too.
+const PG_URL = process.env.PG_TEST_URL ?? "";
+const pgEnabled = PG_URL.startsWith("postgres://") || PG_URL.startsWith("postgresql://");
+
+(pgEnabled ? describe : describe.skip)("refreshSessionsAfterGraft — postgres", () => {
+  const tenant = `graft-${Date.now()}`;
+  let client: { end: () => Promise<void>; unsafe: (q: string, args?: unknown[]) => Promise<unknown> };
+  let db: OmaDb;
+
+  beforeAll(async () => {
+    const { drizzle } = await import("drizzle-orm/postgres-js");
+    const postgres = ((await import("postgres" as string)) as { default: (dsn: string, opts?: unknown) => unknown }).default;
+    client = postgres(PG_URL, {
+      max: 4,
+      onnotice: () => {},
+      types: { bigint: { to: 20, from: [20], serialize: (x: number) => String(x), parse: (x: string) => Number(x) } },
+    }) as typeof client;
+    db = drizzle(client as never) as unknown as OmaDb;
+    await client.unsafe(`CREATE TABLE IF NOT EXISTS "sessions" ("id" text PRIMARY KEY NOT NULL, "tenant_id" text NOT NULL, "agent_id" text, "environment_id" text, "status" text NOT NULL, "title" text, "vault_ids" text, "agent_snapshot" text, "environment_snapshot" text, "metadata" text, "turn_id" text, "turn_started_at" bigint, "created_at" bigint NOT NULL, "updated_at" bigint, "archived_at" bigint, "terminated_at" bigint)`);
+    await client.unsafe(`CREATE TABLE IF NOT EXISTS "session_resources" ("id" text PRIMARY KEY NOT NULL, "session_id" text NOT NULL, "type" text NOT NULL, "config" text NOT NULL, "created_at" bigint NOT NULL)`);
+  });
+
+  afterAll(async () => {
+    if (!client) return;
+    await client.unsafe(`DELETE FROM sessions WHERE tenant_id = $1`, [tenant]);
+    await client.end();
+  });
+
+  it("ten concurrent grafts on one session all land", async () => {
+    const sessions = createSqliteSessionService({ db });
+    const s = (await sessions.create({
+      tenantId: tenant,
+      agentId: "agt_pg",
+      environmentId: "env_local",
+      vaultIds: ["vlt_bot"],
+      agentSnapshot: { id: "agt_pg", mcp_servers: [], metadata: {} } as unknown as AgentConfig,
+    })).session;
+    const n = 10;
+    const errors: string[] = [];
+    const results = await Promise.all(
+      Array.from({ length: n }, (_, i) =>
+        refreshSessionsAfterGraft(sessions, {
+          tenantId: tenant,
+          agentId: "agt_pg",
+          sessionId: s.id,
+          ...wiring,
+          vaultId: `vlt_${i}`,
+          toolkits: [`kit_${i}`],
+        }, (_sid, err) => errors.push(String(err))),
+      ),
+    );
+    expect(errors).toEqual([]);
+    for (const r of results) expect(r).toEqual([s.id]);
+    const row = (await sessions.get({ tenantId: tenant, sessionId: s.id }))!;
+    expect(row.vault_ids).toHaveLength(n + 1);
+    const meta = row.agent_snapshot!.metadata as { composio_toolkits: string[] };
+    expect(new Set(meta.composio_toolkits)).toEqual(new Set(Array.from({ length: n }, (_, i) => `kit_${i}`)));
   });
 });

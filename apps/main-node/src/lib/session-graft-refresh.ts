@@ -50,38 +50,37 @@ export function graftAgentSnapshot(snapshot: AgentConfig, wiring: GraftWiring): 
   return { ...snapshot, mcp_servers: servers, metadata };
 }
 
-/** Structural subset of the sessions service this needs. */
+/** Structural subset of a session row this needs. */
 export interface GraftSessionRow {
   id: string;
   agent_id: string | null;
-  status: string;
   vault_ids: string[] | null;
   agent_snapshot: AgentConfig | null;
-  archived_at: string | null;
-  terminated_at?: string | null;
 }
 
+/** Structural subset of SessionService this needs. */
 export interface GraftSessionsPort {
-  get(opts: { tenantId: string; sessionId: string }): Promise<GraftSessionRow | null>;
   list(opts: { tenantId: string; agentId?: string; limit?: number }): Promise<GraftSessionRow[]>;
-  update(opts: {
+  /**
+   * Compare-and-swap merge into an OPEN session: `merge` runs against the
+   * current row (again on every retry) and nothing is written if the session
+   * was archived/terminated in the meantime.
+   */
+  mergeOpenConfig(opts: {
     tenantId: string;
     sessionId: string;
-    agentSnapshot?: AgentConfig;
-    vaultIds?: string[];
-  }): Promise<unknown>;
+    merge: (row: GraftSessionRow) => { agentSnapshot?: AgentConfig; vaultIds?: string[] } | null;
+  }): Promise<{ outcome: "updated" | "unchanged" | "closed" | "not_found" }>;
 }
 
 /** How many of the agent's most recent sessions a graft refreshes. */
 export const GRAFT_REFRESH_SESSION_LIMIT = 200;
 
-function isOpen(row: GraftSessionRow): boolean {
-  return !row.archived_at && !row.terminated_at && row.status !== "terminated";
-}
-
 /**
  * Merge the graft into the requesting session and the agent's other open
- * sessions. Returns the ids actually changed. A failure on one session never
+ * sessions. Each session is merged against its current row with
+ * compare-and-swap, so two grafts racing (different vaults / toolkits) both
+ * land. Returns the ids actually changed. A failure on one session never
  * stops the others (the agent row already carries the graft).
  */
 export async function refreshSessionsAfterGraft(
@@ -90,36 +89,36 @@ export async function refreshSessionsAfterGraft(
   onError?: (sessionId: string, err: unknown) => void,
 ): Promise<string[]> {
   const { tenantId, agentId, sessionId } = input;
-  const rows = new Map<string, GraftSessionRow>();
-  const requesting = await sessions.get({ tenantId, sessionId });
-  if (requesting) rows.set(requesting.id, requesting);
+  const ids = new Set<string>([sessionId]);
   const siblings = await sessions
     .list({ tenantId, agentId, limit: GRAFT_REFRESH_SESSION_LIMIT })
     .catch((err) => {
       onError?.(sessionId, err);
       return [] as GraftSessionRow[];
     });
-  for (const row of siblings) if (!rows.has(row.id)) rows.set(row.id, row);
+  for (const row of siblings) ids.add(row.id);
+
+  const merge = (row: GraftSessionRow) => {
+    if (row.agent_id !== agentId) return null;
+    // A snapshot of another agent (never expected) is left alone.
+    if (row.agent_snapshot?.id && row.agent_snapshot.id !== agentId) return null;
+    const snapshot = row.agent_snapshot ? graftAgentSnapshot(row.agent_snapshot, input) : null;
+    const vaults = row.vault_ids ?? [];
+    const addVault = !vaults.includes(input.vaultId);
+    if (!snapshot && !addVault) return null;
+    return {
+      ...(snapshot ? { agentSnapshot: snapshot } : {}),
+      ...(addVault ? { vaultIds: [...vaults, input.vaultId] } : {}),
+    };
+  };
 
   const changed: string[] = [];
-  for (const row of rows.values()) {
-    if (row.agent_id !== agentId || !isOpen(row)) continue;
-    // A snapshot of another agent (never expected) is left alone.
-    if (row.agent_snapshot?.id && row.agent_snapshot.id !== agentId) continue;
+  for (const id of ids) {
     try {
-      const snapshot = row.agent_snapshot ? graftAgentSnapshot(row.agent_snapshot, input) : null;
-      const vaults = row.vault_ids ?? [];
-      const addVault = !vaults.includes(input.vaultId);
-      if (!snapshot && !addVault) continue;
-      await sessions.update({
-        tenantId,
-        sessionId: row.id,
-        ...(snapshot ? { agentSnapshot: snapshot } : {}),
-        ...(addVault ? { vaultIds: [...vaults, input.vaultId] } : {}),
-      });
-      changed.push(row.id);
+      const result = await sessions.mergeOpenConfig({ tenantId, sessionId: id, merge });
+      if (result.outcome === "updated") changed.push(id);
     } catch (err) {
-      onError?.(row.id, err);
+      onError?.(id, err);
     }
   }
   return changed;

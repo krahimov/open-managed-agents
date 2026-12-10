@@ -1,4 +1,4 @@
-import { and, asc, desc, eq, inArray, isNull, like, lt, or, sql } from "drizzle-orm";
+import { and, asc, desc, eq, inArray, isNull, like, lt, ne, or, sql } from "drizzle-orm";
 import {
   asBuilder,
   atomicWrite,
@@ -24,6 +24,8 @@ import { SessionNotFoundError } from "../errors";
 import type {
   NewSessionInput,
   NewSessionResourceInput,
+  SessionConfigMerge,
+  SessionConfigMergeResult,
   SessionListOptions,
   SessionRepo,
   SessionUpdateFields,
@@ -242,6 +244,58 @@ export class SqlSessionRepo implements SessionRepo {
     const row = await this.get(tenantId, sessionId);
     if (!row) throw new SessionNotFoundError();
     return row;
+  }
+
+  async tryMergeOpenConfig(
+    tenantId: string,
+    sessionId: string,
+    merge: SessionConfigMerge,
+    updatedAt: number,
+  ): Promise<SessionConfigMergeResult | { outcome: "conflict" }> {
+    const raw = await getOne<typeof sessions.$inferSelect>(
+      this.db
+        .select()
+        .from(sessions)
+        .where(and(eq(sessions.id, sessionId), eq(sessions.tenant_id, tenantId))),
+    );
+    if (!raw) return { outcome: "not_found" };
+    if (raw.archived_at !== null || raw.terminated_at !== null || raw.status === "terminated") {
+      return { outcome: "closed" };
+    }
+    const current = toSessionRow(raw);
+    const patch = merge(current);
+    const set: Record<string, unknown> = {};
+    if (patch?.agentSnapshot !== undefined) set.agent_snapshot = JSON.stringify(patch.agentSnapshot);
+    if (patch?.vaultIds !== undefined) set.vault_ids = JSON.stringify(patch.vaultIds);
+    if (Object.keys(set).length === 0) return { outcome: "unchanged", session: current };
+    set.updated_at = updatedAt;
+    // Compare-and-swap: the stored TEXT must still be exactly what the merge
+    // was computed from, and the session must still be open. No interactive
+    // transaction needed (D1 has none; better-sqlite3's are sync-only).
+    const swapped = await getOne<{ id: string }>(
+      this.db
+        .update(sessions)
+        .set(set)
+        .where(
+          and(
+            eq(sessions.id, sessionId),
+            eq(sessions.tenant_id, tenantId),
+            isNull(sessions.archived_at),
+            isNull(sessions.terminated_at),
+            ne(sessions.status, "terminated"),
+            raw.agent_snapshot === null
+              ? isNull(sessions.agent_snapshot)
+              : eq(sessions.agent_snapshot, raw.agent_snapshot),
+            raw.vault_ids === null
+              ? isNull(sessions.vault_ids)
+              : eq(sessions.vault_ids, raw.vault_ids),
+          ),
+        )
+        .returning({ id: sessions.id }),
+    );
+    if (!swapped) return { outcome: "conflict" };
+    const row = await this.get(tenantId, sessionId);
+    return row ? { outcome: "updated", session: row } : { outcome: "not_found" };
   }
 
   async archive(

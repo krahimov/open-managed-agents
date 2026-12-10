@@ -15,6 +15,8 @@ import type {
   Logger,
   NewSessionInput,
   NewSessionResourceInput,
+  SessionConfigMerge,
+  SessionConfigMergeResult,
   SessionListOptions,
   SessionRepo,
   SessionUpdateFields,
@@ -193,6 +195,29 @@ export class InMemorySessionRepo implements SessionRepo {
     if (update.vaultIds !== undefined) row.vault_ids = update.vaultIds;
     row.updated_at = update.updatedAt;
     return toSessionRow(row);
+  }
+
+  async tryMergeOpenConfig(
+    tenantId: string,
+    sessionId: string,
+    merge: SessionConfigMerge,
+    updatedAt: number,
+  ): Promise<SessionConfigMergeResult | { outcome: "conflict" }> {
+    // Read, merge and write with no await in between: atomic in JS, so the
+    // fake never reports a conflict.
+    const row = this.sessions.get(sessionId);
+    if (!row || row.tenant_id !== tenantId) return { outcome: "not_found" };
+    if (row.archived_at !== null || row.terminated_at !== null || row.status === "terminated") {
+      return { outcome: "closed" };
+    }
+    const patch = merge(toSessionRow(row));
+    if (patch?.agentSnapshot === undefined && patch?.vaultIds === undefined) {
+      return { outcome: "unchanged", session: toSessionRow(row) };
+    }
+    if (patch.agentSnapshot !== undefined) row.agent_snapshot = JSON.parse(JSON.stringify(patch.agentSnapshot)) as AgentConfig;
+    if (patch.vaultIds !== undefined) row.vault_ids = [...patch.vaultIds];
+    row.updated_at = updatedAt;
+    return { outcome: "updated", session: toSessionRow(row) };
   }
 
   async archive(
