@@ -90,7 +90,7 @@ import type { AgentConfig, CredentialConfig, EnvironmentConfig, SessionEvent, Tr
 import { generateEventId, extractTextFromContent, extractTraceFacts, composioPlatformKeyEnvFor, isComposioMcpUrl, mcpSessionContextHeaders, normalizeMcpServerUrl, vaultMcpServersMayAdd, withVaultMcpServers } from "@open-managed-agents/shared";
 import type { TraceFacts, VaultMcpCredentialGroups } from "@open-managed-agents/shared";
 import { DefaultHarness } from "@open-managed-agents/agent/harness/default-loop";
-import { CodexSdkHarness } from "./lib/codex-sdk-harness.js";
+import { CodexSdkHarness, codexSdkToolsOn } from "./lib/codex-sdk-harness.js";
 import { createSdkMemoryPort } from "./lib/sdk-harness-memory.js";
 import {
   autoEnableMemoryForAmbientRule,
@@ -1340,7 +1340,7 @@ const sessionRegistry: SessionRegistry = new SessionRegistry({
     // sandboxed path — an agent computer included — mounts /mnt/memory.
     const hostWorkdirMemory =
       (harness === "claude-agent-sdk" && claudeSdkToolsOn(input.sandbox) === "host") ||
-      (harness === "codex-sdk" && input.sandbox.sandboxCapabilities?.().scope !== "agent");
+      (harness === "codex-sdk" && codexSdkToolsOn(input.sandbox) === "host");
     // Setup sessions get no memory reminders (and no store attached), so
     // skip the listing work for them entirely.
     const memoryContext = isSetup

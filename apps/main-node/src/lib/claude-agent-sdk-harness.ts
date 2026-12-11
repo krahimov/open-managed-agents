@@ -32,10 +32,12 @@
  *     sign in, and its only tools are the session's prepared ones
  *     (ctx.tools: shell, files, browser, MCP, platform), which execute on
  *     the session's cloud sandbox and reach it over a loopback MCP bridge.
- *     Used for agent computers, and for every session once the operator
+ *     Used for agent computers, for every session once the operator
  *     restricts the engine with OMA_CLAUDE_ALLOWED_AGENTS (a hosted,
  *     multi-tenant deployment), where host tools would hand any tenant's
- *     agent this server's secrets.
+ *     agent this server's secrets, and for every session, always, under
+ *     OMA_REQUIRE_ISOLATED_SANDBOX=1. In that mode a working session with
+ *     no session sandbox is refused: there is no fallback to host tools.
  *
  * A setup session under either of those conditions is isolated the same
  * way, except that its only tools are the in-process oma_setup and
@@ -85,6 +87,7 @@ import {
 import { startMcpHttpBridge, type McpHttpBridge } from "./mcp-http-bridge.js";
 import { codexComputerTools } from "./codex-computer-tools.js";
 import { claudeSdkAllowed } from "./engine-allowlist.js";
+import { sandboxIsolationRequired } from "./sandbox-isolation.js";
 
 export { claudeSdkAllowed };
 
@@ -500,11 +503,14 @@ type EnvLike = Record<string, string | undefined>;
 
 /**
  * Where a claude-agent-sdk session's tools run (see the file header).
- * "sandbox" for an agent computer, and for any remote sandbox once the
- * operator has restricted the engine (OMA_CLAUDE_ALLOWED_AGENTS is set).
- * Otherwise "host", as before.
+ * Always "sandbox" under OMA_REQUIRE_ISOLATED_SANDBOX=1, whatever the
+ * sandbox is (every sandbox the engine builds in that mode is isolated, and
+ * run() refuses a working turn that has none). Otherwise "sandbox" for an
+ * agent computer, and for any remote sandbox once the operator has
+ * restricted the engine (OMA_CLAUDE_ALLOWED_AGENTS is set); else "host".
  */
 export function claudeSdkToolsOn(sandbox: SandboxLike, env: EnvLike = process.env): "host" | "sandbox" {
+  if (sandboxIsolationRequired(env)) return "sandbox";
   if (typeof sandbox?.sandboxCapabilities !== "function") return "host";
   if (sandbox.sandboxCapabilities()?.scope === "agent") return "sandbox";
   return env.OMA_CLAUDE_ALLOWED_AGENTS !== undefined ? "sandbox" : "host";
@@ -1101,6 +1107,20 @@ export class ClaudeAgentSdkHarness {
     // needs no sandbox.
     const toolsOn = claudeSdkToolsOn(runtime.sandbox);
     const restricted = process.env.OMA_CLAUDE_ALLOWED_AGENTS !== undefined;
+    // Host isolation (OMA_REQUIRE_ISOLATED_SANDBOX=1): tools only ever run in
+    // the session's own isolated sandbox. A working turn without one is
+    // refused rather than handed this host.
+    if (sandboxIsolationRequired(process.env)) {
+      if (toolsOn !== "sandbox") {
+        fail("OMA_REQUIRE_ISOLATED_SANDBOX=1: the claude-agent-sdk harness refuses host tools.");
+      }
+      if (!isSetup && typeof runtime.sandbox?.exec !== "function") {
+        fail(
+          "OMA_REQUIRE_ISOLATED_SANDBOX=1: this session has no isolated sandbox for the agent's tools, " +
+            "and the claude-agent-sdk harness never runs them on this host. Give the agent a cloud environment.",
+        );
+      }
+    }
     if (restricted) {
       if (!claudeSdkAllowed(process.env, ctx.tenant_id, ctx.agent.id ?? "")) {
         fail("Claude subscription access on this server is restricted to operator-approved agents.");

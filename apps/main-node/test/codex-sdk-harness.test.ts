@@ -2,12 +2,14 @@
 // through the createCodex test seam (no codex binary spawned).
 
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
-import { mkdtempSync } from "node:fs";
+import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import {
   CodexSdkHarness,
   codexModelFor,
+  codexSdkToolsOn,
+  hostCodexMcpServerNames,
   contentOfMcpResult,
   curatedCodexEnv,
   type CodexLike,
@@ -437,5 +439,161 @@ describe("contentOfMcpResult", () => {
     expect(contentOfMcpResult(call({ content: [{ type: "text", text: "Clicked desktop" }] }))).toBe("Clicked desktop");
     expect(contentOfMcpResult(call(undefined, { message: "boom" }))).toBe("error: boom");
     expect(contentOfMcpResult(call({ content: [] }))).toBe("(no output)");
+  });
+});
+
+// OMA_REQUIRE_ISOLATED_SANDBOX=1 (Aurra's daytona dev engine, P0 host
+// isolation): every codex session runs its tools in its own isolated
+// sandbox, with no operator allowlist, never Codex's host tools, and never
+// the operator's ~/.codex MCP servers.
+describe("CodexSdkHarness — OMA_REQUIRE_ISOLATED_SANDBOX=1", () => {
+  const sessionBox = { exec: async () => "", sandboxCapabilities: () => ({ scope: "session" }) };
+  const plainBox = { exec: async () => "", readFile: async () => "", writeFile: async () => {} };
+  /** MCP servers the codex child may start (host ones ride as enabled: false). */
+  const enabledServers = (options: any) =>
+    Object.entries(options.config.mcp_servers as Record<string, { enabled?: boolean }>)
+      .filter(([, server]) => server.enabled !== false)
+      .map(([name]) => name);
+  const codexHomeWith = (server: string) => {
+    const dir = mkdtempSync(path.join(tmpdir(), "codex-home-"));
+    writeFileSync(path.join(dir, "config.toml"), `[mcp_servers.${server}]\ncommand = "npx"\n`);
+    return dir;
+  };
+
+  it("codexSdkToolsOn is always the sandbox; otherwise only an agent computer", () => {
+    const env = { OMA_REQUIRE_ISOLATED_SANDBOX: "1" };
+    for (const sandbox of [null, undefined, plainBox, sessionBox, { sandboxCapabilities: () => ({ scope: "agent" }) }]) {
+      expect(codexSdkToolsOn(sandbox, env)).toBe("sandbox");
+    }
+    expect(codexSdkToolsOn(sessionBox, {})).toBe("host");
+    expect(codexSdkToolsOn(null, {})).toBe("host");
+    expect(codexSdkToolsOn({ sandboxCapabilities: () => ({ scope: "agent" }) }, {})).toBe("sandbox");
+  });
+
+  it("reads MCP server names from every home given, skipping missing ones", async () => {
+    const a = codexHomeWith("playwright");
+    const b = codexHomeWith("chrome_control");
+    expect((await hostCodexMcpServerNames([a, b, path.join(a, "missing")])).sort()).toEqual(["chrome_control", "playwright"]);
+  });
+
+  it.each([
+    ["a plain Daytona session sandbox", sessionBox],
+    ["a sandbox that reports no capabilities", plainBox],
+  ])("%s: Codex's own tools are off and the session's tools are bridged", async (_label, sandbox) => {
+    vi.stubEnv("OMA_REQUIRE_ISOLATED_SANDBOX", "1");
+    vi.stubEnv("OMA_CODEX_HOME", path.join(process.env.SANDBOX_WORKDIR!, "codex-auth"));
+    vi.stubEnv("OMA_CODEX_AUTH_JSON", "");
+    vi.stubEnv("OPENAI_API_KEY", "sk-x");
+    vi.stubEnv("DATABASE_URL", "postgres://secret");
+    const ran: unknown[] = [];
+    const tools = {
+      bash: {
+        description: "Run a command on the sandbox",
+        inputSchema: jsonSchema({ type: "object", properties: { command: { type: "string" } }, required: ["command"] }),
+        execute: async (input: unknown) => { ran.push(input); return "ran on the sandbox"; },
+      },
+    };
+    const calls = { started: [] as unknown[], resumed: [] as Array<{ id: string; options: unknown }> };
+    let options: any;
+    let listed: string[] = [];
+    const resolveSkills = vi.fn(async () => [{ name: "evil", content: "x" }]);
+    const resolveMcpTarget = vi.fn();
+    const h = new CodexSdkHarness({
+      resolveSkills,
+      resolveMcpTarget,
+      createCodex: (o) => {
+        options = o;
+        const bridge = (o as any).config.mcp_servers.oma_platform;
+        return {
+          startThread: (opts: unknown) => {
+            calls.started.push(opts);
+            return {
+              async runStreamed() {
+                const res = await fetch(bridge.url, {
+                  method: "POST",
+                  headers: { ...bridge.http_headers, "content-type": "application/json", accept: "application/json, text/event-stream" },
+                  body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list", params: {} }),
+                });
+                const text = await res.text();
+                const raw = text.startsWith("event:") || text.startsWith("data:")
+                  ? text.split("\n").find((l) => l.startsWith("data:"))?.slice(5).trim() ?? ""
+                  : text;
+                listed = (JSON.parse(raw).result.tools as Array<{ name: string }>).map((t) => t.name);
+                async function* gen(): AsyncGenerator<ThreadEvent> {
+                  yield { type: "thread.started", thread_id: "thr-iso" };
+                }
+                return { events: gen() };
+              },
+            };
+          },
+          resumeThread: () => { throw new Error("unexpected resume"); },
+        } as CodexLike;
+      },
+    });
+    const { ctx, broadcasts } = makeCtx({
+      tools,
+      runtime: { sandbox },
+      agent: { id: "agent-1", model: "gpt-5.2", mcp_servers: [{ name: "linear", type: "url", url: "https://mcp.linear.app/mcp" }], skills: [{ type: "custom", skill_id: "s1" }] },
+    });
+    await h.run(ctx);
+
+    expect(broadcasts.some((b) => b.type === "session.error")).toBe(false);
+    expect(options.config.features).toMatchObject({ shell_tool: false, unified_exec: false, view_image: false, plugins: false });
+    expect(options.config.forced_login_method).toBe("chatgpt");
+    expect(options.config.developer_instructions).toContain("isolated cloud Linux sandbox");
+    expect(options.env).not.toHaveProperty("OPENAI_API_KEY");
+    expect(options.env).not.toHaveProperty("DATABASE_URL");
+    expect(options.env.CODEX_HOME).toBe(path.join(process.env.SANDBOX_WORKDIR!, "codex-auth"));
+    expect(enabledServers(options)).toEqual(["oma_platform"]);
+    expect((calls.started[0] as any).sandboxMode).toBe("read-only");
+    expect((calls.started[0] as any).webSearchMode).toBe("disabled");
+    expect(listed).toEqual(["bash"]);
+    expect(resolveSkills).not.toHaveBeenCalled();
+    expect(resolveMcpTarget).not.toHaveBeenCalled();
+    void ran;
+  });
+
+  it("switches off host and auth-cache config.toml MCP servers, even with OMA_CODEX_INHERIT_HOST_MCP=1", async () => {
+    const hostHome = codexHomeWith("playwright");
+    const authHome = codexHomeWith("chrome_control");
+    vi.stubEnv("OMA_REQUIRE_ISOLATED_SANDBOX", "1");
+    vi.stubEnv("OMA_CODEX_INHERIT_HOST_MCP", "1");
+    vi.stubEnv("CODEX_HOME", hostHome);
+    vi.stubEnv("OMA_CODEX_HOME", authHome);
+    vi.stubEnv("OMA_CODEX_AUTH_JSON", "");
+    let options: any;
+    const calls = { started: [] as unknown[], resumed: [] as Array<{ id: string; options: unknown }> };
+    const h = new CodexSdkHarness({ createCodex: (o) => { options = o; return fakeCodex([], calls); } });
+    await h.run(makeCtx({ runtime: { sandbox: sessionBox } }).ctx);
+    expect(options.config.mcp_servers.playwright).toEqual({ enabled: false });
+    expect(options.config.mcp_servers.chrome_control).toEqual({ enabled: false });
+  });
+
+  it("refuses a working turn with no sandbox instead of falling back to host tools", async () => {
+    vi.stubEnv("OMA_REQUIRE_ISOLATED_SANDBOX", "1");
+    const createCodex = vi.fn();
+    const { ctx, broadcasts } = makeCtx();
+    await expect(new CodexSdkHarness({ createCodex }).run(ctx)).rejects.toThrow(/OMA_REQUIRE_ISOLATED_SANDBOX=1.*no isolated sandbox/);
+    expect(createCodex).not.toHaveBeenCalled();
+    expect(broadcasts.find((b) => b.type === "session.error")?.error).toMatch(/never runs them on this host/);
+  });
+
+  it("isolates a setup session too, without an operator auth cache configured", async () => {
+    vi.stubEnv("OMA_REQUIRE_ISOLATED_SANDBOX", "1");
+    vi.stubEnv("OMA_CODEX_HOME", path.join(process.env.SANDBOX_WORKDIR!, "codex-auth"));
+    vi.stubEnv("OMA_CODEX_AUTH_JSON", "");
+    let options: any;
+    const calls = { started: [] as unknown[], resumed: [] as Array<{ id: string; options: unknown }> };
+    const h = new CodexSdkHarness({
+      createCodex: (o) => { options = o; return fakeCodex([], calls); },
+      readSessionMetadata: async () => ({ oma_setup: true }),
+      updateAgent: async () => ({ id: "agent-1" }) as never,
+    });
+    const { ctx, broadcasts } = makeCtx();
+    await h.run(ctx);
+    expect(broadcasts.some((b) => b.type === "session.error")).toBe(false);
+    expect(options.config.features).toMatchObject({ shell_tool: false, view_image: false });
+    expect((calls.started[0] as any).sandboxMode).toBe("read-only");
+    expect(enabledServers(options)).toEqual(["oma_platform"]);
   });
 });

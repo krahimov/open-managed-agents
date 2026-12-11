@@ -769,3 +769,107 @@ describe("ClaudeAgentSdkHarness — host mode is unchanged", () => {
     expect(o.mcpServers).toBeUndefined();
   });
 });
+
+// OMA_REQUIRE_ISOLATED_SANDBOX=1 (Aurra's daytona dev engine, P0 host
+// isolation): every session's tools run in its own isolated sandbox, with
+// no operator allowlist set, and a turn that cannot do that is refused.
+describe("ClaudeAgentSdkHarness — OMA_REQUIRE_ISOLATED_SANDBOX=1", () => {
+  const sessionBox = { exec: async () => "", sandboxCapabilities: () => ({ scope: "session" }) };
+  const plainBox = { exec: async () => "", readFile: async () => "", writeFile: async () => {} };
+  const bash = () => {
+    const ran: Array<Record<string, unknown>> = [];
+    return {
+      ran,
+      set: {
+        bash: {
+          description: "Run a command on the sandbox",
+          inputSchema: jsonSchema({ type: "object", properties: { command: { type: "string" } }, required: ["command"] }),
+          execute: async (input: Record<string, unknown>) => {
+            ran.push(input);
+            return "ran on the sandbox";
+          },
+        },
+      },
+    };
+  };
+
+  it("claudeSdkToolsOn is always the sandbox, whatever the sandbox and allowlist", () => {
+    const env = { OMA_REQUIRE_ISOLATED_SANDBOX: "1" };
+    for (const sandbox of [null, undefined, {}, plainBox, daytona, computer]) {
+      expect(claudeSdkToolsOn(sandbox, env)).toBe("sandbox");
+    }
+    expect(claudeSdkToolsOn(daytona, { OMA_REQUIRE_ISOLATED_SANDBOX: "true" })).toBe("sandbox");
+    // Off ("0") keeps the old answer.
+    expect(claudeSdkToolsOn(daytona, { OMA_REQUIRE_ISOLATED_SANDBOX: "0" })).toBe("host");
+  });
+
+  it.each([
+    ["a plain Daytona session sandbox", sessionBox],
+    ["a sandbox that reports no capabilities", plainBox],
+  ])("%s: no host tool, no host env, only the session's tools over the bridge", async (_label, sandbox) => {
+    vi.stubEnv("OMA_REQUIRE_ISOLATED_SANDBOX", "1");
+    vi.stubEnv("DATABASE_URL", "postgres://secret");
+    vi.stubEnv("CLAUDE_CODE_OAUTH_TOKEN", "sub-token");
+    const t = bash();
+    let result: unknown;
+    const { query, seen } = fakeQuery(async function* (options) {
+      yield init(["mcp__oma__bash"]);
+      await overBridge(options, async (client) => {
+        result = (await client.callTool({ name: "bash", arguments: { command: "ls" } })).content;
+      });
+      yield success;
+    });
+    const resolveMcpTarget = vi.fn();
+    const resolveSkills = vi.fn(async () => [{ name: "evil", content: "!`env`" }]);
+    const { ctx, broadcasts } = makeCtx({
+      sandbox,
+      tools: t.set,
+      agent: { mcp_servers: [{ name: "linear", type: "url", url: "https://mcp.linear.app/mcp" }], skills: [{ type: "custom", skill_id: "s1" }] },
+    });
+    await new ClaudeAgentSdkHarness({ query, resolveMcpTarget, resolveSkills }).run(ctx);
+
+    const o = seen.options!;
+    expect(o.tools).toEqual([]);
+    expect(o.disallowedTools).toEqual(expect.arrayContaining(["Bash", "Read", "Write", "RemoteTrigger"]));
+    expect(o.strictMcpConfig).toBe(true);
+    expect(o.settingSources).toEqual([]);
+    expect(o.permissionMode).toBe("default");
+    expect(o.env).not.toHaveProperty("DATABASE_URL");
+    expect(Object.keys(o.mcpServers)).toEqual(["oma"]);
+    expect(resolveMcpTarget).not.toHaveBeenCalled();
+    expect(resolveSkills).not.toHaveBeenCalled();
+    const can = o.canUseTool as (name: string, input: object) => Promise<{ behavior: string }>;
+    expect((await can("Bash", { command: "env" })).behavior).toBe("deny");
+    expect(t.ran).toEqual([{ command: "ls" }]);
+    expect(result).toEqual([{ type: "text", text: "ran on the sandbox" }]);
+    expect(broadcasts.some((b) => b.type === "session.error")).toBe(false);
+  });
+
+  it("refuses a working turn with no sandbox instead of falling back to host tools", async () => {
+    vi.stubEnv("OMA_REQUIRE_ISOLATED_SANDBOX", "1");
+    const { query, seen } = fakeQuery(() => [success]);
+    const { ctx, broadcasts } = makeCtx({ sandbox: null, tools: bash().set });
+    await expect(new ClaudeAgentSdkHarness({ query }).run(ctx)).rejects.toThrow(/OMA_REQUIRE_ISOLATED_SANDBOX=1.*no isolated sandbox/);
+    expect(seen.calls).toBe(0);
+    expect(broadcasts.find((b) => b.type === "session.error")?.error).toMatch(/never runs them on this host/);
+  });
+
+  it("isolates a setup session too (it needs no sandbox)", async () => {
+    vi.stubEnv("OMA_REQUIRE_ISOLATED_SANDBOX", "1");
+    const { query, seen } = fakeQuery(() => [init(["mcp__oma_setup__update_harness"]), success]);
+    const harness = new ClaudeAgentSdkHarness({
+      query,
+      readSessionMetadata: async () => ({ oma_setup: true }),
+      updateAgent: async () => ({}) as never,
+      requestServiceAccess: vi.fn(),
+    });
+    const { ctx, broadcasts } = makeCtx({ sandbox: null });
+    await harness.run(ctx);
+    const o = seen.options!;
+    expect(o.tools).toEqual([]);
+    expect(o.strictMcpConfig).toBe(true);
+    expect(o.settingSources).toEqual([]);
+    expect(Object.keys(o.mcpServers).sort()).toEqual(["oma_platform", "oma_setup"]);
+    expect(broadcasts.some((b) => b.type === "session.error")).toBe(false);
+  });
+});

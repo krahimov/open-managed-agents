@@ -65,6 +65,7 @@ import type { HarnessPatch, McpTarget } from "./claude-agent-sdk-harness.js";
 import { startMcpHttpBridge, type BridgeTool, type McpHttpBridge } from "./mcp-http-bridge.js";
 import { codexComputerTools, computerCodexEnv, COMPUTER_CODEX_FEATURES } from "./codex-computer-tools.js";
 import { codexSdkAllowed } from "./engine-allowlist.js";
+import { sandboxIsolationRequired } from "./sandbox-isolation.js";
 import {
   buildSetupPrompt,
   harnessView,
@@ -248,18 +249,45 @@ export function codexReasoningEffort(
 
 /** Server names under [mcp_servers.*] in the host operator's codex config.
  *  Best-effort regex scan — enough to enumerate names for enabled=false. */
-async function hostCodexMcpServerNames(): Promise<string[]> {
-  try {
-    const home = process.env.CODEX_HOME ?? path.join(homedir(), ".codex");
-    const toml = await readFile(path.join(home, "config.toml"), "utf8");
-    const names = new Set<string>();
+/**
+ * The MCP server names declared in each of `homes`' config.toml (default:
+ * the host's CODEX_HOME, else ~/.codex). A missing or unreadable file
+ * declares none.
+ */
+export async function hostCodexMcpServerNames(
+  homes: string[] = [process.env.CODEX_HOME ?? path.join(homedir(), ".codex")],
+): Promise<string[]> {
+  const names = new Set<string>();
+  for (const home of new Set(homes)) {
+    let toml: string;
+    try {
+      toml = await readFile(path.join(home, "config.toml"), "utf8");
+    } catch {
+      continue;
+    }
     for (const m of toml.matchAll(/^\s*\[mcp_servers\.("?)([^\].".]+)\1(?:\.[^\]]+)?\]/gm)) {
       names.add(m[2]);
     }
-    return [...names];
-  } catch {
-    return [];
   }
+  return [...names];
+}
+
+type SandboxLike = { sandboxCapabilities?: () => { scope?: string } | undefined } | null | undefined;
+
+/**
+ * Where a codex-sdk session's tools run. "sandbox": Codex's own shell,
+ * patch and image tools are off and its only tools are the session's
+ * prepared ones (ctx.tools), bridged to the session sandbox. Used for an
+ * agent computer, and for every session, always, under
+ * OMA_REQUIRE_ISOLATED_SANDBOX=1 (run() refuses a working turn that has no
+ * sandbox; there is no fallback to host tools). Otherwise "host".
+ */
+export function codexSdkToolsOn(
+  sandbox: SandboxLike,
+  env: Record<string, string | undefined> = process.env,
+): "host" | "sandbox" {
+  if (sandboxIsolationRequired(env)) return "sandbox";
+  return sandbox?.sandboxCapabilities?.()?.scope === "agent" ? "sandbox" : "host";
 }
 
 function sandboxModeFromEnv(): "read-only" | "workspace-write" | "danger-full-access" {
@@ -592,7 +620,11 @@ export class CodexSdkHarness {
     const runtime = ctx.runtime;
     const sessionId = ctx.session_id ?? "unknown-session";
     const tenantId = ctx.tenant_id ?? "default";
-    const computer = ctx.runtime.sandbox?.sandboxCapabilities?.().scope === "agent";
+    /** An agent computer (a persistent, agent-scoped Daytona box). */
+    const agentComputer = ctx.runtime.sandbox?.sandboxCapabilities?.().scope === "agent";
+    /** Every tool runs in the session sandbox; none of Codex's own. */
+    const computer = codexSdkToolsOn(ctx.runtime.sandbox) === "sandbox";
+    const isolationRequired = sandboxIsolationRequired(process.env);
     const cwd = workdirFor(sessionId);
     await mkdir(cwd, { recursive: true });
 
@@ -605,7 +637,7 @@ export class CodexSdkHarness {
     // Bind both tenant and agent, and require the isolated computer path.
     // (engine-allowlist.ts: the same parse the console's engine list uses.)
     if (process.env.OMA_CODEX_ALLOWED_AGENTS !== undefined) {
-      if (!codexSdkAllowed(process.env, ctx.tenant_id, ctx.agent.id) || !computer) {
+      if (!codexSdkAllowed(process.env, ctx.tenant_id, ctx.agent.id) || !agentComputer) {
         fail("Codex subscription access is restricted to operator-approved agents with a cloud computer.");
       }
     }
@@ -616,6 +648,18 @@ export class CodexSdkHarness {
     // in-process transport.
     const sessionMeta = await this.#deps.readSessionMetadata?.(tenantId, sessionId);
     const isSetup = sessionMeta?.["oma_setup"] === true && !!this.#deps.updateAgent;
+    // Host isolation (OMA_REQUIRE_ISOLATED_SANDBOX=1): tools only ever run in
+    // the session's own isolated sandbox. A working turn without one is
+    // refused rather than handed this host.
+    if (isolationRequired) {
+      if (!computer) fail("OMA_REQUIRE_ISOLATED_SANDBOX=1: the codex-sdk harness refuses host tools.");
+      if (!isSetup && typeof ctx.runtime.sandbox?.exec !== "function") {
+        fail(
+          "OMA_REQUIRE_ISOLATED_SANDBOX=1: this session has no isolated sandbox for the agent's tools, " +
+            "and the codex-sdk harness never runs them on this host. Give the agent a cloud environment.",
+        );
+      }
+    }
     // Hosted setup uses the operator-configured private cache even though
     // its planning-only runtime has no computer. Keep local CLI login behavior
     // when a self-hosted operator has not configured a separate auth cache.
@@ -749,8 +793,21 @@ export class CodexSdkHarness {
     // browser-control REPL to try to drive their signed-in Chrome. Ambient
     // sessions run unattended, so that's off by default; set
     // OMA_CODEX_INHERIT_HOST_MCP=1 to opt back in.
+    // An isolated session (an agent computer, or any session under
+    // OMA_REQUIRE_ISOLATED_SANDBOX=1) never inherits them, and also switches
+    // off those of its own auth cache's config.toml, which is the host's
+    // ~/.codex when an operator points OMA_CODEX_HOME there.
+    // A private, persistent auth cache; seed once so CLI token refresh survives deploys.
+    // Operators opt in to subscription auth. Never copy these credentials into Daytona.
+    const authHome = path.resolve(process.env.OMA_CODEX_HOME ?? path.join(process.env.SANDBOX_WORKDIR ?? "./data/sandboxes", "codex-auth"));
     const hostServerNames =
-      (isolated || process.env.OMA_CODEX_INHERIT_HOST_MCP === "1") ? [] : await hostCodexMcpServerNames();
+      !isolated && process.env.OMA_CODEX_INHERIT_HOST_MCP === "1"
+        ? []
+        : await hostCodexMcpServerNames(
+            isolated
+              ? [authHome, process.env.CODEX_HOME ?? path.join(homedir(), ".codex")]
+              : [process.env.CODEX_HOME ?? path.join(homedir(), ".codex")],
+          );
     const mcpServers: Record<string, Record<string, string | boolean | Record<string, string>>> = {
       ...Object.fromEntries(
         hostServerNames
@@ -759,9 +816,6 @@ export class CodexSdkHarness {
       ),
       ...omaServers,
     };
-    // A private, persistent auth cache; seed once so CLI token refresh survives deploys.
-    // Operators opt in to subscription auth. Never copy these credentials into Daytona.
-    const authHome = path.resolve(process.env.OMA_CODEX_HOME ?? path.join(process.env.SANDBOX_WORKDIR ?? "./data/sandboxes", "codex-auth"));
     if (isolated) {
       await mkdir(authHome, { recursive: true, mode: 0o700 });
       await chmod(authHome, 0o700);
@@ -783,7 +837,9 @@ export class CodexSdkHarness {
         ...(isolated ? {
           features: COMPUTER_CODEX_FEATURES,
           forced_login_method: "chatgpt",
-          developer_instructions: isSetup ? (ctx.systemPrompt || buildSetupPrompt(ctx.agent)) : "All files, shell commands, browser actions and desktop actions use the oma_platform MCP tools. They run on your persistent cloud Linux computer. Local shell and image tools are disabled; the local process has a read-only sandbox. Do not use local apply_patch. Your workspace is /workspace on the remote computer. " + ctx.systemPrompt,
+          developer_instructions: isSetup ? (ctx.systemPrompt || buildSetupPrompt(ctx.agent)) : (agentComputer
+            ? "All files, shell commands, browser actions and desktop actions use the oma_platform MCP tools. They run on your persistent cloud Linux computer."
+            : "All files and shell commands use the oma_platform MCP tools. They run on your isolated cloud Linux sandbox.") + " Local shell and image tools are disabled; the local process has a read-only sandbox. Do not use local apply_patch. Your workspace is /workspace on the remote computer. " + ctx.systemPrompt,
         } : {}),
         ...(Object.keys(mcpServers).length > 0 ? { mcp_servers: mcpServers } : {}),
       },
