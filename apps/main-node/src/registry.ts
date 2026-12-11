@@ -45,7 +45,12 @@ import type {
   SessionEvent,
   UserMessageEvent,
 } from "@open-managed-agents/shared";
-import { applySessionModelOverride } from "./lib/session-model-override.js";
+import {
+  applySessionModelOverride,
+  isScheduledTurn,
+  isSdkHarness,
+  readSessionModelOverride,
+} from "./lib/session-model-override.js";
 import { mountResources } from "@open-managed-agents/agent/runtime/resource-mounter";
 import type { LanguageModel } from "ai";
 import { getLogger } from "@open-managed-agents/observability";
@@ -692,6 +697,7 @@ export class SessionRegistry {
       // harness all see the effective values with no extra plumbing.
       const applySessionReasoningOverride = async (
         agent: AgentConfig | null,
+        turn?: { event?: { id?: string; metadata?: unknown } },
       ): Promise<AgentConfig | null> => {
         if (!agent) return agent;
         try {
@@ -700,11 +706,19 @@ export class SessionRegistry {
             .bind(tenantId, sessionId)
             .first<{ metadata: string | Record<string, unknown> | null }>();
           const raw = row?.metadata;
-          const meta = (raw == null
+          let meta = (raw == null
             ? null
             : typeof raw === "string"
               ? JSON.parse(raw)
               : raw) as Record<string, unknown> | null;
+          // A scheduled turn (the bot's own `schedule` wakeup) never runs on
+          // a session's subscription engine: scheduled work stays on the
+          // agent's own engine (the operator's rule for subscriptions), and
+          // such turns skip any admission cap the client keeps.
+          if (meta && isScheduledTurn(turn?.event) && isSdkHarness(readSessionModelOverride(meta).harness)) {
+            const { harness: _h, model: _m, ...rest } = meta;
+            meta = rest;
+          }
           return await applySessionModelOverride(
             agent,
             meta,
@@ -723,7 +737,7 @@ export class SessionRegistry {
         tenantId,
         adapter,
         sandbox,
-        loadAgent: async (agentId) => {
+        loadAgent: async (agentId, turn) => {
           // A Composio-scoped agent's session must not keep the shared
           // vault (tenant-wide router): fix it, or refuse the turn.
           await this.deps.reconcileSessionScope?.(tenantId, sessionId, agentId);
@@ -734,7 +748,7 @@ export class SessionRegistry {
           // the setup agent re-applies old values over the user's edits.
           if (sessionRuntime.isSetup) {
             const live = await this.deps.agentsService.get({ tenantId, agentId });
-            if (live) return applySessionReasoningOverride(live);
+            if (live) return applySessionReasoningOverride(live, turn);
           }
           // Prefer the session's frozen agent snapshot (CF SessionDO
           // parity). The snapshot carries per-session enrichments the live
@@ -753,10 +767,10 @@ export class SessionRegistry {
           // while new sessions already had them.
           const agentSnapshot = await this.loadAgentSnapshot(sessionId, tenantId);
           if (agentSnapshot && (!agentSnapshot.id || agentSnapshot.id === agentId)) {
-            return applySessionReasoningOverride(agentSnapshot);
+            return applySessionReasoningOverride(agentSnapshot, turn);
           }
           const row = await this.deps.agentsService.get({ tenantId, agentId });
-          return applySessionReasoningOverride(row ?? null);
+          return applySessionReasoningOverride(row ?? null, turn);
         },
         // Memory + outputs mounting happens in the orchestrator above.
         // SessionStateMachine still accepts the hooks for CF parity but

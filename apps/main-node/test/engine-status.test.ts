@@ -155,6 +155,11 @@ describe("createEngineStatus", () => {
       claudeProbe: probe,
     });
     expect((await other.status("default")).claude.allowed).toBe(false);
+    // Not allowed: nothing about the operator's own account.
+    const hidden = (await other.status("default")).claude as unknown as Record<string, unknown>;
+    expect(hidden).toMatchObject({ logged_in: false, method: "none" });
+    expect(hidden).not.toHaveProperty("plan");
+    expect(hidden).not.toHaveProperty("expires_at");
     const some = createEngineStatus({
       env: { OMA_ENABLE_CLAUDE_AGENT_SDK: "1", OMA_CLAUDE_ALLOWED_AGENTS: "default/agent_1" },
       claudeProbe: probe,

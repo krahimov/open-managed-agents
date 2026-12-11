@@ -196,8 +196,9 @@ export function createEngineStatus(deps: EngineStatusDeps) {
     const enabled = env.OMA_ENABLE_CLAUDE_AGENT_SDK === "1";
     const approvals = claudeSdkApprovals(env, tenantId);
     const allowed = enabled && (approvals.all || approvals.agents.length > 0);
-    // Switched off: no process is spawned for a status read.
-    const auth: ClaudeAuthState = enabled ? await claudeAuth() : { logged_in: false, method: "none" };
+    // Switched off, or this workspace may not use it: no process is spawned
+    // and nothing about the operator's own account (plan, expiry) is shown.
+    const auth: ClaudeAuthState = allowed ? await claudeAuth() : { logged_in: false, method: "none" };
     return {
       claude: {
         enabled,

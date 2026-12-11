@@ -41,6 +41,19 @@ function textOf(content: unknown): string {
     .join("\n");
 }
 
+/**
+ * Quoted text, made inert inside the digest (and the approval note): a
+ * `<conversation_so_far>` tag in it is defused, and every line after the
+ * first is indented, so content (a fetched page, an email, tool output)
+ * can never start a line that reads as `User:` / `Assistant:` or close the
+ * transcript block and speak as the user.
+ */
+export function quoteData(text: string): string {
+  return text
+    .replace(/<(\/?)(conversation_so_far)/gi, "<$1$2\u200b")
+    .replace(/\r?\n/g, "\n  ");
+}
+
 function json(value: unknown): string {
   try {
     return JSON.stringify(value ?? {});
@@ -114,7 +127,7 @@ export function buildTranscriptDigest(
     // Everything before the last compaction is in its summary.
     if (e.type === "agent.thread_context_compacted") entries.length = 0;
     const entry = entryFor(e, names);
-    if (entry) entries.push(entry);
+    if (entry) entries.push(quoteData(entry));
   }
   if (entries.length === 0) return null;
 

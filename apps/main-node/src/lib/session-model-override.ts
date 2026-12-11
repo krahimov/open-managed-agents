@@ -177,3 +177,16 @@ export function ambientSessionMetadata(
   if (typeof m.model === "string" && m.model.trim()) out.model = m.model.trim();
   return out;
 }
+
+/**
+ * A turn the session scheduled for itself: a `schedule` wakeup
+ * (node-session-wakeups.ts logs it as `sevt_wk_*` with
+ * `metadata.kind: "wakeup"`). Such turns run on the agent's own engine,
+ * never on a session's subscription override.
+ */
+export function isScheduledTurn(event: { id?: string; metadata?: unknown } | undefined): boolean {
+  if (!event) return false;
+  if (typeof event.id === "string" && event.id.startsWith("sevt_wk_")) return true;
+  const m = event.metadata as { kind?: unknown } | null | undefined;
+  return !!m && typeof m === "object" && m.kind === "wakeup";
+}

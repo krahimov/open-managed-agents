@@ -93,7 +93,12 @@ export interface SessionMachineDeps {
 
   /** Look up the agent config. CF reads from a snapshot or the agents
    *  store; Node reads from agentsService. */
-  loadAgent(agentId: string): Promise<AgentConfig | null>;
+  loadAgent(
+    agentId: string,
+    /** The event that starts this turn (absent on paths with no input
+     *  event). Lets the host tell scheduled turns (wakeups) from chat. */
+    turn?: { event?: { id?: string; type?: string; metadata?: unknown } },
+  ): Promise<AgentConfig | null>;
 
   /** Bind a memory store into the sandbox. Phase 2 keeps the loop in
    *  the shell to avoid pulling memory-store types into this package;
@@ -404,7 +409,7 @@ export class SessionStateMachine {
 
     if (opts.recoverOrphans) await this.onWake(log, { deferIdempotent: resuming });
 
-    const agent = await this.deps.loadAgent(agentId);
+    const agent = await this.deps.loadAgent(agentId, { event: event as { id?: string; type?: string; metadata?: unknown } });
     if (!agent) throw new Error(`agent ${agentId} not found`);
 
     const turnId = nanoid();

@@ -391,6 +391,24 @@ function harnessOverrideOf(metadata: Record<string, unknown> | null | undefined)
   return typeof h === "string" && h ? h : null;
 }
 
+/**
+ * Engine-owned metadata keys (`_oma_*`, e.g. the claude-agent-sdk harness's
+ * `_oma_vendor_session`): only the engine writes them. Dropped from what an
+ * API caller sends, so a copied or hand-set value can't point a session at
+ * another session's vendor conversation.
+ */
+function withoutEngineKeys(
+  metadata: Record<string, unknown> | undefined,
+): Record<string, unknown> | undefined {
+  if (!metadata || typeof metadata !== "object" || Array.isArray(metadata)) return metadata;
+  if (!Object.keys(metadata).some((k) => k.startsWith("_oma_"))) return metadata;
+  return Object.fromEntries(Object.entries(metadata).filter(([k]) => !k.startsWith("_oma_")));
+}
+
+/** Engine-owned keys cleared when a session changes engine: the old
+ *  vendor conversation never saw the turns the other engine ran. */
+const ENGINE_SWITCH_CLEARS = { _oma_vendor_session: null } as const;
+
 /** Session metadata after a merge write (per-key delete on null). */
 function mergedMetadata(
   current: Record<string, unknown> | null | undefined,
@@ -491,6 +509,7 @@ export function buildSessionRoutes(deps: SessionRoutesDeps) {
     const wrappedEnv =
       typeof body.environment === "string" ? body.environment : body.environment?.id;
     if (!agentId) return c.json({ error: "agent is required" }, 400);
+    body.metadata = withoutEngineKeys(body.metadata);
     const overrideError = invalidSessionModelOverride(body.metadata);
     if (overrideError) return c.json({ error: overrideError }, 400);
 
@@ -865,6 +884,7 @@ export function buildSessionRoutes(deps: SessionRoutesDeps) {
       /** Move an idle session to another environment (see below). */
       environment_id?: string;
     }>();
+    body.metadata = withoutEngineKeys(body.metadata);
     const overrideError = invalidSessionModelOverride(body.metadata);
     if (overrideError) return c.json({ error: overrideError }, 400);
     const t = c.var.tenant_id;
@@ -893,6 +913,11 @@ export function buildSessionRoutes(deps: SessionRoutesDeps) {
       const next = mergedMetadata(row.metadata, body.metadata);
       const harnessChanged = harnessOverrideOf(row.metadata) !== harnessOverrideOf(next);
       if (harnessChanged) {
+        // The vendor conversation saved for the old engine is stale from
+        // here on; the next SDK turn starts a new one seeded from the log.
+        if (row.metadata && "_oma_vendor_session" in row.metadata) {
+          body.metadata = { ...body.metadata, ...ENGINE_SWITCH_CLEARS };
+        }
         if (row.archived_at || row.terminated_at || row.status === "terminated") {
           return c.json({ error: "Session is closed and cannot change engine" }, 409);
         }

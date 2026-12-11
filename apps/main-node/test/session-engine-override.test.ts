@@ -18,6 +18,7 @@ import {
   applySessionModelOverride,
   checkSessionEngineOverride,
   harnessOverrideAllowed,
+  isScheduledTurn,
   readSessionModelOverride,
 } from "../src/lib/session-model-override";
 
@@ -130,6 +131,13 @@ describe("applySessionModelOverride (turn overlay)", () => {
     expect(bad).toMatchObject({ harness: "claude-agent-sdk", model: "claude-opus-5-5" });
   });
 
+  it("isScheduledTurn: wakeup turns (sevt_wk_* or metadata.kind wakeup) only", () => {
+    expect(isScheduledTurn({ id: "sevt_wk_row_123" })).toBe(true);
+    expect(isScheduledTurn({ id: "sevt_x", metadata: { kind: "wakeup" } })).toBe(true);
+    expect(isScheduledTurn({ id: "sevt_x", metadata: { kind: "chat" } })).toBe(false);
+    expect(isScheduledTurn(undefined)).toBe(false);
+  });
+
   it("no harness: the old card-checked model override is unchanged", async () => {
     const a = agent({ harness: "claude-agent-sdk" });
     expect((await applySessionModelOverride(a, { model: "card-model" }, known, ON)).model).toBe("card-model");
@@ -217,6 +225,34 @@ describe("POST /v1/sessions and POST|PATCH /v1/sessions/:id with metadata.harnes
     // Clearing the override goes back to the agent's engine.
     expect((await json("PATCH", `/v1/sessions/${id}`, { metadata: { harness: null } })).status).toBe(200);
     expect((await sessions.get({ tenantId: TENANT, sessionId: id }))?.metadata?.harness).toBeUndefined();
+  });
+
+  it("engine-owned _oma_* keys: never taken from a caller, and the vendor session is cleared on a switch", async () => {
+    const { agents, json, sessions } = sessionApp(ON);
+    const bridged = await agents.create({ tenantId: TENANT, input: { name: "b", model: "claude-opus-5-5", sdk_tools: "bridged" } });
+    const stolen = { harness: "claude-agent-sdk", session_id: "11111111-2222-3333-4444-555555555555" };
+    const created = await json("POST", "/v1/sessions", {
+      agent: bridged.id,
+      environment_id: "env_1",
+      metadata: { harness: "claude-agent-sdk", _oma_vendor_session: stolen, tag: "x" },
+    });
+    expect(created.status).toBe(201);
+    const id = ((await created.json()) as { id: string }).id;
+    const meta = async () => (await sessions.get({ tenantId: TENANT, sessionId: id }))?.metadata ?? {};
+    expect(await meta()).not.toHaveProperty("_oma_vendor_session");
+    expect(await meta()).toMatchObject({ tag: "x" });
+
+    // The harness wrote its own id (service-level, not the API).
+    await sessions.update({ tenantId: TENANT, sessionId: id, metadata: { _oma_vendor_session: stolen } });
+    // A caller echoing the whole blob back can't set or change it.
+    await json("PATCH", `/v1/sessions/${id}`, { metadata: { _oma_vendor_session: { ...stolen, session_id: "x".repeat(36) } } });
+    expect((await meta())._oma_vendor_session).toEqual(stolen);
+    // A plain metadata write (no engine change) keeps it.
+    await json("PATCH", `/v1/sessions/${id}`, { metadata: { harness: "claude-agent-sdk", tag: "y" } });
+    expect((await meta())._oma_vendor_session).toEqual(stolen);
+    // An engine switch drops it: the next subscription turn starts fresh from the log.
+    expect((await json("PATCH", `/v1/sessions/${id}`, { metadata: { harness: "default" } })).status).toBe(200);
+    expect(await meta()).not.toHaveProperty("_oma_vendor_session");
   });
 
   it("refuses a switch for a session whose snapshot is native", async () => {

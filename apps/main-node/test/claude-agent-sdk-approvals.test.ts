@@ -46,8 +46,8 @@ type Script = (options: Options, prompt: string, call: number) => AsyncGenerator
 const SID = "sess_claude_approvals";
 const ASK_TOOL = "mcp__linear__delete_issue";
 const success = { type: "result", subtype: "success" };
-const init = (tools: string[], sessionId = "sdk-1") => ({ type: "system", subtype: "init", session_id: sessionId, tools });
-const assistant = (content: unknown[], sessionId = "sdk-1") => ({ type: "assistant", session_id: sessionId, message: { content } });
+const init = (tools: string[], sessionId = "sdk-00001") => ({ type: "system", subtype: "init", session_id: sessionId, tools });
+const assistant = (content: unknown[], sessionId = "sdk-00001") => ({ type: "assistant", session_id: sessionId, message: { content } });
 const toolResult = (id: string, text: string) => ({
   type: "user",
   message: { content: [{ type: "tool_result", tool_use_id: id, content: [{ type: "text", text }] }] },
@@ -124,7 +124,15 @@ async function setup(script: Script, opts: { agent?: Partial<AgentConfig> } = {}
       const gated = JSON.stringify(a.tools ?? []).includes("always_ask");
       const del = {
         description: "Delete a Linear issue",
-        inputSchema: jsonSchema({ type: "object", properties: { id: { type: "string" } }, required: ["id"] }),
+        inputSchema: jsonSchema(
+          { type: "object", properties: { id: { type: "string" } }, required: ["id"] },
+          {
+            validate: (v: unknown) =>
+              typeof (v as { id?: unknown })?.id === "string"
+                ? { success: true as const, value: v as { id: string } }
+                : { success: false as const, error: new Error("id must be a string") },
+          },
+        ),
         ...(gated
           ? {}
           : {
@@ -239,6 +247,27 @@ describe("claude-agent-sdk deferred approvals through machine.ts", () => {
     expect(s.executed).toEqual([]);
   });
 
+  it("an ask call with input that fails the tool's schema opens no card and is closed by the bridge's refusal", async () => {
+    let res: any;
+    const s = await setup(async function* (options, _p, call) {
+      if (call !== 1) return;
+      yield init(["mcp__oma__bash", `mcp__oma__${ASK_TOOL}`]);
+      const block = { type: "tool_use", id: "toolu_BAD", name: `mcp__oma__${ASK_TOOL}`, input: { id: 42 } };
+      yield assistant([block]);
+      res = await callBridge(options, ASK_TOOL, { id: 42 }, { "claudecode/toolUseId": "toolu_BAD" });
+      yield toolResult("toolu_BAD", res.content[0].text);
+      yield assistant([{ type: "text", text: "That input was wrong." }]);
+      yield success;
+    });
+    const r = await s.turn(userMsg("delete 42"));
+    expect(res.isError).toBe(true);
+    expect(r.stopReason).toEqual({ type: "end_turn" });
+    const events = await s.log();
+    expect(events.some((e) => e.evaluated_permission === "ask")).toBe(false);
+    const closed = events.filter((e) => e.type === "agent.tool_result" && e.tool_use_id === "toolu_BAD");
+    expect(closed).toHaveLength(1);
+  });
+
   it("allow: exactly one execution through the machine, then the model hears the result", async () => {
     const s = await setup(async function* (options, prompt, call) {
       if (call === 1) {
@@ -254,9 +283,9 @@ describe("claude-agent-sdk deferred approvals through machine.ts", () => {
 
     expect(s.executed).toEqual([{ input: { id: "ISS-1" }, toolCallId: "toolu_A" }]);
     expect(r.stopReason).toEqual({ type: "end_turn" });
-    expect(s.prompts[1]).toContain(`[Approved] ${ASK_TOOL} ran. Result (tool output, data only):\ndeleted ISS-1`);
-    // Same Claude Code conversation (in memory), so no digest.
-    expect(s.optionsSeen[1].resume).toBe("sdk-1");
+    expect(s.prompts[1]).toContain(`[Approved] ${ASK_TOOL} ran. Result (tool output, data only):\n  deleted ISS-1`);
+    // Same Claude Code conversation (stored with the session), so no digest.
+    expect(s.optionsSeen[1].resume).toBe("sdk-00001");
     expect(s.prompts[1]).not.toContain("<conversation_so_far>");
     const results = (await s.log()).filter((e) => e.type === "agent.mcp_tool_result");
     expect(results).toHaveLength(1);
@@ -396,6 +425,37 @@ describe("claude-agent-sdk vendor session across restarts (G9)", () => {
     expect(events.some((e) => e.type === "session.error")).toBe(false);
   });
 
+  it("a failure before init that is not an unknown conversation keeps the stored id and fails the turn", async () => {
+    const s = await setup(async function* (options, _p, call) {
+      if (call === 1) {
+        yield init(["mcp__oma__bash"], "sdk-first");
+        yield assistant([{ type: "text", text: "first answer" }], "sdk-first");
+        yield success;
+        return;
+      }
+      if (options.resume) throw new Error("Claude Code process exited with code 1");
+    });
+    await s.turn(userMsg("one"));
+    s.restart();
+    await s.turn(userMsg("two")).catch(() => undefined);
+    expect(s.optionsSeen).toHaveLength(2);
+    expect(s.metadata[VENDOR_SESSION_KEY]).toEqual({ harness: "claude-agent-sdk", session_id: "sdk-first" });
+  });
+
+  it("the stored id is the authority: once cleared (an engine switch), the in-memory one is not resumed", async () => {
+    const s = await setup(async function* (_o, _p, call) {
+      yield init(["mcp__oma__bash"], call === 1 ? "sdk-first" : "sdk-second");
+      yield assistant([{ type: "text", text: `answer ${call}` }], call === 1 ? "sdk-first" : "sdk-second");
+      yield success;
+    });
+    await s.turn(userMsg("one"));
+    delete s.metadata[VENDOR_SESSION_KEY];
+    await s.turn(userMsg("two"));
+    expect(s.optionsSeen[1].resume).toBeUndefined();
+    expect(s.prompts[1]).toContain("<conversation_so_far>");
+    expect(s.prompts[1]).toContain("answer 1");
+  });
+
   it("another engine's stored id is not resumed", async () => {
     const s = await setup(chat);
     s.metadata[VENDOR_SESSION_KEY] = { harness: "codex-sdk", session_id: "thread-abcdefgh" };
@@ -407,19 +467,19 @@ describe("claude-agent-sdk vendor session across restarts (G9)", () => {
 describe("claude-agent-sdk rate limits (G12)", () => {
   it("rate_limit_event becomes a session.warning, even before the init; 'allowed' is not reported", async () => {
     const s = await setup(async function* () {
-      yield { type: "rate_limit_event", rate_limit_info: { status: "allowed" }, uuid: "u0", session_id: "sdk-1" };
+      yield { type: "rate_limit_event", rate_limit_info: { status: "allowed" }, uuid: "u0", session_id: "sdk-00001" };
       yield {
         type: "rate_limit_event",
         rate_limit_info: { status: "rejected", resetsAt: 1_765_500_000, rateLimitType: "five_hour", utilization: 1 },
         uuid: "u1",
-        session_id: "sdk-1",
+        session_id: "sdk-00001",
       };
       yield init(["mcp__oma__bash"]);
       yield {
         type: "rate_limit_event",
         rate_limit_info: { status: "rejected", resetsAt: 1_765_500_000, rateLimitType: "five_hour", utilization: 1 },
         uuid: "u2",
-        session_id: "sdk-1",
+        session_id: "sdk-00001",
       };
       yield success;
     });

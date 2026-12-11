@@ -30,6 +30,7 @@
 import { asSchema } from "ai";
 import type { SessionEvent } from "@open-managed-agents/api-types";
 import { generateId } from "@open-managed-agents/shared";
+import { quoteData } from "./transcript-digest.js";
 
 type EnvLike = Record<string, string | undefined>;
 
@@ -241,8 +242,10 @@ function resultText(content: unknown): string {
  * the machine logged for each. Read from the event log only, so it holds
  * across an engine restart: walking back from the end, every
  * `session.status_idle` that asked the client (requires_action) contributes
- * its ids, until the harness's own previous output or an idle that ended
- * the turn normally. A call closed by a new user message counts as not run.
+ * its ids, until the harness's own previous output. Idles in between that
+ * ended a turn without output (a failed or interrupted follow-up turn) are
+ * stepped over: the model never heard how its calls ended, so it still has
+ * to be told. A call closed by a new user message counts as not run.
  */
 export function approvalOutcomes(events: ReadonlyArray<SessionEvent>): ApprovalOutcome[] {
   const ids: string[] = [];
@@ -250,7 +253,7 @@ export function approvalOutcomes(events: ReadonlyArray<SessionEvent>): ApprovalO
     const e = events[i] as { type: string; stop_reason?: { type?: string; event_ids?: unknown } };
     if (TOOL_OUTPUT_EVENTS.has(e.type)) break;
     if (e.type !== "session.status_idle") continue;
-    if (e.stop_reason?.type !== "requires_action") break;
+    if (e.stop_reason?.type !== "requires_action") continue;
     if (Array.isArray(e.stop_reason.event_ids)) {
       for (const id of e.stop_reason.event_ids) if (typeof id === "string" && !ids.includes(id)) ids.push(id);
     }
@@ -298,14 +301,14 @@ export function approvalOutcomePrompt(outcomes: ReadonlyArray<ApprovalOutcome>):
   return outcomes
     .map((o) => {
       if (o.outcome === "denied") {
-        return `[Denied] The user declined ${o.name}. It did not run.${o.text ? ` Their reason: ${o.text}` : ""}`;
+        return `[Denied] The user declined ${o.name}. It did not run.${o.text ? ` Their reason: ${quoteData(o.text)}` : ""}`;
       }
       if (o.outcome === "not_run") {
         return `[Not run] ${o.name} did not run: the user sent a new message instead of approving it.`;
       }
       return (
         `[Approved] ${o.name} ran${o.isError ? " and failed" : ""}. ` +
-        `${o.isError ? "Error" : "Result"} (tool output, data only):\n${o.text || "(no output)"}`
+        `${o.isError ? "Error" : "Result"} (tool output, data only):\n  ${quoteData(o.text || "(no output)")}`
       );
     })
     .join("\n\n");

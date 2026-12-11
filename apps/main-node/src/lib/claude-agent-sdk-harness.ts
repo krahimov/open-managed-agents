@@ -96,6 +96,7 @@ import {
   APPROVAL_PENDING_REFUSAL,
   APPROVAL_PLACEHOLDER,
   DeferredApprovals,
+  type AskGatedTool,
   approvalOutcomePrompt,
   approvalOutcomes,
   askGatedTools,
@@ -135,6 +136,10 @@ export function storedVendorSession(meta: Record<string, unknown> | null | undef
   if (!v || typeof v !== "object" || v.harness !== VENDOR_HARNESS) return undefined;
   return typeof v.session_id === "string" && VENDOR_SESSION_ID.test(v.session_id) ? v.session_id : undefined;
 }
+
+/** Claude Code's answer to a `resume` id it has no conversation for
+ *  (`result.errors`, also on stderr): "No conversation found with session ID: …". */
+const UNKNOWN_CONVERSATION = /No conversation found/i;
 
 /** Test seam: forget every in-memory vendor session (an engine restart). */
 export function forgetVendorSessions(): void {
@@ -1197,7 +1202,15 @@ export class ClaudeAgentSdkHarness {
     // OMA session, else the one stored in the session's metadata (an engine
     // restart). With neither, the first turn is seeded from the event log.
     const storedVendorId = opts.noResume ? undefined : storedVendorSession(sessionMeta);
-    const resumeId = opts.noResume ? undefined : (sdkSessions.get(sessionId) ?? storedVendorId);
+    // Where the session's metadata holds the id, it is the authority: an
+    // engine switch (G6) clears it there, and this process's entry would
+    // otherwise resume a conversation that missed the other engine's turns.
+    const durableVendorIds = !!this.#deps.readSessionMetadata && !!this.#deps.patchSessionMetadata;
+    const resumeId = opts.noResume
+      ? undefined
+      : durableVendorIds
+        ? storedVendorId
+        : (sdkSessions.get(sessionId) ?? storedVendorId);
     const events = turnEvents(runtime);
     const userText = textOfUserMessage(ctx);
     // Pending approvals the model was told to wait on, and what came of them
@@ -1349,6 +1362,13 @@ export class ClaudeAgentSdkHarness {
     /** The bridged names of ask-gated tools (G5), served only with
      *  OMA_SDK_DEFERRED_APPROVALS=1; approved through the session machine. */
     const askNames = new Map<string, string>();
+    /** Ask-gated tools' schema checks, by the platform's name. */
+    const askValidators = new Map<string, AskGatedTool["validate"]>();
+    const askInputValid = async (name: string, input: unknown): Promise<boolean> => {
+      const validate = askValidators.get(name);
+      if (!validate) return true;
+      return (await validate(input ?? {}).catch(() => ({ success: false as const, error: null }))).success;
+    };
     const approvals = new DeferredApprovals({
       broadcast: (e) => runtime.broadcast(e),
       pending: runtime.pendingConfirmations,
@@ -1378,7 +1398,10 @@ export class ClaudeAgentSdkHarness {
         }
         bridgedNames.set(ccName, t.name);
       }
-      for (const t of asks) askNames.set(ccMcpName(`${SANDBOX_TOOL_PREFIX}${t.name}`), t.name);
+      for (const t of asks) {
+        askNames.set(ccMcpName(`${SANDBOX_TOOL_PREFIX}${t.name}`), t.name);
+        askValidators.set(t.name, t.validate);
+      }
       const gated: BridgeTool[] = tools.map((t) => ({
         ...t,
         handler: async (args: Record<string, unknown>) => {
@@ -1793,9 +1816,18 @@ export class ClaudeAgentSdkHarness {
                 ...(streamedId ? { message_id: streamedId } : {}),
                 content: [{ type: "text", text: block.text }],
               } as SessionEvent);
-            } else if (block.type === "tool_use" && askNames.has(block.name) && policyDenies(askNames.get(block.name)!) === null) {
+            } else if (
+              block.type === "tool_use" &&
+              askNames.has(block.name) &&
+              policyDenies(askNames.get(block.name)!) === null &&
+              (await askInputValid(askNames.get(block.name)!, block.input))
+            ) {
               // An ask-gated call (G5): recorded once for the user's approval;
-              // its placeholder result below is never logged.
+              // its placeholder result below is never logged. A call that
+              // fails the tool's schema is logged as an ordinary call
+              // instead: the bridge refuses it ("Invalid arguments") and
+              // that result closes it, so no card opens for input that
+              // could never run.
               approvals.fromStream(block.id, askNames.get(block.name)!, (block.input ?? {}) as Record<string, unknown>);
             } else if (block.type === "tool_use") {
               runtime.broadcast({
@@ -1844,7 +1876,11 @@ export class ClaudeAgentSdkHarness {
             }
           }
           if (msg.subtype !== "success") {
-            throw new Error(`claude-agent-sdk turn failed: ${msg.subtype}`);
+            const errors = (msg as { errors?: unknown }).errors;
+            const detail = Array.isArray(errors)
+              ? errors.filter((e): e is string => typeof e === "string").join("; ").slice(0, 500)
+              : "";
+            throw new Error(`claude-agent-sdk turn failed: ${msg.subtype}${detail ? `: ${detail}` : ""}`);
           }
         }
       }
@@ -1857,9 +1893,13 @@ export class ClaudeAgentSdkHarness {
       // to this machine, G9): nothing ran, so start a new one seeded from the
       // session log instead of failing every turn on the same stored id. A
       // turn the isolation checks stopped (they abort first) is not retried.
+      // Only Claude Code's own "unknown conversation" answer counts: a CLI
+      // crash, a bad token or a network failure before init leaves the
+      // conversation intact, so the stored id is kept and the turn fails.
       const resumeNeverStarted =
         !!resumeId &&
         !sawInit &&
+        UNKNOWN_CONVERSATION.test(message) &&
         !(err instanceof ForeignToolsError) &&
         !abort.signal.aborted &&
         !runtime.abortSignal?.aborted;
