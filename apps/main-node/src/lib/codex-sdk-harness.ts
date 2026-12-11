@@ -38,10 +38,11 @@
  */
 
 import { matchMcpServerUrl } from "./access-request-route.js";
-import { mkdir, readFile, writeFile, chmod } from "node:fs/promises";
+import { chmod, copyFile, lstat, mkdir, readFile, readlink, rename, symlink, unlink, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import path from "node:path";
 import { Codex } from "@openai/codex-sdk";
+import { parse as parseToml } from "smol-toml";
 import type {
   CodexOptions,
   ModelReasoningEffort,
@@ -247,8 +248,94 @@ export function codexReasoningEffort(
   return openAiReasoningEffort(model ?? "gpt-5.5", level);
 }
 
-/** Server names under [mcp_servers.*] in the host operator's codex config.
- *  Best-effort regex scan — enough to enumerate names for enabled=false. */
+/** Codex's system-wide config layers (loaded whatever CODEX_HOME is). */
+export const CODEX_SYSTEM_CONFIG_FILES = ["/etc/codex/config.toml", "/etc/codex/managed_config.toml"];
+
+/** A server name a `-c mcp_servers.<name>.enabled=false` override can
+ *  address: codex splits override keys on "." and does not unquote, so a
+ *  name like "a.b" (legal as a quoted TOML key) can't be switched off. */
+const OVERRIDABLE_SERVER_NAME = /^[A-Za-z0-9_-]+$/;
+
+/**
+ * The MCP server names one codex config.toml document declares, in any TOML
+ * form: `[mcp_servers.x]` tables, `[mcp_servers]` followed by inline tables
+ * (`x = { command = "node" }`), dotted keys (`mcp_servers.x.command = …`),
+ * quoted names. Parsed with a real TOML parser; a document it rejects
+ * (codex would refuse it too) falls back to a lenient line scan, so a parse
+ * quirk never hides a server.
+ */
+export function mcpServerNamesInToml(text: string): string[] {
+  try {
+    const servers = parseToml(text).mcp_servers;
+    return servers && typeof servers === "object" && !Array.isArray(servers) ? Object.keys(servers) : [];
+  } catch {
+    const names = new Set<string>();
+    let inServersTable = false;
+    for (const line of text.split(/\r?\n/)) {
+      const header = /^\s*\[\s*([^\]]+?)\s*\]/.exec(line);
+      if (header) {
+        const sub = /^mcp_servers\s*\.\s*("([^"]+)"|'([^']+)'|[A-Za-z0-9_-]+)/.exec(header[1]!);
+        if (sub) names.add(sub[2] ?? sub[3] ?? sub[1]!);
+        inServersTable = header[1] === "mcp_servers";
+        continue;
+      }
+      const dotted = /^\s*mcp_servers\s*\.\s*("([^"]+)"|'([^']+)'|[A-Za-z0-9_-]+)\s*[.=]/.exec(line);
+      if (dotted) names.add(dotted[2] ?? dotted[3] ?? dotted[1]!);
+      else if (inServersTable) {
+        const key = /^\s*("([^"]+)"|'([^']+)'|[A-Za-z0-9_-]+)\s*[.=]/.exec(line);
+        if (key) names.add(key[2] ?? key[3] ?? key[1]!);
+      }
+    }
+    return [...names];
+  }
+}
+
+/**
+ * Every config.toml a codex child started with CODEX_HOME=`home` and cwd
+ * `cwd` may load (other than our own --config overrides): the home's own
+ * config and legacy managed config, the system layers, and — when the home
+ * may trust project directories — each `.codex/config.toml` from `cwd` up
+ * to the filesystem root (codex loads the trusted ones). A sanitized home
+ * (see prepareIsolatedCodexHome) trusts no project, so pass no cwd for it.
+ */
+export function codexConfigSources(opts: {
+  home: string;
+  cwd?: string;
+  systemFiles?: string[];
+}): string[] {
+  const files = [
+    path.join(opts.home, "config.toml"),
+    path.join(opts.home, "managed_config.toml"),
+    ...(opts.systemFiles ?? CODEX_SYSTEM_CONFIG_FILES),
+  ];
+  if (opts.cwd) {
+    let dir = path.resolve(opts.cwd);
+    for (;;) {
+      files.push(path.join(dir, ".codex", "config.toml"));
+      const parent = path.dirname(dir);
+      if (parent === dir) break;
+      dir = parent;
+    }
+  }
+  return [...new Set(files)];
+}
+
+/** The MCP server names declared across `files`. A missing or unreadable
+ *  file declares none. */
+export async function codexMcpServerNames(files: string[]): Promise<string[]> {
+  const names = new Set<string>();
+  for (const file of new Set(files)) {
+    let text: string;
+    try {
+      text = await readFile(file, "utf8");
+    } catch {
+      continue;
+    }
+    for (const name of mcpServerNamesInToml(text)) names.add(name);
+  }
+  return [...names];
+}
+
 /**
  * The MCP server names declared in each of `homes`' config.toml (default:
  * the host's CODEX_HOME, else ~/.codex). A missing or unreadable file
@@ -257,19 +344,69 @@ export function codexReasoningEffort(
 export async function hostCodexMcpServerNames(
   homes: string[] = [process.env.CODEX_HOME ?? path.join(homedir(), ".codex")],
 ): Promise<string[]> {
-  const names = new Set<string>();
-  for (const home of new Set(homes)) {
-    let toml: string;
-    try {
-      toml = await readFile(path.join(home, "config.toml"), "utf8");
-    } catch {
-      continue;
-    }
-    for (const m of toml.matchAll(/^\s*\[mcp_servers\.("?)([^\].".]+)\1(?:\.[^\]]+)?\]/gm)) {
-      names.add(m[2]);
-    }
+  return codexMcpServerNames(homes.map((home) => path.join(home, "config.toml")));
+}
+
+/** The config.toml of a sanitized codex home: no MCP servers (the turn's
+ *  authorized ones arrive as --config overrides, so no credential is ever
+ *  written here), no trusted projects (so no project .codex/config.toml
+ *  loads), and file-backed auth so the auth.json link is what codex uses. */
+export const ISOLATED_CODEX_CONFIG_TOML = [
+  "# Generated by OMA for isolated codex-sdk sessions; rewritten every turn.",
+  "# The host's own config.toml is never read. The turn's MCP servers arrive",
+  "# as --config overrides, so this file declares none.",
+  'cli_auth_credentials_store = "file"',
+  "",
+].join("\n");
+
+/**
+ * Prepare `home` as a sanitized CODEX_HOME for an isolated session:
+ *   - config.toml is ISOLATED_CODEX_CONFIG_TOML, so neither the host's
+ *     config nor the auth cache's config.toml (the host's ~/.codex when an
+ *     operator points OMA_CODEX_HOME there) is ever loaded;
+ *   - auth.json is a symlink to `authHome`/auth.json, so a token refresh
+ *     writes through to the real cache. If codex ever replaced the link
+ *     with a regular file, that file holds the newest tokens: it is copied
+ *     back to the cache before the link is restored;
+ *   - sessions/ links to `authHome`/sessions, so threads started when the
+ *     auth cache itself was CODEX_HOME still resume.
+ */
+export async function prepareIsolatedCodexHome(home: string, authHome: string): Promise<void> {
+  if (path.resolve(home) === path.resolve(authHome)) {
+    throw new Error("OMA_CODEX_HOME must not be the isolated codex home itself");
   }
-  return [...names];
+  await mkdir(home, { recursive: true, mode: 0o700 });
+  await chmod(home, 0o700);
+  await mkdir(authHome, { recursive: true, mode: 0o700 });
+
+  const configPath = path.join(home, "config.toml");
+  const tmp = `${configPath}.${process.pid}.${Math.random().toString(36).slice(2)}.tmp`;
+  await writeFile(tmp, ISOLATED_CODEX_CONFIG_TOML, { mode: 0o600 });
+  await rename(tmp, configPath);
+
+  const authTarget = path.join(authHome, "auth.json");
+  const authLink = path.join(home, "auth.json");
+  const linked = await lstat(authLink).catch(() => null);
+  if (linked?.isSymbolicLink()) {
+    if ((await readlink(authLink)) !== authTarget) {
+      await unlink(authLink);
+      await symlink(authTarget, authLink);
+    }
+  } else {
+    if (linked) {
+      await copyFile(authLink, authTarget);
+      await chmod(authTarget, 0o600);
+      await unlink(authLink);
+    }
+    await symlink(authTarget, authLink);
+  }
+
+  const sessionsTarget = path.join(authHome, "sessions");
+  const sessionsLink = path.join(home, "sessions");
+  if (!(await lstat(sessionsLink).catch(() => null))) {
+    await mkdir(sessionsTarget, { recursive: true, mode: 0o700 });
+    await symlink(sessionsTarget, sessionsLink);
+  }
 }
 
 type SandboxLike = { sandboxCapabilities?: () => { scope?: string } | undefined } | null | undefined;
@@ -792,22 +929,42 @@ export class CodexSdkHarness {
     // every agent session — observed live: an agent used the operator's
     // browser-control REPL to try to drive their signed-in Chrome. Ambient
     // sessions run unattended, so that's off by default; set
-    // OMA_CODEX_INHERIT_HOST_MCP=1 to opt back in.
+    // OMA_CODEX_INHERIT_HOST_MCP=1 to opt back in (host sessions only).
+    //
     // An isolated session (an agent computer, or any session under
-    // OMA_REQUIRE_ISOLATED_SANDBOX=1) never inherits them, and also switches
-    // off those of its own auth cache's config.toml, which is the host's
-    // ~/.codex when an operator points OMA_CODEX_HOME there.
+    // OMA_REQUIRE_ISOLATED_SANDBOX=1) never reads the host's codex config at
+    // all: its CODEX_HOME is a sanitized home holding only a generated
+    // config.toml and a link to the private auth cache's auth.json (see
+    // prepareIsolatedCodexHome). Only the system layers remain, and any
+    // server they declare is switched off below.
+    //
+    // Every config source is parsed as TOML (inline tables, dotted keys and
+    // [mcp_servers.x] tables alike). A declared server whose name a --config
+    // override can't address is refused rather than inherited.
     // A private, persistent auth cache; seed once so CLI token refresh survives deploys.
     // Operators opt in to subscription auth. Never copy these credentials into Daytona.
-    const authHome = path.resolve(process.env.OMA_CODEX_HOME ?? path.join(process.env.SANDBOX_WORKDIR ?? "./data/sandboxes", "codex-auth"));
+    const sandboxRoot = process.env.SANDBOX_WORKDIR ?? "./data/sandboxes";
+    const authHome = path.resolve(process.env.OMA_CODEX_HOME ?? path.join(sandboxRoot, "codex-auth"));
+    const isolatedHome = path.resolve(sandboxRoot, "codex-isolated-home");
+    const hostHome = process.env.CODEX_HOME ?? path.join(homedir(), ".codex");
     const hostServerNames =
       !isolated && process.env.OMA_CODEX_INHERIT_HOST_MCP === "1"
         ? []
-        : await hostCodexMcpServerNames(
+        : await codexMcpServerNames(
             isolated
-              ? [authHome, process.env.CODEX_HOME ?? path.join(homedir(), ".codex")]
-              : [process.env.CODEX_HOME ?? path.join(homedir(), ".codex")],
+              ? codexConfigSources({ home: isolatedHome })
+              : codexConfigSources({ home: hostHome, cwd }),
           );
+    const unaddressable = hostServerNames.filter((n) => !(n in omaServers) && !OVERRIDABLE_SERVER_NAME.test(n));
+    if (unaddressable.length > 0) {
+      // Inside the try: the catch below broadcasts session.error.
+      throw new Error(
+        `A codex config file on this host declares MCP server${unaddressable.length > 1 ? "s" : ""} ` +
+          `${unaddressable.map((n) => JSON.stringify(n)).join(", ")}, which the codex-sdk harness cannot switch off ` +
+          "(codex --config keys cannot quote a name), so the session is refused rather than handed it. " +
+          "Rename the server to letters, digits, _ and -.",
+      );
+    }
     const mcpServers: Record<string, Record<string, string | boolean | Record<string, string>>> = {
       ...Object.fromEntries(
         hostServerNames
@@ -823,9 +980,10 @@ export class CodexSdkHarness {
         try { await writeFile(path.join(authHome, "auth.json"), process.env.OMA_CODEX_AUTH_JSON, { mode: 0o600, flag: "wx" }); }
         catch (err) { if ((err as NodeJS.ErrnoException).code !== "EEXIST") throw err; }
       }
+      await prepareIsolatedCodexHome(isolatedHome, authHome);
     }
     const codexOptions: CodexOptions = {
-      env: isolated ? computerCodexEnv(process.env, authHome) : curatedCodexEnv(),
+      env: isolated ? computerCodexEnv(process.env, isolatedHome) : curatedCodexEnv(),
       // Escape hatch when the vendored @openai/codex platform binary is
       // unavailable (e.g. its optional dependency failed to download).
       ...(process.env.OMA_CODEX_PATH ? { codexPathOverride: process.env.OMA_CODEX_PATH } : {}),

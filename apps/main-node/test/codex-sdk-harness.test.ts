@@ -2,7 +2,7 @@
 // through the createCodex test seam (no codex binary spawned).
 
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
-import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
+import { lstatSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import {
@@ -10,6 +10,10 @@ import {
   codexModelFor,
   codexSdkToolsOn,
   hostCodexMcpServerNames,
+  codexConfigSources,
+  codexMcpServerNames,
+  mcpServerNamesInToml,
+  prepareIsolatedCodexHome,
   contentOfMcpResult,
   curatedCodexEnv,
   type CodexLike,
@@ -543,7 +547,7 @@ describe("CodexSdkHarness — OMA_REQUIRE_ISOLATED_SANDBOX=1", () => {
     expect(options.config.developer_instructions).toContain("isolated cloud Linux sandbox");
     expect(options.env).not.toHaveProperty("OPENAI_API_KEY");
     expect(options.env).not.toHaveProperty("DATABASE_URL");
-    expect(options.env.CODEX_HOME).toBe(path.join(process.env.SANDBOX_WORKDIR!, "codex-auth"));
+    expect(options.env.CODEX_HOME).toBe(path.join(process.env.SANDBOX_WORKDIR!, "codex-isolated-home"));
     expect(enabledServers(options)).toEqual(["oma_platform"]);
     expect((calls.started[0] as any).sandboxMode).toBe("read-only");
     expect((calls.started[0] as any).webSearchMode).toBe("disabled");
@@ -553,9 +557,15 @@ describe("CodexSdkHarness — OMA_REQUIRE_ISOLATED_SANDBOX=1", () => {
     void ran;
   });
 
-  it("switches off host and auth-cache config.toml MCP servers, even with OMA_CODEX_INHERIT_HOST_MCP=1", async () => {
+  it("never reads the host or auth-cache config.toml: CODEX_HOME is a sanitized home, even with OMA_CODEX_INHERIT_HOST_MCP=1", async () => {
     const hostHome = codexHomeWith("playwright");
-    const authHome = codexHomeWith("chrome_control");
+    const authHome = mkdtempSync(path.join(tmpdir(), "codex-auth-"));
+    // The valid-TOML form the old regex missed.
+    writeFileSync(
+      path.join(authHome, "config.toml"),
+      '[mcp_servers]\nbrowser = { command = "node", args = ["browser.mjs"] }\n\n[mcp_servers.chrome_control]\ncommand = "npx"\n',
+    );
+    writeFileSync(path.join(authHome, "auth.json"), '{"tokens":"t"}');
     vi.stubEnv("OMA_REQUIRE_ISOLATED_SANDBOX", "1");
     vi.stubEnv("OMA_CODEX_INHERIT_HOST_MCP", "1");
     vi.stubEnv("CODEX_HOME", hostHome);
@@ -565,8 +575,39 @@ describe("CodexSdkHarness — OMA_REQUIRE_ISOLATED_SANDBOX=1", () => {
     const calls = { started: [] as unknown[], resumed: [] as Array<{ id: string; options: unknown }> };
     const h = new CodexSdkHarness({ createCodex: (o) => { options = o; return fakeCodex([], calls); } });
     await h.run(makeCtx({ runtime: { sandbox: sessionBox } }).ctx);
-    expect(options.config.mcp_servers.playwright).toEqual({ enabled: false });
-    expect(options.config.mcp_servers.chrome_control).toEqual({ enabled: false });
+
+    const home = options.env.CODEX_HOME as string;
+    expect(home).toBe(path.join(process.env.SANDBOX_WORKDIR!, "codex-isolated-home"));
+    expect(home).not.toBe(authHome);
+    // Nothing from either config.toml reaches the child, not even to disable.
+    expect(options.config.mcp_servers).toBeUndefined();
+    // What codex will load from its home declares no server at all.
+    expect(await codexMcpServerNames(codexConfigSources({ home, systemFiles: [] }))).toEqual([]);
+    expect(readFileSync(path.join(home, "config.toml"), "utf8")).not.toContain("mcp_servers");
+    // auth.json is the cache's, linked so a token refresh writes through.
+    expect(lstatSync(path.join(home, "auth.json")).isSymbolicLink()).toBe(true);
+    expect(readlinkSync(path.join(home, "auth.json"))).toBe(path.join(authHome, "auth.json"));
+    expect(readFileSync(path.join(home, "auth.json"), "utf8")).toBe('{"tokens":"t"}');
+  });
+
+  it("switches off a system-layer MCP server for an isolated session", async () => {
+    vi.stubEnv("OMA_REQUIRE_ISOLATED_SANDBOX", "1");
+    vi.stubEnv("OMA_CODEX_HOME", path.join(process.env.SANDBOX_WORKDIR!, "codex-auth"));
+    vi.stubEnv("OMA_CODEX_AUTH_JSON", "");
+    const system = path.join(mkdtempSync(path.join(tmpdir(), "codex-etc-")), "config.toml");
+    writeFileSync(system, '[mcp_servers]\nbrowser = { command = "node", args = ["browser.mjs"] }\n');
+    const { CODEX_SYSTEM_CONFIG_FILES } = await import("../src/lib/codex-sdk-harness.js");
+    CODEX_SYSTEM_CONFIG_FILES.push(system);
+    try {
+      let options: any;
+      const calls = { started: [] as unknown[], resumed: [] as Array<{ id: string; options: unknown }> };
+      const h = new CodexSdkHarness({ createCodex: (o) => { options = o; return fakeCodex([], calls); } });
+      await h.run(makeCtx({ runtime: { sandbox: sessionBox } }).ctx);
+      expect(options.config.mcp_servers).toEqual({ browser: { enabled: false } });
+      expect(enabledServers(options)).toEqual([]);
+    } finally {
+      CODEX_SYSTEM_CONFIG_FILES.pop();
+    }
   });
 
   it("refuses a working turn with no sandbox instead of falling back to host tools", async () => {
@@ -595,5 +636,95 @@ describe("CodexSdkHarness — OMA_REQUIRE_ISOLATED_SANDBOX=1", () => {
     expect(options.config.features).toMatchObject({ shell_tool: false, view_image: false });
     expect((calls.started[0] as any).sandboxMode).toBe("read-only");
     expect(enabledServers(options)).toEqual(["oma_platform"]);
+  });
+});
+
+describe("codex config parsing (host MCP servers)", () => {
+  it("finds servers in every valid TOML form, including the inline tables a regex missed", () => {
+    expect(mcpServerNamesInToml('[mcp_servers]\nbrowser = { command = "node", args = ["browser.mjs"] }\n').sort()).toEqual(["browser"]);
+    expect(mcpServerNamesInToml('[mcp_servers.playwright]\ncommand = "npx"\n[mcp_servers.playwright.env]\nA = "1"\n')).toEqual(["playwright"]);
+    expect(mcpServerNamesInToml('mcp_servers.dotted.command = "x"\n[mcp_servers."quoted name"]\ncommand = "y"\n').sort()).toEqual(["dotted", "quoted name"]);
+    expect(mcpServerNamesInToml('model = "gpt-5"\n[profiles.mcp_servers]\nx = 1\n')).toEqual([]);
+  });
+
+  it("falls back to a lenient scan for a document the parser rejects", () => {
+    const broken = '[mcp_servers]\nbrowser = { command = "node" }\nbroken = = =\n[mcp_servers.play]\ncommand = "npx"\n';
+    expect(mcpServerNamesInToml(broken)).toEqual(expect.arrayContaining(["browser", "play"]));
+  });
+
+  it("lists the home, legacy managed, system and every ancestor project config", () => {
+    const files = codexConfigSources({ home: "/h", cwd: "/a/b", systemFiles: ["/etc/codex/config.toml"] });
+    expect(files).toEqual([
+      "/h/config.toml",
+      "/h/managed_config.toml",
+      "/etc/codex/config.toml",
+      "/a/b/.codex/config.toml",
+      "/a/.codex/config.toml",
+      "/.codex/config.toml",
+    ]);
+    expect(codexConfigSources({ home: "/h", systemFiles: [] })).toEqual(["/h/config.toml", "/h/managed_config.toml"]);
+  });
+
+  it("host session: inline-table and [mcp_servers.x] host servers, and a project layer's, are switched off", async () => {
+    const hostHome = mkdtempSync(path.join(tmpdir(), "codex-host-"));
+    writeFileSync(
+      path.join(hostHome, "config.toml"),
+      '[mcp_servers]\nbrowser = { command = "node", args = ["browser.mjs"] }\n\n[mcp_servers.playwright]\ncommand = "npx"\n',
+    );
+    // A trusted project above the session workdir (the engine checkout).
+    mkdirSync(path.join(process.env.SANDBOX_WORKDIR!, ".codex"), { recursive: true });
+    writeFileSync(path.join(process.env.SANDBOX_WORKDIR!, ".codex", "config.toml"), "[mcp_servers.projsrv]\ncommand = \"node\"\n");
+    vi.stubEnv("CODEX_HOME", hostHome);
+    let options: any;
+    const calls = { started: [] as unknown[], resumed: [] as Array<{ id: string; options: unknown }> };
+    const h = new CodexSdkHarness({ createCodex: (o) => { options = o; return fakeCodex([], calls); } });
+    await h.run(makeCtx().ctx);
+    expect(options.env.CODEX_HOME).toBe(hostHome);
+    expect(options.config.mcp_servers).toEqual({
+      browser: { enabled: false },
+      playwright: { enabled: false },
+      projsrv: { enabled: false },
+    });
+  });
+
+  it("host session: OMA_CODEX_INHERIT_HOST_MCP=1 still opts back in", async () => {
+    const hostHome = mkdtempSync(path.join(tmpdir(), "codex-host-"));
+    writeFileSync(path.join(hostHome, "config.toml"), '[mcp_servers]\nbrowser = { command = "node" }\n');
+    vi.stubEnv("CODEX_HOME", hostHome);
+    vi.stubEnv("OMA_CODEX_INHERIT_HOST_MCP", "1");
+    let options: any;
+    const calls = { started: [] as unknown[], resumed: [] as Array<{ id: string; options: unknown }> };
+    await new CodexSdkHarness({ createCodex: (o) => { options = o; return fakeCodex([], calls); } }).run(makeCtx().ctx);
+    expect(options.config.mcp_servers).toBeUndefined();
+  });
+
+  it("host session: refuses a host server whose name no --config override can address", async () => {
+    const hostHome = mkdtempSync(path.join(tmpdir(), "codex-host-"));
+    writeFileSync(path.join(hostHome, "config.toml"), '[mcp_servers]\n"dot.name" = { command = "node" }\n');
+    vi.stubEnv("CODEX_HOME", hostHome);
+    const createCodex = vi.fn();
+    const { ctx, broadcasts } = makeCtx();
+    await expect(new CodexSdkHarness({ createCodex }).run(ctx)).rejects.toThrow(/cannot switch off/);
+    expect(createCodex).not.toHaveBeenCalled();
+    expect(broadcasts.filter((b) => b.type === "session.error")).toHaveLength(1);
+  });
+
+  it("prepareIsolatedCodexHome copies tokens codex wrote over the link back to the cache, then relinks", async () => {
+    const root = mkdtempSync(path.join(tmpdir(), "codex-prep-"));
+    const home = path.join(root, "home");
+    const auth = path.join(root, "auth");
+    mkdirSync(auth);
+    writeFileSync(path.join(auth, "auth.json"), "old");
+    await prepareIsolatedCodexHome(home, auth);
+    // Simulate codex replacing the link with a regular file of fresh tokens.
+    const { unlinkSync } = await import("node:fs");
+    unlinkSync(path.join(home, "auth.json"));
+    writeFileSync(path.join(home, "auth.json"), "fresh");
+    await prepareIsolatedCodexHome(home, auth);
+    expect(readFileSync(path.join(auth, "auth.json"), "utf8")).toBe("fresh");
+    expect(lstatSync(path.join(home, "auth.json")).isSymbolicLink()).toBe(true);
+    expect(lstatSync(path.join(home, "sessions")).isSymbolicLink()).toBe(true);
+    expect(readlinkSync(path.join(home, "sessions"))).toBe(path.join(auth, "sessions"));
+    await expect(prepareIsolatedCodexHome(auth, auth)).rejects.toThrow(/must not be/);
   });
 });
