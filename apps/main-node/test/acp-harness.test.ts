@@ -12,6 +12,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { jsonSchema } from "ai";
+import { SANDBOX_FREE_VARIANT } from "@open-managed-agents/agent/harness/tools";
 import { z } from "zod";
 import {
   AcpHarness,
@@ -453,10 +454,18 @@ describe("pieces", () => {
       my_custom: { description: "c", inputSchema: jsonSchema({ type: "object" }) },
     };
     const agentTools = [{ type: "custom", name: "my_custom" }];
-    const names = async (o: { isolatedSandbox: boolean; approvals: boolean }) =>
-      (await servedTools(tools as never, { agentTools, ...o })).map((t) => `${t.name}:${t.kind}`).sort();
+    const names = async (o: { isolatedSandbox: boolean; approvals: boolean }, set: object = tools) =>
+      (await servedTools(set as never, { agentTools, ...o })).map((t) => `${t.name}:${t.kind}`).sort();
     expect(await names({ isolatedSandbox: true, approvals: false })).toEqual(["bash:run", "web_fetch:run"]);
-    expect(await names({ isolatedSandbox: false, approvals: true })).toEqual(["send:ask", "web_fetch:run"]);
+    // P1: not isolated, web_fetch only in its sandbox-free form (none here: left out).
+    expect(await names({ isolatedSandbox: false, approvals: true })).toEqual(["send:ask"]);
+    const free = { ...echoTool, execute: async () => "sandbox-free" };
+    const withFree = { ...tools, web_fetch: { ...echoTool } };
+    Object.defineProperty(withFree.web_fetch, SANDBOX_FREE_VARIANT, { value: free, enumerable: false });
+    expect(await names({ isolatedSandbox: false, approvals: true }, withFree)).toEqual(["send:ask", "web_fetch:run"]);
+    const served = (await servedTools(withFree as never, { agentTools, isolatedSandbox: false, approvals: false }))
+      .find((t) => t.name === "web_fetch")!;
+    expect(await served.tool.execute({ text: "x" }, { toolCallId: "c1" })).toBe("sandbox-free");
   });
 
   it("geminiToolName matches Gemini CLI's MCP tool naming", () => {

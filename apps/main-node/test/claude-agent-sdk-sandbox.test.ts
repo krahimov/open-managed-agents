@@ -11,6 +11,7 @@ import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { jsonSchema } from "ai";
+import { SANDBOX_FREE_VARIANT } from "@open-managed-agents/agent/harness/tools";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
@@ -771,12 +772,12 @@ describe("ClaudeAgentSdkHarness — a bridged agent (_oma.sdk_tools)", () => {
         return `${name} ran`;
       },
     });
-    return {
-      ran,
-      set: Object.fromEntries(
-        ["bash", "read", "write", "edit", "glob", "grep", "web_fetch", "mcp__linear__list_issues"].map((n) => [n, t(n)]),
-      ),
-    };
+    const set: Record<string, any> = Object.fromEntries(
+      ["bash", "read", "write", "edit", "glob", "grep", "web_fetch", "mcp__linear__list_issues"].map((n) => [n, t(n)]),
+    );
+    // What buildTools attaches: web_fetch with no sandbox path (P1).
+    Object.defineProperty(set.web_fetch, SANDBOX_FREE_VARIANT, { value: t("web_fetch(sandbox-free)"), enumerable: false });
+    return { ran, set };
   };
   const listTools = async (options: Options) =>
     overBridge(options, async (client) => (await client.listTools()).tools.map((x) => x.name).sort());
@@ -791,6 +792,7 @@ describe("ClaudeAgentSdkHarness — a bridged agent (_oma.sdk_tools)", () => {
       yield init(["mcp__oma__web_fetch", "mcp__oma__mcp__linear__list_issues"]);
       listed = await listTools(options);
       refused = await overBridge(options, (client) => client.callTool({ name: "bash", arguments: {} }));
+      await overBridge(options, (client) => client.callTool({ name: "web_fetch", arguments: {} }));
       yield success;
     });
     const resolveMcpTarget = vi.fn();
@@ -809,11 +811,27 @@ describe("ClaudeAgentSdkHarness — a bridged agent (_oma.sdk_tools)", () => {
     expect(resolveMcpTarget).not.toHaveBeenCalled();
     expect(listed).toEqual(["mcp__linear__list_issues", "web_fetch"]);
     expect(refused.isError).toBe(true);
-    expect(t.ran).toEqual([]);
+    // P1: web_fetch runs only in its sandbox-free form here.
+    expect(t.ran).toEqual(["web_fetch(sandbox-free)"]);
     expect(o.systemPrompt).toContain("no shell or file tools");
     // Claude Code's own Bash is refused too, should it ever be offered.
     expect((await o.canUseTool("Bash", { command: "env" })).behavior).toBe("deny");
     expect(broadcasts.some((b) => b.type === "session.error")).toBe(false);
+  });
+
+  it("P1: a web_fetch with no sandbox-free form (one that could curl on this host) is not served", async () => {
+    const t = sessionTools();
+    const plainFetch = { ...t.set.web_fetch }; // a copy: no sandbox-free form
+    let listed: string[] = [];
+    const { query } = fakeQuery(async function* (options) {
+      yield init(["mcp__oma__mcp__linear__list_issues"]);
+      listed = await listTools(options);
+      yield success;
+    });
+    await new ClaudeAgentSdkHarness({ query }).run(
+      makeCtx({ agent: { sdk_tools: "bridged" }, tools: { ...t.set, web_fetch: plainFetch }, sandbox: box() }).ctx,
+    );
+    expect(listed).toEqual(["mcp__linear__list_issues"]);
   });
 
   it("no sandbox at all: the same, never host tools", async () => {

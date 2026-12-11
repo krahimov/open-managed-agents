@@ -45,12 +45,11 @@ export interface CodexComputerToolsOptions {
   onAsk?: (name: string, input: Record<string, unknown>, meta: Meta) => Promise<BridgeResult> | BridgeResult;
   /** Per call: a refusal text (turn closed, policy, approval pending), or null. */
   refuse?: (name: string, kind: "run" | "ask") => string | null;
-  /** D3: tools to leave out (shell and files on a sandbox that is not isolated). */
-  omit?: (name: string) => boolean;
 }
 
-/** Shell and file tools: on a sandbox that is not isolated they act on this host. */
-export const HOST_REACHING_TOOLS: ReadonlySet<string> = new Set(["bash", "read", "write", "edit", "glob", "grep"]);
+/** D3/P1: what a sandbox that is not isolated is served is decided once, for
+ *  every SDK harness, in bridged-tools.ts (callers pass ctx.tools through it). */
+export { HOST_REACHING_TOOLS } from "./bridged-tools.js";
 
 /**
  * The vendor's id for a bridged Codex call, when its `_meta` carries one we
@@ -107,8 +106,7 @@ export async function codexComputerTools(
   const label = opts.label ?? "Codex computer tools";
   const abortSignal = opts.signal ?? ctx.runtime.abortSignal;
   const log = opts.log;
-  const omit = opts.omit ?? (() => false);
-  const tools = Object.entries((ctx.tools ?? {}) as Record<string, AnyTool>).filter(([name]) => !omit(name));
+  const tools = Object.entries((ctx.tools ?? {}) as Record<string, AnyTool>);
 
   const logUse = async (id: string, name: string, input: unknown) => {
     if (!log) return;

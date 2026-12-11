@@ -23,6 +23,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import Database from "better-sqlite3";
 import { jsonSchema } from "ai";
+import { SANDBOX_FREE_VARIANT } from "@open-managed-agents/agent/harness/tools";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import type { ThreadEvent } from "@openai/codex-sdk";
@@ -91,7 +92,7 @@ const bridgeItem = (tool: string, args: object, text: string): ThreadEvent[] => 
 
 const sessionBox = { exec: async () => "", readFile: async () => "", writeFile: async () => "", sandboxCapabilities: () => ({ scope: "session" }) };
 
-async function setup(script: Script, opts: { agent?: Partial<AgentConfig>; sandbox?: Record<string, unknown> } = {}) {
+async function setup(script: Script, opts: { agent?: Partial<AgentConfig>; sandbox?: Record<string, unknown>; plainWebFetch?: boolean } = {}) {
   const db = new Database(":memory:");
   const sql: SqlClient = new BetterSqlite3SqlClient(db);
   await ensureEventLogSchema(sql, "sqlite");
@@ -186,10 +187,15 @@ async function setup(script: Script, opts: { agent?: Partial<AgentConfig>; sandb
           return out;
         },
       });
+      // What buildTools attaches: web_fetch with no sandbox path (P1).
+      const webFetch = tool("web_fetch", "a page");
+      if (!opts.plainWebFetch) {
+        Object.defineProperty(webFetch, SANDBOX_FREE_VARIANT, { value: tool("web_fetch(sandbox-free)", "a page"), enumerable: false });
+      }
       return {
         bash: tool("bash", "ran on the sandbox"),
         read: tool("read", "file text"),
-        web_fetch: tool("web_fetch", "a page"),
+        web_fetch: webFetch,
         [ASK_TOOL]: del,
       };
     },
@@ -333,14 +339,29 @@ describe("codex-sdk bridged mode (G19) and bridge-owned call ids (G20)", () => {
     const plainBox = { exec: async () => "", readFile: async () => "", writeFile: async () => "" };
     const s = await setup(async function* ({ bridge }) {
       listed = await listBridge(bridge);
+      await callBridge(bridge, "web_fetch", { command: "x" });
       yield started();
       yield done;
     }, { sandbox: plainBox });
     await s.turn(userMsg("hi"));
     instructions = s.optionsSeen[0].config.developer_instructions;
     expect(listed.sort()).toEqual([ASK_TOOL, "web_fetch"].sort());
+    // P1: web_fetch runs only in its sandbox-free form here.
+    expect(s.executed.map((e) => e.tool)).toEqual(["web_fetch(sandbox-free)"]);
     expect(instructions).toContain("no shell and no file tools");
     expect(instructions).not.toContain("/workspace");
+  });
+
+  it("P1: a web_fetch with no sandbox-free form (one that could curl on this host) is not served there", async () => {
+    let listed: string[] = [];
+    const plainBox = { exec: async () => "", readFile: async () => "", writeFile: async () => "" };
+    const s = await setup(async function* ({ bridge }) {
+      listed = await listBridge(bridge);
+      yield started();
+      yield done;
+    }, { sandbox: plainBox, plainWebFetch: true });
+    await s.turn(userMsg("hi"));
+    expect(listed).toEqual([ASK_TOOL]);
   });
 
   it("a pinned policy no longer fails a bridged session; a denied tool is refused per call", async () => {

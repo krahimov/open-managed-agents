@@ -111,6 +111,7 @@ import {
 } from "./deferred-approvals.js";
 import { buildTranscriptDigest } from "./transcript-digest.js";
 import { codexComputerTools } from "./codex-computer-tools.js";
+import { bridgeServedTools } from "./bridged-tools.js";
 import { claudeSdkAllowed } from "./engine-allowlist.js";
 import { sandboxIsolationRequired } from "./sandbox-isolation.js";
 
@@ -724,12 +725,6 @@ export function claudeSdkSandboxIsolated(sandbox: SandboxLike, env: EnvLike = pr
   return typeof sandbox?.sandboxCapabilities === "function";
 }
 
-/**
- * The session tools that reach the sandbox's shell and filesystem. A bridged
- * agent whose sandbox is not isolated (claudeSdkSandboxIsolated) is not
- * served them: on a subprocess sandbox they would run on this host.
- */
-export const HOST_FILESYSTEM_TOOLS: readonly string[] = ["bash", "read", "write", "edit", "glob", "grep"];
 
 /**
  * The whole environment of a Claude Code process that must not see this
@@ -1534,14 +1529,17 @@ export class ClaudeAgentSdkHarness {
         }
       : undefined;
     if (sandboxed) {
-      const servable = (name: string) => !withoutHostFilesystem || !HOST_FILESYSTEM_TOOLS.includes(name);
-      const tools = (await codexComputerTools(ctx, {
+      // On a sandbox that is not isolated from this host: no shell or file
+      // tool, and nothing else that reaches the sandbox (bridged-tools.ts,
+      // the one list for every SDK harness).
+      const sessionTools = bridgeServedTools(ctx.tools as Record<string, unknown> | undefined, !withoutHostFilesystem);
+      const tools = await codexComputerTools({ ...ctx, tools: sessionTools } as HarnessContext, {
         label: "The claude-agent-sdk harness",
         signal: abort.signal,
-      }).catch((err) => fail(err instanceof Error ? err.message : String(err)))).filter((t) => servable(t.name));
-      const asks = (deferredApprovalsEnabled()
-        ? await askGatedTools(ctx.tools, ctx.agent.tools as unknown[] | undefined)
-        : []).filter((t) => servable(t.name));
+      }).catch((err) => fail(err instanceof Error ? err.message : String(err)));
+      const asks = deferredApprovalsEnabled()
+        ? await askGatedTools(sessionTools as never, ctx.agent.tools as unknown[] | undefined)
+        : [];
       for (const t of [...tools, ...asks]) {
         // Claude Code would fold two such names into one, and a call could
         // then be recorded (and judged) as the other tool.

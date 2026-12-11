@@ -15,6 +15,7 @@ import {
   prepareIsolatedCodexHome,
 } from "../src/lib/codex-computer-tools.js";
 import { startMcpHttpBridge } from "../src/lib/mcp-http-bridge.js";
+import { unisolatedBridgeTools } from "../src/lib/bridged-tools.js";
 
 describe("Codex computer bridge", () => {
   it("calls remote tools with validated inputs and preserves screenshot image blocks", async () => {
@@ -98,10 +99,11 @@ describe("bridge-owned call logging (G20)", () => {
     expect(events[1]).toMatchObject({ is_error: true, content: "Denied by access policy." });
   });
 
-  it("D3: shell and file tools can be left out", async () => {
-    const all = Object.fromEntries(["bash", "read", "write", "edit", "glob", "grep", "web_fetch"].map((n) => [n, tool({ inputSchema: z.object({}), execute: async () => n })]));
-    const tools = await codexComputerTools({ runtime: {}, agent: {}, tools: all } as never, { omit: (n) => HOST_REACHING_TOOLS.has(n) });
-    expect(tools.map((t) => t.name)).toEqual(["web_fetch"]);
+  it("D3: shell and file tools are left out through the shared helper", async () => {
+    const all = Object.fromEntries(["bash", "read", "write", "edit", "glob", "grep", "web_search"].map((n) => [n, tool({ inputSchema: z.object({}), execute: async () => n })]));
+    const tools = await codexComputerTools({ runtime: {}, agent: {}, tools: unisolatedBridgeTools(all) } as never);
+    expect(tools.map((t) => t.name)).toEqual(["web_search"]);
+    expect([...HOST_REACHING_TOOLS].every((n) => n in all)).toBe(true);
   });
 
   it("codexBridgeCallId reads the candidate _meta keys and rejects odd values (UNVERIFIED key)", () => {

@@ -83,6 +83,7 @@ import { buildTranscriptDigest } from "./transcript-digest.js";
 import { parseEngineAllowlist, type EngineApprovals } from "./engine-allowlist.js";
 import { sandboxIsolationRequired } from "./sandbox-isolation.js";
 import { inlineSkillsBlock } from "./claude-agent-sdk-harness.js";
+import { bridgeServedTools } from "./bridged-tools.js";
 
 type EnvLike = Record<string, string | undefined>;
 
@@ -97,8 +98,9 @@ export const VENDOR_SESSION_KEY = "_oma_vendor_session";
 const VENDOR_SESSION_ID = /^[A-Za-z0-9_.:-]{6,200}$/;
 /** A model id Gemini CLI may be given (also what the model guard's path accepts). */
 const GEMINI_MODEL_ID = /^gemini-[A-Za-z0-9_.-]+$/;
-/** Shell and file tools: on a sandbox that is not isolated they act on this host (D3). */
-export const HOST_REACHING_TOOLS: ReadonlySet<string> = new Set(["bash", "read", "write", "edit", "glob", "grep"]);
+/** Shell and file tools: on a sandbox that is not isolated they act on this host (D3).
+ *  The one list lives in bridged-tools.ts, shared by every SDK harness. */
+export { HOST_REACHING_TOOLS } from "./bridged-tools.js";
 export const GEMINI_API_UPSTREAM = "https://generativelanguage.googleapis.com";
 
 // ── Operator gate ─────────────────────────────────────────────────────────
@@ -432,7 +434,8 @@ interface ServedTool {
  * The session's tools as this harness serves them. Ask-gated tools (no
  * `execute`, or `needsApproval`) are served only with deferred approvals
  * on; client-side custom tools never are; on a sandbox that is not isolated
- * the shell and file tools are left out (D3).
+ * the shell and file tools are left out and web_fetch is served only in its
+ * sandbox-free form (D3, P1: bridged-tools.ts).
  */
 export async function servedTools(
   tools: Record<string, AnyTool> | undefined,
@@ -444,9 +447,10 @@ export async function servedTools(
       .map((t) => t.name),
   );
   const out: ServedTool[] = [];
-  for (const [name, t] of Object.entries(tools ?? {})) {
+  // Not isolated: no shell or file tool, nothing else that reaches the
+  // sandbox (bridged-tools.ts, the one list for every SDK harness).
+  for (const [name, t] of Object.entries(bridgeServedTools(tools, opts.isolatedSandbox))) {
     if (!t || typeof t !== "object" || custom.has(name)) continue;
-    if (!opts.isolatedSandbox && HOST_REACHING_TOOLS.has(name)) continue;
     const runs = typeof t.execute === "function" && !t.needsApproval;
     if (!runs && !opts.approvals) continue;
     const schema = t.inputSchema ?? t.parameters;

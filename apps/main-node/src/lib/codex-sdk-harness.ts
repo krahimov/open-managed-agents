@@ -69,9 +69,9 @@ import {
   codexHomes,
   computerCodexEnv,
   COMPUTER_CODEX_FEATURES,
-  HOST_REACHING_TOOLS,
   prepareIsolatedCodexHome,
 } from "./codex-computer-tools.js";
+import { bridgeServedTools } from "./bridged-tools.js";
 import {
   APPROVAL_PENDING_REFUSAL,
   APPROVAL_PLACEHOLDER,
@@ -1057,11 +1057,13 @@ export class CodexSdkHarness {
     };
     let bridgeTools: BridgeTool[];
     if (bridgedWork) {
-      const served = await codexComputerTools(ctx, {
+      // On a sandbox that is not isolated from this host: no shell or file
+      // tool, and nothing else that reaches the sandbox (bridged-tools.ts).
+      const sessionTools = bridgeServedTools(ctx.tools as Record<string, unknown> | undefined, sandboxIsolated);
+      const served = await codexComputerTools({ ...ctx, tools: sessionTools } as HarnessContext, {
         label: "The codex-sdk harness",
         signal: turnAbort.signal,
         log: { id: callId, write: writeEvent, sessionId },
-        omit: sandboxIsolated ? undefined : (name) => HOST_REACHING_TOOLS.has(name),
         refuse: (name, kind) => {
           if (!acceptingCalls) return "This tool is not available: the turn has ended.";
           if (hasPolicy) {
