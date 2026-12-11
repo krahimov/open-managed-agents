@@ -60,3 +60,15 @@ describe("approval outcomes", () => {
     expect(approvalOutcomes(events)).toEqual([]);
   });
 });
+
+describe("OMA_CLAUDE_CODE_EXECUTABLE", () => {
+  it("only an absolute path that exists; otherwise the bundled CLI", async () => {
+    const { claudeCodeExecutableOption } = await import("../src/lib/claude-agent-sdk-harness");
+    expect(claudeCodeExecutableOption({})).toEqual({});
+    expect(claudeCodeExecutableOption({ OMA_CLAUDE_CODE_EXECUTABLE: "claude" })).toEqual({});
+    expect(claudeCodeExecutableOption({ OMA_CLAUDE_CODE_EXECUTABLE: "/nonexistent/claude" })).toEqual({});
+    expect(claudeCodeExecutableOption({ OMA_CLAUDE_CODE_EXECUTABLE: process.execPath })).toEqual({
+      pathToClaudeCodeExecutable: process.execPath,
+    });
+  });
+});

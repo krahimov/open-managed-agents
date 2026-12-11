@@ -52,6 +52,7 @@
  */
 
 import { matchMcpServerUrl } from "./access-request-route.js";
+import { existsSync } from "node:fs";
 import { mkdir, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { createSdkMcpServer, query, tool } from "@anthropic-ai/claude-agent-sdk";
@@ -135,6 +136,20 @@ export function storedVendorSession(meta: Record<string, unknown> | null | undef
   const v = meta?.[VENDOR_SESSION_KEY] as { harness?: unknown; session_id?: unknown } | null | undefined;
   if (!v || typeof v !== "object" || v.harness !== VENDOR_HARNESS) return undefined;
   return typeof v.session_id === "string" && VENDOR_SESSION_ID.test(v.session_id) ? v.session_id : undefined;
+}
+
+/**
+ * OMA_CLAUDE_CODE_EXECUTABLE: an absolute path to a Claude Code binary to run
+ * instead of the one bundled with the SDK (a newer CLI knows newer models).
+ * Unset, missing or relative: the bundled one, as before. The isolation
+ * checks (init tool list, foreign-tool restart) apply to it all the same.
+ */
+export function claudeCodeExecutableOption(
+  env: Record<string, string | undefined> = process.env,
+): { pathToClaudeCodeExecutable?: string } {
+  const p = env.OMA_CLAUDE_CODE_EXECUTABLE?.trim();
+  if (!p || !path.isAbsolute(p) || !existsSync(p)) return {};
+  return { pathToClaudeCodeExecutable: p };
 }
 
 /** Claude Code's answer to a `resume` id it has no conversation for
@@ -1598,6 +1613,7 @@ export class ClaudeAgentSdkHarness {
           env: childEnv,
           abortController: abort,
           resume: resumeId,
+          ...claudeCodeExecutableOption(),
           model,
           ...claudeSdkReasoningOptions(model, ctx.agent.reasoning_level),
           mcpServers: mcpServersForTurn,
