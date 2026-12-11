@@ -16,6 +16,7 @@ import { createPostgresSqlClient, type SqlClient } from "@open-managed-agents/sq
 import {
   IDEMPOTENCY_WINDOW_MS,
   NodeSessionEventIdempotency,
+  STALE_PENDING_MS,
 } from "../src/lib/session-event-idempotency.js";
 
 const TENANT = "default";
@@ -158,6 +159,46 @@ describe("POST /v1/sessions/:id/events — Idempotency-Key", () => {
     expect(second.status).toBe(409);
     expect((await first).status).toBe(202);
     expect(appended).toHaveLength(1);
+  });
+
+  it("a claim abandoned by a crash is taken over after 2 minutes, once, under the same event ids", async () => {
+    let now = 1_000_000;
+    const { store } = await sqliteStore(() => now);
+    // The first request queues its event, then the process dies: no finish, no release.
+    const finish = store.finish.bind(store);
+    store.finish = () => new Promise<void>(() => {});
+    const { post, appended, s1 } = await makeApp({ store });
+    void post(s1, msg("go"), "k1");
+    while (appended.length === 0) await new Promise((r) => setTimeout(r, 1));
+    store.finish = finish;
+
+    now += STALE_PENDING_MS - 1;
+    expect((await post(s1, msg("go"), "k1")).status).toBe(409);
+    now += 1;
+    expect((await post(s1, msg("go"), "k1")).status).toBe(202);
+    // Same id both times: session_work_items (unique per session + event id) keeps one.
+    expect(appended).toHaveLength(2);
+    expect(appended[0].ev.id).toMatch(/^sevt_idem_[0-9a-f]{32}$/);
+    expect(appended[1].ev.id).toBe(appended[0].ev.id);
+    const again = await post(s1, msg("go"), "k1");
+    expect(again.headers.get("idempotent-replayed")).toBe("true");
+    expect(appended).toHaveLength(2);
+
+    // A key reused after its window is a new turn, under a new id.
+    now += IDEMPOTENCY_WINDOW_MS;
+    expect((await post(s1, msg("go"), "k1")).status).toBe(202);
+    expect(appended[2].ev.id).not.toBe(appended[0].ev.id);
+  });
+
+  it("only one repeat takes an abandoned claim over; events the queue can't dedupe never do", async () => {
+    let now = 1_000_000;
+    const { store } = await sqliteStore(() => now);
+    const claim = { tenantId: TENANT, sessionId: "s", key: "k", fingerprint: "f" };
+    await store.begin(claim);
+    now += STALE_PENDING_MS;
+    expect((await store.begin({ ...claim, takeover: false })).state).toBe("in_progress");
+    const states = await Promise.all([1, 2, 3].map(() => store.begin({ ...claim, takeover: true })));
+    expect(states.map((s) => s.state).sort()).toEqual(["in_progress", "in_progress", "new"]);
   });
 
   it("an empty or oversized key is a 400", async () => {

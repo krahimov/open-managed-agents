@@ -5,7 +5,11 @@
  *
  * One row per (tenant, session, key), kept 24 hours from the first request:
  *  - `pending` while the first request is being processed (a repeat then
- *    gets 409 and appends nothing);
+ *    gets 409 and appends nothing). A pending row older than
+ *    STALE_PENDING_MS was left by a process that died mid-request: where the
+ *    caller allows it (`takeover`), one repeat takes it over. It gets the
+ *    first request's `claimId`, so its events carry the same ids and the
+ *    durable input queue drops whatever the first request already queued;
  *  - `done` with the response the first request got (a repeat gets it back);
  *  - released (deleted) when the first request appended nothing, so the
  *    client may retry under the same key.
@@ -26,6 +30,8 @@ import type {
 
 /** How long a key is remembered: 24 hours from the first request. */
 export const IDEMPOTENCY_WINDOW_MS = 24 * 60 * 60 * 1000;
+/** A claim still pending after this long belongs to a request that died. */
+export const STALE_PENDING_MS = 2 * 60 * 1000;
 /** Expired rows are swept at most this often (per process). */
 const PRUNE_EVERY_MS = 60 * 60 * 1000;
 
@@ -73,7 +79,7 @@ export class NodeSessionEventIdempotency implements SessionEventIdempotencyStore
     `);
   }
 
-  async begin(input: Key & { fingerprint: string }): Promise<SessionEventIdempotencyBegin> {
+  async begin(input: Key & { fingerprint: string; takeover?: boolean }): Promise<SessionEventIdempotencyBegin> {
     const { sql } = this.deps;
     const now = this.#now();
     const cutoff = this.#cutoff();
@@ -95,11 +101,11 @@ export class NodeSessionEventIdempotency implements SessionEventIdempotencyStore
       )
       .bind(input.tenantId, input.sessionId, input.key, input.fingerprint, now)
       .run();
-    if ((claimed.meta.changes ?? 0) > 0) return { state: "new" };
+    if ((claimed.meta.changes ?? 0) > 0) return { state: "new", claimId: String(now) };
 
     const row = await sql
       .prepare(
-        `SELECT fingerprint, state, response_status, response_body, response_content_type
+        `SELECT fingerprint, state, response_status, response_body, response_content_type, created_at
            FROM session_event_idempotency
           WHERE tenant_id = ? AND session_id = ? AND idem_key = ?`,
       )
@@ -110,12 +116,28 @@ export class NodeSessionEventIdempotency implements SessionEventIdempotencyStore
         response_status: number | string | null;
         response_body: string | null;
         response_content_type: string | null;
+        created_at: number | string;
       }>();
     // Released between our insert and select: treat as in progress (the
     // client retries; claiming here could race the releasing request).
     if (!row) return { state: "in_progress" };
     if (row.fingerprint !== input.fingerprint) return { state: "mismatch" };
-    if (row.state !== "done") return { state: "in_progress" };
+    if (row.state !== "done") {
+      if (!input.takeover) return { state: "in_progress" };
+      // While pending, completed_at holds the time of the last takeover, so
+      // only one repeat wins and created_at (the claim id) never changes.
+      const taken = await sql
+        .prepare(
+          `UPDATE session_event_idempotency SET completed_at = ?
+            WHERE tenant_id = ? AND session_id = ? AND idem_key = ? AND state = 'pending'
+              AND COALESCE(completed_at, created_at) <= ?`,
+        )
+        .bind(now, input.tenantId, input.sessionId, input.key, now - STALE_PENDING_MS)
+        .run();
+      return (taken.meta.changes ?? 0) > 0
+        ? { state: "new", claimId: String(Number(row.created_at)) }
+        : { state: "in_progress" };
+    }
     return {
       state: "replay",
       status: Number(row.response_status ?? 202),

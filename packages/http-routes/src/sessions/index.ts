@@ -170,7 +170,9 @@ export interface SessionLifecycleHooks {
 
 /** What an `Idempotency-Key` claim found (see SessionEventIdempotencyStore). */
 export type SessionEventIdempotencyBegin =
-  | { state: "new" }
+  /** `claimId` is the same for every request that works on this claim (the
+   *  first one, and one that took it over after a crash). */
+  | { state: "new"; claimId: string }
   | { state: "replay"; status: number; body: string; contentType: string | null }
   | { state: "in_progress" }
   | { state: "mismatch" };
@@ -183,7 +185,14 @@ export type SessionEventIdempotencyBegin =
  * frees a claim whose request appended nothing.
  */
 export interface SessionEventIdempotencyStore {
-  begin(input: { tenantId: string; sessionId: string; key: string; fingerprint: string }): Promise<SessionEventIdempotencyBegin>;
+  begin(input: {
+    tenantId: string;
+    sessionId: string;
+    key: string;
+    fingerprint: string;
+    /** A repeat may take over a claim its request abandoned (process died). */
+    takeover?: boolean;
+  }): Promise<SessionEventIdempotencyBegin>;
   finish(input: {
     tenantId: string;
     sessionId: string;
@@ -194,6 +203,10 @@ export interface SessionEventIdempotencyStore {
   }): Promise<void>;
   release(input: { tenantId: string; sessionId: string; key: string }): Promise<void>;
 }
+
+/** Events the runtime's input queue stores once per event id, so appending
+ *  them again under the same id is a no-op. */
+const ID_DEDUPED_EVENT_TYPES = new Set(["user.message", "user.tool_confirmation", "user.custom_tool_result"]);
 
 /** An Idempotency-Key: 1–255 printable ASCII characters. */
 const IDEMPOTENCY_KEY = /^[\x20-\x7E]{1,255}$/;
@@ -1099,7 +1112,13 @@ export function buildSessionRoutes(deps: SessionRoutesDeps) {
         return c.json({ error: "Idempotency-Key must be 1-255 printable ASCII characters" }, 400);
       }
       const fingerprint = await sha256Hex(await c.req.text());
-      const found = await deps.idempotency.begin({ tenantId: t, sessionId: id, key, fingerprint });
+      const found = await deps.idempotency.begin({
+        tenantId: t,
+        sessionId: id,
+        key,
+        fingerprint,
+        takeover: body.events.every((ev) => ID_DEDUPED_EVENT_TYPES.has(ev.type)),
+      });
       if (found.state === "replay") {
         return new Response(found.body === "" ? null : found.body, {
           status: found.status,
@@ -1116,6 +1135,14 @@ export function buildSessionRoutes(deps: SessionRoutesDeps) {
         return c.json({ error: "A request with this Idempotency-Key is still being processed" }, 409);
       }
       claim = { tenantId: t, sessionId: id, key };
+      // Ids fixed by the claim: a request that takes it over after a crash
+      // re-appends the same ids, and the queue keeps the first.
+      for (const [i, ev] of body.events.entries()) {
+        const e = ev as { type: string; id?: string };
+        if (!e.id && ID_DEDUPED_EVENT_TYPES.has(e.type)) {
+          e.id = `sevt_idem_${(await sha256Hex(`${id}\n${key}\n${found.claimId}\n${i}`)).slice(0, 32)}`;
+        }
+      }
     }
     const store = deps.idempotency;
     /** The response, recorded against the key when anything was appended
