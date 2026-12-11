@@ -84,12 +84,13 @@ export interface GraftSessionsPort {
 export const GRAFT_REFRESH_PAGE_SIZE = 200;
 
 /** The ids of the agent's open sessions (all pages), plus `sessionId`.
- *  A listing failure is reported and the ids read so far are returned. */
+ *  A listing failure is reported (onError, and `listingError`) and the ids
+ *  read so far are still returned. */
 async function openSessionIds(
   sessions: GraftSessionsPort,
   input: { tenantId: string; agentId: string; sessionId?: string },
   onError?: (sessionId: string, err: unknown) => void,
-): Promise<Set<string>> {
+): Promise<{ ids: Set<string>; listingError: string | null }> {
   const { tenantId, agentId, sessionId } = input;
   const ids = new Set<string>(sessionId ? [sessionId] : []);
   try {
@@ -115,11 +116,22 @@ async function openSessionIds(
   } catch (err) {
     // Still refresh the requesting session (and whatever pages were read).
     onError?.(sessionId ?? agentId, err);
+    return { ids, listingError: errorText(err) };
   }
-  return ids;
+  return { ids, listingError: null };
+}
+
+function errorText(err: unknown): string {
+  return (err instanceof Error ? err.message : String(err)).slice(0, 300);
 }
 
 type SessionMerge = (row: GraftSessionRow) => { agentSnapshot?: AgentConfig; vaultIds?: string[] } | null;
+
+/** One session that could not be reconciled. */
+export interface SessionRefreshFailure {
+  session_id: string;
+  error: string;
+}
 
 async function applyToSessions(
   sessions: GraftSessionsPort,
@@ -127,17 +139,19 @@ async function applyToSessions(
   ids: Iterable<string>,
   merge: SessionMerge,
   onError?: (sessionId: string, err: unknown) => void,
-): Promise<string[]> {
+): Promise<{ changed: string[]; failed: SessionRefreshFailure[] }> {
   const changed: string[] = [];
+  const failed: SessionRefreshFailure[] = [];
   for (const id of ids) {
     try {
       const result = await sessions.mergeOpenConfig({ tenantId, sessionId: id, merge });
       if (result.outcome === "updated") changed.push(id);
     } catch (err) {
       onError?.(id, err);
+      failed.push({ session_id: id, error: errorText(err) });
     }
   }
-  return changed;
+  return { changed, failed };
 }
 
 /**
@@ -154,7 +168,7 @@ export async function refreshSessionsAfterGraft(
   onError?: (sessionId: string, err: unknown) => void,
 ): Promise<string[]> {
   const { tenantId, agentId } = input;
-  const ids = await openSessionIds(sessions, input, onError);
+  const { ids } = await openSessionIds(sessions, input, onError);
   const merge: SessionMerge = (row) => {
     if (row.agent_id !== agentId) return null;
     // A snapshot of another agent (never expected) is left alone.
@@ -168,7 +182,7 @@ export async function refreshSessionsAfterGraft(
       ...(addVault ? { vaultIds: [...vaults, input.vaultId] } : {}),
     };
   };
-  return applyToSessions(sessions, tenantId, ids, merge, onError);
+  return (await applyToSessions(sessions, tenantId, ids, merge, onError)).changed;
 }
 
 // ─── Per-agent scope (Aurra: a bot gets exactly the apps added to it) ─────
@@ -231,29 +245,68 @@ export function scopeSessionVaults(vaultIds: string[] | null, wiring: ScopeWirin
   return sameJson(next, current) ? null : next;
 }
 
-/**
- * Apply a per-agent scope to the agent's OPEN sessions (and `sessionId`):
- * their snapshots get exactly the scoped Composio wiring and their vault
- * lists lose the shared vault — otherwise a chat opened before the scope
- * kept the tenant-wide router (every app of the tenant) until it ended.
- */
-export async function refreshSessionsAfterScope(
-  sessions: GraftSessionsPort,
-  input: { tenantId: string; agentId: string; sessionId?: string } & ScopeWiring,
-  onError?: (sessionId: string, err: unknown) => void,
-): Promise<string[]> {
-  const { tenantId, agentId } = input;
-  const ids = await openSessionIds(sessions, input, onError);
-  const merge: SessionMerge = (row) => {
+/** The outcome of carrying a scope into the agent's open sessions. */
+export interface ScopeRefreshReport {
+  /** Sessions whose snapshot or vault list changed. */
+  refreshed: string[];
+  /** Sessions whose update failed: they may still hold a dropped vault. */
+  failed: SessionRefreshFailure[];
+  /** Set when the open sessions could not all be enumerated: sessions not
+   *  read may still hold a dropped vault. */
+  listing_error: string | null;
+  /** Every open session is known to match the scope. */
+  complete: boolean;
+}
+
+function scopeMerge(agentId: string, wiring: ScopeWiring): SessionMerge {
+  return (row) => {
     if (row.agent_id !== agentId) return null;
     if (row.agent_snapshot?.id && row.agent_snapshot.id !== agentId) return null;
-    const snapshot = row.agent_snapshot ? scopeAgentSnapshot(row.agent_snapshot, input) : null;
-    const vaults = scopeSessionVaults(row.vault_ids, input);
+    const snapshot = row.agent_snapshot ? scopeAgentSnapshot(row.agent_snapshot, wiring) : null;
+    const vaults = scopeSessionVaults(row.vault_ids, wiring);
     if (!snapshot && !vaults) return null;
     return {
       ...(snapshot ? { agentSnapshot: snapshot } : {}),
       ...(vaults ? { vaultIds: vaults } : {}),
     };
   };
-  return applyToSessions(sessions, tenantId, ids, merge, onError);
+}
+
+/**
+ * Apply a per-agent scope to the agent's OPEN sessions (and `sessionId`):
+ * their snapshots get exactly the scoped Composio wiring and their vault
+ * lists lose the shared vault — otherwise a chat opened before the scope
+ * kept the tenant-wide router (every app of the tenant) until it ended.
+ * Never throws for a session: the report says which sessions (or, after a
+ * listing failure, which unknown ones) may still hold a dropped vault.
+ */
+export async function refreshSessionsAfterScope(
+  sessions: GraftSessionsPort,
+  input: { tenantId: string; agentId: string; sessionId?: string } & ScopeWiring,
+  onError?: (sessionId: string, err: unknown) => void,
+): Promise<ScopeRefreshReport> {
+  const { tenantId, agentId } = input;
+  const { ids, listingError } = await openSessionIds(sessions, input, onError);
+  const { changed, failed } = await applyToSessions(sessions, tenantId, ids, scopeMerge(agentId, input), onError);
+  return {
+    refreshed: changed,
+    failed,
+    listing_error: listingError,
+    complete: listingError === null && failed.length === 0,
+  };
+}
+
+/** Apply the scope to ONE session (turn start). Throws when the update
+ *  fails, so the caller can refuse the turn rather than run it with a
+ *  dropped vault still attached. */
+export async function scopeOneSession(
+  sessions: GraftSessionsPort,
+  input: { tenantId: string; agentId: string; sessionId: string } & ScopeWiring,
+): Promise<"updated" | "unchanged" | "closed" | "not_found"> {
+  const result = await sessions.mergeOpenConfig({
+    tenantId: input.tenantId,
+    sessionId: input.sessionId,
+    merge: scopeMerge(input.agentId, input),
+  });
+  return result.outcome;
 }

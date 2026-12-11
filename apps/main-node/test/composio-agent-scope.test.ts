@@ -3,13 +3,13 @@
 // agent, which also carried every other app of the tenant (Gmail, Calendar,
 // Notion — a real Google account included).
 
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import type { AgentConfig } from "@open-managed-agents/shared";
 import { createSqliteAgentService } from "@open-managed-agents/agents-store";
 import { createSqliteSessionService } from "@open-managed-agents/sessions-store";
 import { createSqliteVaultService } from "@open-managed-agents/vaults-store";
 import { createSqliteCredentialService } from "@open-managed-agents/credentials-store";
-import { scopeAgentComposio, type ComposioScopeDeps } from "../src/lib/composio-agent-scope";
+import { reconcileComposioScope, scopeAgentComposio, type ComposioScopeDeps } from "../src/lib/composio-agent-scope";
 import { scopeAgentSnapshot } from "../src/lib/session-graft-refresh";
 import { bootstrapTestDb } from "./_helpers/bootstrap-test-db";
 
@@ -216,6 +216,149 @@ describe("scopeAgentComposio", () => {
       expect(await r.routers(r.otherVault.id)).toHaveLength(0);
       const agent = (await r.agents.get({ tenantId: TENANT, agentId: r.agent.id }))!;
       expect((agent.metadata as { default_vault_ids: string[] }).default_vault_ids).toContain(r.shared.id); // unchanged
+    } finally {
+      r.cleanup();
+    }
+  });
+});
+
+describe("scope reconciliation (pending sessions)", () => {
+  const scopeInput = (r: Awaited<ReturnType<typeof rig>>, sessionId?: string) => ({
+    tenantId: TENANT,
+    agentId: r.agent.id,
+    sessionId,
+    sourceVaultId: r.shared.id,
+    routerVaultId: r.botVault.id,
+    toolkits: ["slack"],
+  });
+  const meta = async (r: Awaited<ReturnType<typeof rig>>) =>
+    ((await r.agents.get({ tenantId: TENANT, agentId: r.agent.id }))!.metadata ?? {}) as Record<string, unknown>;
+  const vaultsOf = async (r: Awaited<ReturnType<typeof rig>>, sessionId: string) =>
+    (await r.sessions.get({ tenantId: TENANT, sessionId }))!.vault_ids;
+
+  it("an enumeration failure is not reported as scoped: pending flag set, the next scope call reconciles", async () => {
+    const r = await rig();
+    try {
+      const main = await r.open("main chat");
+      const task = await r.open("task");
+      const listPage = vi.spyOn(r.sessions, "listPage").mockRejectedValueOnce(new Error("db timeout"));
+      const res = await scopeAgentComposio(r.deps, scopeInput(r, main.id));
+      expect(res).toMatchObject({ ok: true, scoped: false, complete: false, listing_failed: true, pending_sessions: [] });
+      // The requesting session was still fixed; the unlisted one keeps the shared vault…
+      expect(await vaultsOf(r, main.id)).toEqual([r.botVault.id]);
+      expect(await vaultsOf(r, task.id)).toEqual([r.botVault.id, r.shared.id]);
+      // …and that is recorded durably on the agent.
+      expect(await meta(r)).toMatchObject({ composio_scope_pending: true, composio_scope_dropped_vault_ids: [r.shared.id] });
+
+      const again = await scopeAgentComposio(r.deps, scopeInput(r));
+      expect(again).toMatchObject({ ok: true, scoped: true, complete: true, listing_failed: false });
+      expect(await vaultsOf(r, task.id)).toEqual([r.botVault.id]);
+      expect((await meta(r)).composio_scope_pending).toBeUndefined();
+      expect(listPage).toHaveBeenCalledTimes(2);
+    } finally {
+      r.cleanup();
+    }
+  });
+
+  it("a failed session update is reported per session; turn start reconciles every open session and clears the flag", async () => {
+    const r = await rig();
+    try {
+      const main = await r.open("main chat");
+      const task = await r.open("task");
+      const real = r.sessions.mergeOpenConfig.bind(r.sessions);
+      const merge = vi.spyOn(r.sessions, "mergeOpenConfig").mockImplementation(async (opts) => {
+        if (opts.sessionId === task.id) throw new Error("write conflict storm");
+        return real(opts);
+      });
+      const res = await scopeAgentComposio(r.deps, scopeInput(r, main.id));
+      expect(res).toMatchObject({
+        ok: true,
+        scoped: false,
+        complete: false,
+        listing_failed: false,
+        pending_sessions: [task.id],
+        session_errors: [{ session_id: task.id, error: "write conflict storm" }],
+      });
+      expect((await meta(r)).composio_scope_pending).toBe(true);
+      expect(await vaultsOf(r, task.id)).toEqual([r.botVault.id, r.shared.id]);
+
+      // Still broken: a turn of that session is refused, not served the shared router.
+      await expect(
+        reconcileComposioScope(r.deps, { tenantId: TENANT, agentId: r.agent.id, sessionId: task.id }),
+      ).rejects.toThrow(/could not be applied to this session/);
+      // Another session's turn starts fine (its own row is reconciled) and the flag stays.
+      expect(await reconcileComposioScope(r.deps, { tenantId: TENANT, agentId: r.agent.id, sessionId: main.id }))
+        .toMatchObject({ status: "pending" });
+      expect((await meta(r)).composio_scope_pending).toBe(true);
+
+      merge.mockRestore();
+      const ok = await reconcileComposioScope(r.deps, { tenantId: TENANT, agentId: r.agent.id, sessionId: task.id });
+      expect(ok).toEqual({ status: "ok", refreshed_sessions: [task.id] });
+      expect(await vaultsOf(r, task.id)).toEqual([r.botVault.id]);
+      const row = (await r.sessions.get({ tenantId: TENANT, sessionId: task.id }))!;
+      expect((row.agent_snapshot?.metadata as { composio_toolkits: string[] }).composio_toolkits).toEqual(["slack"]);
+      expect((await meta(r)).composio_scope_pending).toBeUndefined();
+    } finally {
+      r.cleanup();
+    }
+  });
+
+  it("turn start drops a dropped vault that came back to a session, even with no flag set", async () => {
+    const r = await rig();
+    try {
+      const main = await r.open("main chat");
+      await scopeAgentComposio(r.deps, scopeInput(r, main.id));
+      // Something re-attached the shared vault to the session only.
+      await r.sessions.mergeOpenConfig({
+        tenantId: TENANT,
+        sessionId: main.id,
+        merge: (row) => ({ vaultIds: [...(row.vault_ids ?? []), r.shared.id] }),
+      });
+      expect(await reconcileComposioScope(r.deps, { tenantId: TENANT, agentId: r.agent.id, sessionId: main.id }))
+        .toEqual({ status: "ok", refreshed_sessions: [main.id] });
+      expect(await vaultsOf(r, main.id)).toEqual([r.botVault.id]);
+      // Idempotent.
+      expect(await reconcileComposioScope(r.deps, { tenantId: TENANT, agentId: r.agent.id, sessionId: main.id }))
+        .toEqual({ status: "ok", refreshed_sessions: [] });
+    } finally {
+      r.cleanup();
+    }
+  });
+
+  it("an unscoped agent is untouched (one read, no writes)", async () => {
+    const r = await rig();
+    try {
+      const main = await r.open("main chat");
+      const update = vi.spyOn(r.agents, "update");
+      const merge = vi.spyOn(r.sessions, "mergeOpenConfig");
+      expect(await reconcileComposioScope(r.deps, { tenantId: TENANT, agentId: r.agent.id, sessionId: main.id }))
+        .toEqual({ status: "unscoped" });
+      expect(update).not.toHaveBeenCalled();
+      expect(merge).not.toHaveBeenCalled();
+      expect(await vaultsOf(r, main.id)).toEqual([r.botVault.id, r.shared.id]);
+    } finally {
+      r.cleanup();
+    }
+  });
+
+  it("a later plain graft that re-links the shared vault on the agent is respected", async () => {
+    const r = await rig();
+    try {
+      const main = await r.open("main chat");
+      await scopeAgentComposio(r.deps, scopeInput(r, main.id));
+      await r.agents.update({
+        tenantId: TENANT,
+        agentId: r.agent.id,
+        input: { metadata: { default_vault_ids: [r.botVault.id, r.shared.id] } },
+      });
+      await r.sessions.mergeOpenConfig({
+        tenantId: TENANT,
+        sessionId: main.id,
+        merge: (row) => ({ vaultIds: [...(row.vault_ids ?? []), r.shared.id] }),
+      });
+      expect(await reconcileComposioScope(r.deps, { tenantId: TENANT, agentId: r.agent.id, sessionId: main.id }))
+        .toEqual({ status: "ok", refreshed_sessions: [] });
+      expect(await vaultsOf(r, main.id)).toEqual([r.botVault.id, r.shared.id]);
     } finally {
       r.cleanup();
     }

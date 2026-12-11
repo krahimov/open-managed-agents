@@ -101,6 +101,11 @@ export interface SessionRegistryDeps {
    *  honored. */
   isKnownModel?(tenantId: string, modelId: string): Promise<boolean>;
 
+  /** Turn-start hook run before the agent config is loaded: reconciles a
+   *  Composio-scoped agent's session (drops a shared vault the scope
+   *  unlinked). Throwing refuses the turn. See reconcileComposioScope. */
+  reconcileSessionScope?(tenantId: string, sessionId: string, agentId: string): Promise<void>;
+
   /** Build harness tools. Returns the tools dict the harness expects. */
   buildTools(
     agent: AgentConfig,
@@ -719,6 +724,9 @@ export class SessionRegistry {
         adapter,
         sandbox,
         loadAgent: async (agentId) => {
+          // A Composio-scoped agent's session must not keep the shared
+          // vault (tenant-wide router): fix it, or refuse the turn.
+          await this.deps.reconcileSessionScope?.(tenantId, sessionId, agentId);
           // Setup sessions edit the LIVE agent (update_harness writes the
           // row) and can be resumed later from the agent page after manual
           // edits — so they must see the current config, not the snapshot

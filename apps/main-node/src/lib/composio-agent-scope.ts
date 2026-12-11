@@ -19,6 +19,18 @@
 //     the set provisions a new router session and rotates the credential;
 //   - an empty set archives the agent's router and drops the Composio server.
 // Open sessions are refreshed in place (refreshSessionsAfterScope).
+//
+// Reconciliation is tracked durably on the agent row:
+//   - `composio_scope_dropped_vault_ids` records every shared vault a scope
+//     unlinked, so a session that still holds one can be found later;
+//   - `composio_scope_pending: true` is set when any open session could not
+//     be reconciled (listing or update failed). The scope result then says
+//     `scoped: false, complete: false` with the pending sessions, and the
+//     next scope / scoped graft call, and every turn start of the agent's
+//     sessions (reconcileComposioScope), retries until it is complete.
+//   - Until then a turn refuses to start while its session still holds a
+//     dropped vault and can't be fixed: the shared router is never served
+//     to a scoped agent's session.
 
 import type { AgentConfig } from "@open-managed-agents/shared";
 import {
@@ -30,7 +42,15 @@ import {
   rotateRouterCredential,
   routerCarryOver,
 } from "@open-managed-agents/http-routes";
-import { refreshSessionsAfterScope, scopeAgentConfig, type GraftSessionsPort } from "./session-graft-refresh.js";
+import {
+  refreshSessionsAfterScope,
+  scopeAgentConfig,
+  scopeOneSession,
+  type GraftSessionsPort,
+  type ScopeRefreshReport,
+  type ScopeWiring,
+  type SessionRefreshFailure,
+} from "./session-graft-refresh.js";
 
 type McpServer = NonNullable<AgentConfig["mcp_servers"]>[number];
 
@@ -63,6 +83,23 @@ type RouterAuth = {
   composio_auth_config_ids?: string[];
   composio_previous_mcp_server_urls?: string[];
 };
+
+function strings(value: unknown): string[] {
+  return Array.isArray(value) ? value.filter((v): v is string => typeof v === "string" && v.length > 0) : [];
+}
+
+/** Agent metadata keys this module owns. */
+export const SCOPE_PENDING_KEY = "composio_scope_pending";
+export const SCOPE_DROPPED_VAULTS_KEY = "composio_scope_dropped_vault_ids";
+
+/** The shared vaults a scoped agent's sessions must not hold: every vault a
+ *  scope dropped, minus any the agent row links again (a later plain graft
+ *  re-linking a vault is a deliberate change) and its own router vault. */
+export function droppedVaultsOf(meta: Record<string, unknown>): string[] {
+  const linked = new Set(strings(meta.default_vault_ids));
+  const routerVaultId = typeof meta.composio_router_vault_id === "string" ? meta.composio_router_vault_id : "";
+  return strings(meta[SCOPE_DROPPED_VAULTS_KEY]).filter((v) => !linked.has(v) && v !== routerVaultId);
+}
 
 const authOf = (credential: StoredCredential | undefined): RouterAuth | null =>
   ((credential as { auth?: RouterAuth } | undefined)?.auth ?? null);
@@ -116,12 +153,22 @@ export interface ComposioScopeInput {
 export type ComposioScopeResult =
   | {
       ok: true;
-      scoped: true;
+      /** The agent row AND every open session match the scope. False when
+       *  some session could not be reconciled yet (see pending_sessions):
+       *  the agent is marked `composio_scope_pending` and retried. */
+      scoped: boolean;
+      complete: boolean;
       toolkits: string[];
       connected_accounts: Record<string, string>;
       attached_server: boolean;
       credential_id: string | null;
       refreshed_sessions: string[];
+      /** Sessions whose update failed (they may still hold the shared vault). */
+      pending_sessions: string[];
+      session_errors: SessionRefreshFailure[];
+      /** The agent's open sessions could not all be listed: unknown ones may
+       *  still hold the shared vault. */
+      listing_failed: boolean;
     }
   | { ok: false; status: 400 | 403 | 404 | 409 | 502 | 503; error: string };
 
@@ -246,11 +293,20 @@ export async function scopeAgentComposio(deps: ComposioScopeDeps, input: Composi
       connectedAccounts = router.connectedAccounts;
     }
 
-    const wiring = {
+    // Every shared vault ever dropped stays dropped (recorded, so a session
+    // still holding one is found by later reconciliation). Read under the
+    // lock: a scope call that ran meanwhile may have recorded more.
+    const lockedMeta =
+      ((await deps.agents.get({ tenantId, agentId }).catch(() => null))?.metadata as Record<string, unknown> | null | undefined) ??
+      meta;
+    const dropVaultIds = [...new Set([...strings(lockedMeta[SCOPE_DROPPED_VAULTS_KEY]), sourceVaultId])].filter(
+      (v) => v !== routerVaultId,
+    );
+    const wiring: ScopeWiring = {
       server: deps.routerServer,
       isComposioServer: deps.isComposioServer,
       routerVaultId,
-      dropVaultIds: [sourceVaultId],
+      dropVaultIds,
       toolkits,
     };
     const hadServer = (agent.mcp_servers ?? []).some((s) => deps.isComposioServer(s));
@@ -266,22 +322,124 @@ export async function scopeAgentComposio(deps: ComposioScopeDeps, input: Composi
           default_vault_ids: nextMeta.default_vault_ids,
           composio_toolkits: toolkits.length > 0 ? toolkits : null,
           composio_router_vault_id: routerVaultId,
+          [SCOPE_DROPPED_VAULTS_KEY]: dropVaultIds,
         },
       },
     });
-    const refreshed = await refreshSessionsAfterScope(
+    const report = await refreshSessionsAfterScope(
       deps.sessions,
       { tenantId, agentId, sessionId: input.sessionId, ...wiring },
       deps.onSessionError,
     );
+    await recordPending(deps, tenantId, agentId, lockedMeta[SCOPE_PENDING_KEY] === true, report);
     return {
       ok: true,
-      scoped: true,
+      scoped: report.complete,
+      complete: report.complete,
       toolkits,
       connected_accounts: connectedAccounts,
       attached_server: toolkits.length > 0 && !hadServer,
       credential_id: credentialId,
-      refreshed_sessions: refreshed,
+      refreshed_sessions: report.refreshed,
+      pending_sessions: report.failed.map((f) => f.session_id),
+      session_errors: report.failed,
+      listing_failed: report.listing_error !== null,
     };
+  });
+}
+
+/** Set or clear the durable pending flag when it changes. Best-effort: a
+ *  flag left set only means one more (no-op) reconciliation; a flag that
+ *  failed to set is backstopped by the per-turn dropped-vault check. */
+async function recordPending(
+  deps: Pick<ComposioScopeDeps, "agents" | "onSessionError">,
+  tenantId: string,
+  agentId: string,
+  wasPending: boolean,
+  report: ScopeRefreshReport,
+): Promise<void> {
+  if (report.complete === !wasPending) return;
+  await deps.agents
+    .update({ tenantId, agentId, input: { metadata: { [SCOPE_PENDING_KEY]: report.complete ? null : true } } })
+    .catch((err) => deps.onSessionError?.(agentId, err));
+}
+
+export type ComposioReconcileDeps = Pick<
+  ComposioScopeDeps,
+  "agents" | "sessions" | "withVaultLock" | "routerServer" | "isComposioServer" | "onSessionError"
+>;
+
+export type ComposioReconcileResult =
+  | { status: "unscoped" }
+  | { status: "ok"; refreshed_sessions: string[] }
+  | { status: "pending"; report: ScopeRefreshReport };
+
+/**
+ * Turn-start (and resume) reconciliation for a scoped agent:
+ *   - pending agent → carry the stored scope into EVERY open session again
+ *     and clear the flag once complete;
+ *   - otherwise, when the agent has dropped vaults on record → make sure
+ *     THIS session no longer holds one.
+ * Throws when `sessionId` itself still can't be reconciled, so the turn is
+ * refused rather than served the shared (tenant-wide) router. An unscoped
+ * agent costs one agent read and changes nothing.
+ */
+export async function reconcileComposioScope(
+  deps: ComposioReconcileDeps,
+  input: { tenantId: string; agentId: string; sessionId?: string },
+): Promise<ComposioReconcileResult> {
+  const { tenantId, agentId, sessionId } = input;
+  const first = await deps.agents.get({ tenantId, agentId });
+  const firstMeta = (first?.metadata as Record<string, unknown> | null | undefined) ?? {};
+  const routerVaultId = typeof firstMeta.composio_router_vault_id === "string" ? firstMeta.composio_router_vault_id : "";
+  if (!first || !routerVaultId) return { status: "unscoped" };
+  if (firstMeta[SCOPE_PENDING_KEY] !== true && droppedVaultsOf(firstMeta).length === 0) {
+    return { status: "ok", refreshed_sessions: [] };
+  }
+  // Same lock as scopeAgentComposio: never interleave with a scope change.
+  return deps.withVaultLock(tenantId, routerVaultId, async (): Promise<ComposioReconcileResult> => {
+    const agent = await deps.agents.get({ tenantId, agentId });
+    const meta = (agent?.metadata as Record<string, unknown> | null | undefined) ?? {};
+    if (!agent || meta.composio_router_vault_id !== routerVaultId) {
+      // Re-scoped to another vault meanwhile: that call reconciled.
+      return { status: "ok", refreshed_sessions: [] };
+    }
+    const wiring: ScopeWiring = {
+      server: deps.routerServer,
+      isComposioServer: deps.isComposioServer,
+      routerVaultId,
+      dropVaultIds: droppedVaultsOf(meta),
+      toolkits: normalizeToolkitList(meta.composio_toolkits),
+    };
+    const pending = meta[SCOPE_PENDING_KEY] === true;
+    if (pending) {
+      const report = await refreshSessionsAfterScope(
+        deps.sessions,
+        { tenantId, agentId, sessionId, ...wiring },
+        deps.onSessionError,
+      );
+      await recordPending(deps, tenantId, agentId, true, report);
+      const own = sessionId ? report.failed.find((f) => f.session_id === sessionId) : undefined;
+      if (own) {
+        throw new Error(`Composio scope could not be applied to this session yet (${own.error}); retry shortly.`);
+      }
+      return report.complete
+        ? { status: "ok", refreshed_sessions: report.refreshed }
+        : { status: "pending", report };
+    }
+    if (!sessionId || wiring.dropVaultIds.length === 0) return { status: "ok", refreshed_sessions: [] };
+    try {
+      const outcome = await scopeOneSession(deps.sessions, { tenantId, agentId, sessionId, ...wiring });
+      return { status: "ok", refreshed_sessions: outcome === "updated" ? [sessionId] : [] };
+    } catch (err) {
+      deps.onSessionError?.(sessionId, err);
+      // Make the rest of the agent's sessions get another look too.
+      await deps.agents
+        .update({ tenantId, agentId, input: { metadata: { [SCOPE_PENDING_KEY]: true } } })
+        .catch(() => {});
+      throw new Error(
+        `Composio scope could not be applied to this session yet (${err instanceof Error ? err.message : String(err)}); retry shortly.`,
+      );
+    }
   });
 }

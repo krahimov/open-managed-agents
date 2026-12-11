@@ -117,7 +117,7 @@ import {
   describeSetupAccessStatus,
 } from "./lib/setup-harness.js";
 import { refreshSessionsAfterGraft } from "./lib/session-graft-refresh.js";
-import { scopeAgentComposio, normalizeToolkitList, type ComposioScopeDeps } from "./lib/composio-agent-scope.js";
+import { scopeAgentComposio, reconcileComposioScope, normalizeToolkitList, type ComposioScopeDeps } from "./lib/composio-agent-scope.js";
 import { ALL_TOOLS, buildTools, getEnabledTools } from "@open-managed-agents/agent/harness/tools";
 import { resolveModel, type ApiCompat } from "@open-managed-agents/agent/harness/provider";
 import { composeSystemPrompt } from "@open-managed-agents/agent/harness/platform-guidance";
@@ -1002,6 +1002,10 @@ const sessionRegistry: SessionRegistry = new SessionRegistry({
   }),
   isKnownModel: async (tenantId, modelId) =>
     (await modelCardService.findByModelId({ tenantId, modelId })) !== null,
+  // composioScopeDeps is declared further down; only read at turn time.
+  reconcileSessionScope: async (tenantId, sessionId, agentId) => {
+    await reconcileComposioScope(composioScopeDeps, { tenantId, agentId, sessionId });
+  },
   buildModel: async (agent, tenantId) => {
     const creds = await resolveNodeModelCredentials(agent, tenantId);
     return resolveModel(
