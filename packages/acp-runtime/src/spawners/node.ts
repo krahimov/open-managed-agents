@@ -29,10 +29,10 @@ export class NodeSpawner implements Spawner {
     // key — used by callers who need the child to look like it's not running
     // inside another agent (e.g. unsetting CLAUDECODE so claude-agent-acp
     // doesn't refuse to spawn nested-session-style).
-    const merged: Record<string, string | undefined> = {
-      ...process.env,
-      ...(spec.env ?? {}),
-    };
+    // `cleanEnv`: nothing is inherited — the child sees exactly spec.env.
+    const merged: Record<string, string | undefined> = spec.cleanEnv
+      ? { ...(spec.env ?? {}) }
+      : { ...process.env, ...(spec.env ?? {}) };
     const env: NodeJS.ProcessEnv = {};
     for (const [k, v] of Object.entries(merged)) {
       if (typeof v === "string") env[k] = v;

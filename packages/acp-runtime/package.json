@@ -3,14 +3,19 @@
   "version": "0.0.0",
   "private": true,
   "type": "module",
+  "scripts": {
+    "test": "vitest run --config vitest.config.ts",
+    "typecheck": "tsc --noEmit -p tsconfig.json"
+  },
   "exports": {
     ".": "./src/index.ts",
     "./node-spawner": "./src/spawners/node.ts",
     "./registry": "./src/registry.ts",
-    "./known-agents": "./src/known-agents.ts"
+    "./known-agents": "./src/known-agents.ts",
+    "./test-fixtures/mock-acp-agent": "./test/fixtures/mock-acp-agent.mjs"
   },
   "dependencies": {
-    "@agentclientprotocol/sdk": "^0.20.0",
+    "@agentclientprotocol/sdk": "^2.14.0",
     "zod": "^3.23.0"
   },
   "devDependencies": {

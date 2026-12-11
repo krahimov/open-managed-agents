@@ -47,7 +47,7 @@ export interface OfficialRegistryAgent {
   license?: string;
   distribution: {
     npx?: { package: string; args?: string[]; env?: Record<string, string> };
-    binary?: Record<string, { archive: string; cmd: string; args?: string[] }>;
+    binary?: Record<string, { archive: string; cmd: string; args?: string[]; sha256?: string }>;
     uvx?: { package: string; args?: string[]; env?: Record<string, string> };
   };
 }
@@ -168,9 +168,12 @@ export function mapOfficialAgent(o: OfficialRegistryAgent): KnownAgentEntry | nu
     // downloader, the merged registry travels through other code paths
     // (Console rendering, refresh on a different host's daemon via
     // SIGHUP after a registry update). Cheap data; future-proof.
-    const archives: Record<string, { url: string; cmd: string }> = {};
+    const archives: Record<string, { url: string; cmd: string; sha256?: string }> = {};
     for (const [k, v] of Object.entries(o.distribution.binary)) {
-      archives[k] = { url: v.archive, cmd: v.cmd };
+      // The registry pins each archive's sha256; carry it so a downloader
+      // can verify what it fetched.
+      const sha256 = typeof v.sha256 === "string" && /^[a-f0-9]{64}$/i.test(v.sha256) ? v.sha256.toLowerCase() : undefined;
+      archives[k] = { url: v.archive, cmd: v.cmd, ...(sha256 ? { sha256 } : {}) };
     }
     install = { kind: "binary", archives, downloadUrl: o.repository };
   } else if (o.distribution.npx) {

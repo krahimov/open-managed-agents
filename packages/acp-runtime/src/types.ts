@@ -41,6 +41,13 @@ export interface AgentSpec {
   env?: Record<string, string | undefined>;
   /** Working directory. Defaults to the spawner's cwd if omitted. */
   cwd?: string;
+  /**
+   * When true the child gets EXACTLY `env` (string values only) and inherits
+   * nothing from the spawner's own environment. Use it whenever the host
+   * process holds secrets the agent must not see (database URLs, provider
+   * keys, platform tokens): an inherited env is an allow-everything list.
+   */
+  cleanEnv?: boolean;
 }
 
 /**
@@ -145,6 +152,53 @@ export interface SessionOptions {
    * configured MCP servers (e.g. claude-code's user-level config).
    */
   mcpServers?: unknown[];
+  /**
+   * `authenticate` method id to call after `initialize` (e.g. Gemini CLI's
+   * "gemini-api-key"). Skipped when unset or when the agent does not list
+   * it in `authMethods`.
+   */
+  authMethodId?: string;
+  /**
+   * Decides every `session/request_permission` the agent sends. Without it
+   * the session refuses: the agent's `reject_once` option when it offers
+   * one, else the `cancelled` outcome. A hook that throws also refuses.
+   */
+  onPermissionRequest?: (request: PermissionRequest) => Promise<PermissionDecision> | PermissionDecision;
+}
+
+/** One `session/request_permission` from the agent, as received. */
+export interface PermissionRequest {
+  sessionId: string;
+  toolCall: {
+    toolCallId: string;
+    title?: string | null;
+    kind?: string | null;
+    status?: string | null;
+    rawInput?: unknown;
+    [key: string]: unknown;
+  };
+  options: Array<{ optionId: string; name: string; kind: PermissionOptionKind }>;
+  [key: string]: unknown;
+}
+
+export type PermissionOptionKind = "allow_once" | "allow_always" | "reject_once" | "reject_always";
+
+/**
+ * The host's answer. `allow_once` / `reject_once` pick the agent's option
+ * of that kind (falling back to a refusal when the agent offers none);
+ * `cancelled` is the protocol's cancelled outcome; `{ optionId }` picks an
+ * option by id (refused when the id is not one the agent offered).
+ */
+export type PermissionDecision = "allow_once" | "reject_once" | "cancelled" | { optionId: string };
+
+/** Why the agent ended a prompt turn (ACP `StopReason`). */
+export type AcpStopReason = "end_turn" | "max_tokens" | "max_turn_requests" | "refusal" | "cancelled";
+
+/** The latest ACP `usage_update` of a session: context tokens used of the window. */
+export interface AcpUsage {
+  used: number;
+  size: number;
+  cost?: { amount: number; currency: string } | null;
 }
 
 /**
@@ -169,7 +223,24 @@ export interface AcpSession {
    * value is a raw ACP notification — caller is expected to handle the
    * protocol. For typed handlers, layer on top.
    */
-  prompt(text: string, opts?: { abortSignal?: AbortSignal }): AsyncIterable<unknown>;
+  prompt(text: string | PromptBlock[], opts?: { abortSignal?: AbortSignal }): AsyncIterable<unknown>;
+
+  /** Ask the agent to stop the in-flight turn (`session/cancel`). The
+   *  running prompt then ends with stopReason "cancelled". */
+  cancel(): Promise<void>;
+
+  /** True when init() resumed `resumeAcpSessionId` through `session/load`. */
+  readonly resumed: boolean;
+  /** The agent advertised `loadSession` at initialize. */
+  readonly loadSupported: boolean;
+  /** The agent's `initialize` response capabilities, as received. */
+  readonly agentCapabilities: Record<string, unknown>;
+  /** The stopReason of the last finished prompt, if any. */
+  readonly lastStopReason: AcpStopReason | undefined;
+  /** The latest `usage_update` the agent sent, if any. */
+  readonly lastUsage: AcpUsage | undefined;
+  /** The last few KB the child wrote to stderr (diagnostics only). */
+  stderrTail(): string;
 
   /**
    * Apply a tool result that was requested by the agent. Use when the
@@ -190,6 +261,9 @@ export interface AcpSession {
  * "ACP agent management" surface narrows to this object — nothing else
  * needs to hold the spawner reference.
  */
+/** A prompt content block (ACP `ContentBlock`), passed through as is. */
+export type PromptBlock = { type: string; [key: string]: unknown };
+
 export interface AcpRuntime {
   start(options: SessionOptions): Promise<AcpSession>;
 }
