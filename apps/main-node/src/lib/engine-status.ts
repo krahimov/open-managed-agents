@@ -469,7 +469,7 @@ export function createEngineStatus(deps: EngineStatusDeps) {
 // ─── G3: subscription sessions need no API key ──────────────────────────
 
 /** The engines that drive their own model on a subscription. */
-export const SUBSCRIPTION_HARNESSES: ReadonlySet<string> = new Set(["claude-agent-sdk", "codex-sdk"]);
+export const SUBSCRIPTION_HARNESSES: ReadonlySet<string> = new Set(["claude-agent-sdk", "codex-sdk", "acp"]);
 
 /** True when the agent's (effective) harness bills a subscription and so
  *  must not resolve API model credentials (claude-agent-sdk, codex-sdk). */

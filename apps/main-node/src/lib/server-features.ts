@@ -11,6 +11,7 @@
 // Add a key here in the same change that ships its endpoints.
 
 import { claudeSdkApprovals, codexSdkApprovals } from "./engine-allowlist";
+import { acpApprovals } from "./acp-harness";
 
 export const SERVER_FEATURES = [
   /** GET /v1/workspace/access (read-only role shim, workspace-access-routes.ts). */
@@ -93,6 +94,7 @@ export const AMBIENT_TRIGGER_SOURCES = ["schedule", "webhook"] as const;
 export const HOST_ENGINES = {
   "claude-agent-sdk": { flag: "OMA_ENABLE_CLAUDE_AGENT_SDK", approvals: claudeSdkApprovals },
   "codex-sdk": { flag: "OMA_ENABLE_CODEX_SDK", approvals: codexSdkApprovals },
+  acp: { flag: "OMA_ENABLE_ACP", approvals: acpApprovals },
 } as const;
 
 type Env = Record<string, string | undefined>;

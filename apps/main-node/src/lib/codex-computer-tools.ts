@@ -256,6 +256,9 @@ export const ISOLATED_CODEX_CONFIG_TOML = [
   "# The host's own config.toml is never read. The turn's MCP servers arrive",
   "# as --config overrides, so this file declares none.",
   'cli_auth_credentials_store = "file"',
+  "# The session workdir is its own project root: AGENTS.md files of an",
+  "# enclosing git checkout (the engine's own repo in dev) never load.",
+  "project_root_markers = []",
   "",
 ].join("\n");
 

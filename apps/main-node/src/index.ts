@@ -90,6 +90,7 @@ import type { AgentConfig, CredentialConfig, EnvironmentConfig, SessionEvent, Tr
 import { generateEventId, extractTextFromContent, extractTraceFacts, composioPlatformKeyEnvFor, isComposioMcpUrl, mcpSessionContextHeaders, normalizeMcpServerUrl, vaultMcpServersMayAdd, withVaultMcpServers } from "@open-managed-agents/shared";
 import type { TraceFacts, VaultMcpCredentialGroups } from "@open-managed-agents/shared";
 import { DefaultHarness } from "@open-managed-agents/agent/harness/default-loop";
+import { AcpHarness, disposeAcpChildren } from "./lib/acp-harness.js";
 import { CodexSdkHarness, codexSdkToolsOn } from "./lib/codex-sdk-harness.js";
 import { createSdkMemoryPort } from "./lib/sdk-harness-memory.js";
 import {
@@ -1038,7 +1039,7 @@ const sessionRegistry: SessionRegistry = new SessionRegistry({
   buildModel: async (agent, tenantId) => {
     // G3: the subscription engine drives its own model and bills the plan;
     // resolving API credentials here would fail (or bill) for nothing.
-    if (runsWithoutApiKey(agent)) return engineOwnedModel("claude-agent-sdk");
+    if (runsWithoutApiKey(agent)) return engineOwnedModel(agent.harness ?? process.env.OMA_DEFAULT_HARNESS ?? "claude-agent-sdk");
     const creds = await resolveNodeModelCredentials(agent, tenantId);
     return resolveModel(
       creds.model,
@@ -1240,6 +1241,10 @@ const sessionRegistry: SessionRegistry = new SessionRegistry({
       memory: sdkMemoryPort,
       readSessionMetadata: async (tenantId, sessionId) =>
         (await sessionsService.get({ tenantId, sessionId }))?.metadata ?? null,
+      // G9: the Codex thread id survives an engine restart (per-key merge).
+      patchSessionMetadata: async (tenantId, sessionId, patch) => {
+        await sessionsService.update({ tenantId, sessionId, metadata: patch });
+      },
       updateAgent: async (tenantId, agentId, patch) => {
         return await agentsService.update({ tenantId, agentId, input: patch });
       },
@@ -1259,6 +1264,28 @@ const sessionRegistry: SessionRegistry = new SessionRegistry({
       recordUsage: (tenantId, sessionId, agentId, u) =>
         usageTracker
           .record({ tenantId, sessionId, agentId, harness: "codex-sdk", ...u })
+          .catch((err) => logger.warn({ err, op: "usage.record_failed" }, "usage record failed")),
+    });
+    // G14: Gemini CLI over ACP. The harness itself refuses every turn unless
+    // OMA_ENABLE_ACP=1 and OMA_ACP_ALLOWED_AGENTS allow it (session.error).
+    const acp = new AcpHarness({
+      // A Gemini model card (OpenAI-compatible at generativelanguage.googleapis.com);
+      // else OMA_ACP_GEMINI_API_KEY.
+      resolveCredential: async (tenantId, agent) => {
+        const card = await modelCardService.findByModelId({ tenantId, modelId: modelHandle(agent.model as never) });
+        if (!card || !/generativelanguage\.googleapis\.com/.test(card.base_url ?? "")) return null;
+        const apiKey = await modelCardService.getApiKey({ tenantId, cardId: card.id });
+        return apiKey ? { apiKey, model: card.model } : null;
+      },
+      resolveSkills: (tenantId, refs) => skillStore.resolveRefs(tenantId, refs),
+      readSessionMetadata: async (tenantId, sessionId) =>
+        (await sessionsService.get({ tenantId, sessionId }))?.metadata ?? null,
+      patchSessionMetadata: async (tenantId, sessionId, patch) => {
+        await sessionsService.update({ tenantId, sessionId, metadata: patch });
+      },
+      recordUsage: (tenantId, sessionId, agentId, u) =>
+        usageTracker
+          .record({ tenantId, sessionId, agentId, harness: "acp", ...u })
           .catch((err) => logger.warn({ err, op: "usage.record_failed" }, "usage record failed")),
     });
     // Loaded lazily on first use: importing Pi's provider SDKs (openai,
@@ -1311,6 +1338,7 @@ const sessionRegistry: SessionRegistry = new SessionRegistry({
           }
           return codexSdk.run(c);
         }
+        if (harness === "acp") return acp.run(c);
         return def.run(c);
       },
     };
@@ -4406,6 +4434,7 @@ const shutdown = async (signal: string) => {
   await agentMachines.dispose();
   desktopGateway.close();
   try { await scheduler.stop(); } catch (err) { logger.warn({ err, op: "main-node.shutdown.scheduler_stop_failed" }, "scheduler stop failed"); }
+  try { await disposeAcpChildren(); } catch { /* best effort */ }
   try { await memoryWatcher.stop(); } catch (err) { logger.warn({ err, op: "main-node.shutdown.watcher_stop_failed" }, "memory watcher stop failed"); }
   if (s3Poller) {
     try { await s3Poller.stop(); } catch (err) { logger.warn({ err, op: "main-node.shutdown.s3_poller_stop_failed" }, "s3-poller stop failed"); }

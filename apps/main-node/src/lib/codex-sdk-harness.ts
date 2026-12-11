@@ -1194,6 +1194,11 @@ export class CodexSdkHarness {
         // agent sessions (see the platformNotes rationale above). OMA skills
         // are unaffected — they ride <cwd>/skills + AGENTS.md.
         skills: { enabled: false },
+        // The session workdir is the project root: Codex reads AGENTS.md from
+        // the git root down, so a workdir inside a checkout (the engine's own
+        // repo when SANDBOX_WORKDIR is unset) would load that repo's docs into
+        // every agent thread. The session's own <cwd>/AGENTS.md still loads.
+        project_root_markers: [],
         ...(isolated ? {
           features: COMPUTER_CODEX_FEATURES,
           forced_login_method: "chatgpt",

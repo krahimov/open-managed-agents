@@ -127,6 +127,8 @@ describe("CodexSdkHarness.run", () => {
     expect(options.config.forced_login_method).toBe("chatgpt");
     expect(options.env).not.toHaveProperty("OPENAI_API_KEY");
     expect(options.env).not.toHaveProperty("SANDBOX_WORKDIR");
+    // The workdir is its own project root: no AGENTS.md from an enclosing checkout.
+    expect(options.config.project_root_markers).toEqual([]);
     expect((calls.started[0] as any).sandboxMode).toBe("read-only");
     expect((calls.started[0] as any).webSearchMode).toBe("disabled");
   });
