@@ -408,7 +408,15 @@ main-node. Hardening applied:
   `NODE_ENV=production` and uses this provider, and refusing to start would
   break it. `OMA_ALLOW_UNSAFE_SUBPROCESS=1` silences the warning.
   `OMA_REQUIRE_ISOLATED_SANDBOX=1` turns it into a hard error: boot fails, and
-  so does any environment that resolves to `subprocess`.
+  so does any environment that resolves to `subprocess` (creating one returns
+  400 `sandbox_not_isolated`; a session on an older one fails to start its
+  sandbox until it is moved with `POST /v1/sessions/:id {"environment_id"}`).
+  Environments that name no provider follow `SANDBOX_PROVIDER`, so pair it
+  with `SANDBOX_PROVIDER=daytona` (or e2b / litebox / boxrun).
+  `GET /v1/sandbox/config` reports `isolation_required`.
+- **Listen address.** main-node listens on `HOST` (or `OMA_BIND_HOST`, which
+  wins), default `0.0.0.0`. A local engine should set `HOST=127.0.0.1`; with
+  `AUTH_DISABLED=1` on any other address it logs a `SECURITY` warning.
 
 **What this does not fix.** The child runs as the same OS user as main-node
 on the same filesystem. A malicious agent can still read

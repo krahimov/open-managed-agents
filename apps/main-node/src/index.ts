@@ -203,10 +203,15 @@ import type { BrowserHarness } from "@open-managed-agents/browser-harness";
 import { startMemoryBlobWatcher } from "./lib/memory-blob-watcher.js";
 import { buildNodeScheduler } from "./lib/node-scheduler-jobs.js";
 import { startNodeMemoryQueue } from "./lib/node-memory-queue.js";
+import { buildSandboxEnvForEnvironment } from "./lib/environment-runtime-config.js";
 import {
-  buildSandboxEnvForEnvironment,
-  sandboxProviderFromEnvironment,
-} from "./lib/environment-runtime-config.js";
+  assertBootSandboxIsolation,
+  defaultSandboxProvider,
+  engineListenHost,
+  isolatedSandboxRefusal,
+  planSessionSandbox,
+  sandboxIsolationRequired,
+} from "./lib/sandbox-isolation.js";
 import {
   buildNodeOAuthRoutes,
   describeOAuthAppRequirement,
@@ -874,14 +879,16 @@ if (usePostgres) {
 // default so the docker-compose quickstart (NODE_ENV=production in the image)
 // keeps working, but production boots warn loudly, and operators can make it
 // a hard error with OMA_REQUIRE_ISOLATED_SANDBOX=1. See docs/self-host.md.
-const requireIsolatedSandbox = parseBooleanEnv(process.env.OMA_REQUIRE_ISOLATED_SANDBOX, false);
+// The checks themselves live in lib/sandbox-isolation.ts (unit-tested).
+const requireIsolatedSandbox = sandboxIsolationRequired(process.env);
 const allowUnsafeSubprocess = parseBooleanEnv(process.env.OMA_ALLOW_UNSAFE_SUBPROCESS, false);
 {
-  const defaultProvider = (process.env.SANDBOX_PROVIDER ?? "subprocess").toLowerCase();
-  if (defaultProvider === "subprocess" && requireIsolatedSandbox) {
-    throw new Error(
-      "OMA_REQUIRE_ISOLATED_SANDBOX=1 but SANDBOX_PROVIDER is subprocess (the default). " +
-        "Set SANDBOX_PROVIDER to daytona / e2b / litebox / boxrun.",
+  assertBootSandboxIsolation(process.env);
+  const defaultProvider = defaultSandboxProvider(process.env);
+  if (requireIsolatedSandbox) {
+    logger.info(
+      { op: "sandbox.isolation_required", provider: defaultProvider },
+      `OMA_REQUIRE_ISOLATED_SANDBOX=1: every session sandbox must be isolated (default provider ${defaultProvider}); subprocess environments are refused`,
     );
   }
   if (defaultProvider === "subprocess" && process.env.NODE_ENV === "production" && !allowUnsafeSubprocess) {
@@ -896,41 +903,20 @@ const allowUnsafeSubprocess = parseBooleanEnv(process.env.OMA_ALLOW_UNSAFE_SUBPR
   }
 }
 
-const SANDBOX_PROVIDER_PATHS: Record<string, string> = {
-  subprocess: "@open-managed-agents/sandbox/adapters/local-subprocess",
-  litebox: "@open-managed-agents/sandbox/adapters/litebox",
-  boxlite: "@open-managed-agents/sandbox/adapters/litebox",
-  boxrun: "@open-managed-agents/sandbox/adapters/boxrun",
-  daytona: "@open-managed-agents/sandbox/adapters/daytona",
-  e2b: "@open-managed-agents/sandbox/adapters/e2b",
-};
-
 async function buildSandbox(
   sessionId: string,
   workdir: string,
   environment?: EnvironmentConfig | null,
   owner?: { tenantId: string; agentId: string | null },
 ): Promise<import("@open-managed-agents/sandbox").SandboxExecutor> {
+  // Throws before any adapter loads: agent scope off Daytona, a subprocess
+  // sandbox under OMA_REQUIRE_ISOLATED_SANDBOX=1, an unknown provider.
+  const plan = planSessionSandbox(process.env, environment);
   const sandboxEnv: Record<string, string | undefined> = {
-    ...buildSandboxEnvForEnvironment(process.env, environment),
+    ...plan.sandboxEnv,
     OMA_DEPLOYMENT_ID: deploymentIdentity.id,
   };
-  const provider = sandboxProviderFromEnvironment(process.env, environment);
-  if (sandboxEnv.SANDBOX_SCOPE === "agent" && provider !== "daytona") {
-    throw new Error("Agent computer scope requires the Daytona provider.");
-  }
-  if (provider === "subprocess" && requireIsolatedSandbox) {
-    throw new Error(
-      "OMA_REQUIRE_ISOLATED_SANDBOX=1: refusing to start a subprocess sandbox for this environment.",
-    );
-  }
-  const path = SANDBOX_PROVIDER_PATHS[provider];
-  if (!path) {
-    throw new Error(
-      `SANDBOX_PROVIDER=${provider} not recognized; valid: ${Object.keys(SANDBOX_PROVIDER_PATHS).join(", ")}`,
-    );
-  }
-  const mod = (await import(path)) as {
+  const mod = (await import(plan.modulePath)) as {
     sandboxFactory: import("@open-managed-agents/sandbox").SandboxFactory;
   };
   return mod.sandboxFactory(
@@ -4146,7 +4132,10 @@ app.onError((err, c) => {
 // ─── Listen ──────────────────────────────────────────────────────────────
 
 const port = Number(process.env.PORT ?? 8787);
-const host = process.env.HOST ?? "0.0.0.0";
+// HOST (or OMA_BIND_HOST) = 127.0.0.1 for a local engine; the default stays
+// 0.0.0.0 for containers.
+const { host, warning: listenWarning } = engineListenHost(process.env);
+if (listenWarning) logger.warn({ op: "main-node.listen_exposed", host }, listenWarning);
 const httpServer = serve({ fetch: app.fetch, port, hostname: host }, (info) => {
   logger.info(
     { op: "main-node.listening", address: info.address, port: info.port, db: backendDescription },
@@ -4550,6 +4539,14 @@ function mountNodeEnvironmentRoutes(v1App: NodeV1App): void {
       metadata?: Record<string, unknown>;
     }>();
     if (!body.name) return c.json({ error: "name is required" }, 400);
+    // Fail at creation, not at the first session, when this engine refuses
+    // the sandbox the environment would run on.
+    const refusal = isolatedSandboxRefusal(process.env, {
+      id: "",
+      name: body.name,
+      config: body.config ?? { type: "cloud" },
+    } as import("@open-managed-agents/shared").EnvironmentConfig);
+    if (refusal) return c.json({ error: refusal, code: "sandbox_not_isolated" }, 400);
     const row = await environmentsService.create({
       tenantId,
       name: body.name,
@@ -4768,6 +4765,8 @@ function mountNodeSandboxConfigRoutes(v1App: NodeV1App): void {
     const s3Status = getMemoryS3Status();
     return c.json({
       provider: process.env.SANDBOX_PROVIDER ?? "subprocess",
+      /** OMA_REQUIRE_ISOLATED_SANDBOX: subprocess environments are refused. */
+      isolation_required: requireIsolatedSandbox,
       image: process.env.SANDBOX_IMAGE ?? null,
       daytona_api_url_configured: !!process.env.DAYTONA_API_URL,
       daytona_api_key_configured: !!process.env.DAYTONA_API_KEY,
