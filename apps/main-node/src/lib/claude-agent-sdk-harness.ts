@@ -17,7 +17,9 @@
  *      turn (in memory, and kept in the session's metadata under
  *      `_oma_vendor_session` so an engine restart resumes it too). With no
  *      session to resume, the first turn is seeded with a bounded digest of
- *      OMA's event log, which stays the durable transcript.
+ *      OMA's event log, which stays the durable transcript. The same when
+ *      another engine ran turns the saved conversation never saw (a
+ *      scheduled wakeup; see missedTurns).
  *   3. Translate streamed SDKMessages → SessionEvents via runtime.broadcast.
  *
  * Credential hygiene: the spawned env strips ANTHROPIC_API_KEY /
@@ -40,6 +42,10 @@
  *     agent this server's secrets, and for every session, always, under
  *     OMA_REQUIRE_ISOLATED_SANDBOX=1. In that mode a working session with
  *     no session sandbox is refused: there is no fallback to host tools.
+ *     Also for every agent with `_oma.sdk_tools: "bridged"` (what a G6
+ *     session engine override is accepted on), whatever the operator set;
+ *     where its sandbox is not isolated from this host (subprocess, or
+ *     none), the shell and file tools are not served at all.
  *
  * Approvals (sandbox mode, OMA_SDK_DEFERRED_APPROVALS=1): ask-gated tools are
  * served too, but a call only records the request (deferred-approvals.ts)
@@ -124,6 +130,9 @@ export interface HarnessPatch {
  *  Also kept in the session's metadata (VENDOR_SESSION_KEY), so an engine
  *  restart resumes the same Claude Code conversation. */
 const sdkSessions = new Map<string, string>();
+/** OMA session id → the last user.message id its Claude Code conversation
+ *  was given (in memory; also stored as `last_user_message_id`). */
+const sdkSeen = new Map<string, string>();
 
 /** Session metadata key holding the vendor's session id (V3 design G9). */
 export const VENDOR_SESSION_KEY = "_oma_vendor_session";
@@ -136,6 +145,46 @@ export function storedVendorSession(meta: Record<string, unknown> | null | undef
   const v = meta?.[VENDOR_SESSION_KEY] as { harness?: unknown; session_id?: unknown } | null | undefined;
   if (!v || typeof v !== "object" || v.harness !== VENDOR_HARNESS) return undefined;
   return typeof v.session_id === "string" && VENDOR_SESSION_ID.test(v.session_id) ? v.session_id : undefined;
+}
+
+/** The id of the last user.message the stored Claude Code conversation was
+ *  given (see missedTurns); undefined for a record written before it. */
+export function storedVendorSeen(meta: Record<string, unknown> | null | undefined): string | undefined {
+  if (!storedVendorSession(meta)) return undefined;
+  const seen = (meta?.[VENDOR_SESSION_KEY] as { last_user_message_id?: unknown }).last_user_message_id;
+  return typeof seen === "string" && seen.length > 0 && seen.length <= 200 ? seen : undefined;
+}
+
+/**
+ * Whether the session ran turns its Claude Code conversation never saw: a
+ * user.message in the log after `seenId` (the last one the conversation was
+ * given), other than the current one, that the agent answered. That is
+ * another engine's turn: a scheduled wakeup runs on the agent's own engine,
+ * never on a session's subscription override (registry.ts), and its
+ * exchange is in the log only. Resuming would hide it from Claude, so the
+ * turn starts a new conversation seeded with the digest instead. A message
+ * nothing answered (a turn that failed before it started) is not a reason
+ * to drop the conversation. Unknown (no `seenId`, or not in the log): false,
+ * as before.
+ */
+export function missedTurns(
+  events: ReadonlyArray<SessionEvent>,
+  seenId: string | undefined,
+  currentId: string | undefined,
+): boolean {
+  if (!seenId) return false;
+  const at = events.findIndex((e) => (e as { id?: unknown }).id === seenId);
+  if (at < 0) return false;
+  let unseenMessage = false;
+  for (const e of events.slice(at + 1)) {
+    if (e.type === "user.message") {
+      if ((e as { id?: unknown }).id === currentId) break;
+      unseenMessage = true;
+    } else if (unseenMessage && e.type.startsWith("agent.")) {
+      return true;
+    }
+  }
+  return false;
 }
 
 /**
@@ -155,10 +204,41 @@ export function claudeCodeExecutableOption(
 /** Claude Code's answer to a `resume` id it has no conversation for
  *  (`result.errors`, also on stderr): "No conversation found with session ID: …". */
 const UNKNOWN_CONVERSATION = /No conversation found/i;
+/** The same answer as a line of Claude Code's stderr. */
+const UNKNOWN_CONVERSATION_LINE = /^No conversation found with session ID\b/m;
+/** How much of Claude Code's stderr a resumed turn keeps (the tail), only to
+ *  recognize UNKNOWN_CONVERSATION_LINE. It is never logged or shown. */
+const STDERR_TAIL_MAX = 4_096;
+
+/**
+ * How the SDK reports a `resume` id Claude Code has no conversation for
+ * (0.3.170, and Claude Code 2.1.x through OMA_CLAUDE_CODE_EXECUTABLE): an
+ * error `result` with that text in `errors`, before any init. The SDK queues
+ * that result, then fails the query with "Claude Code returned an error
+ * result: No conversation found…"; which of the two a consumer sees first
+ * depends on timing. Where the SDK saw no result, its error has only the
+ * exit code, and the text is on stderr.
+ */
+export function resultSaysUnknownConversation(msg: unknown): boolean {
+  const m = msg as { type?: unknown; is_error?: unknown; subtype?: unknown; errors?: unknown; result?: unknown };
+  if (!m || m.type !== "result") return false;
+  if (m.subtype === "success" && m.is_error !== true) return false;
+  const texts = [...(Array.isArray(m.errors) ? m.errors : []), m.result].filter((t): t is string => typeof t === "string");
+  return texts.some((t) => UNKNOWN_CONVERSATION.test(t));
+}
+
+/** The stored `resume` id has no conversation (thrown inside the stream). */
+class UnknownConversationError extends Error {
+  constructor() {
+    super("claude-agent-sdk: Claude Code has no conversation for the stored session id.");
+    this.name = "UnknownConversationError";
+  }
+}
 
 /** Test seam: forget every in-memory vendor session (an engine restart). */
 export function forgetVendorSessions(): void {
   sdkSessions.clear();
+  sdkSeen.clear();
 }
 
 /** Inlined skill bodies per turn (G1b); the index is always complete. */
@@ -621,6 +701,34 @@ export function claudeSdkToolsOn(sandbox: SandboxLike, env: EnvLike = process.en
 }
 
 /**
+ * The agent's own `_oma.sdk_tools: "bridged"` (the condition a G6 session
+ * engine override is accepted on): its tools always go through the bridge,
+ * Claude Code's built-ins off, whatever claudeSdkToolsOn would pick. It
+ * never turns host tools on: it only ever narrows.
+ */
+export function claudeSdkBridged(agent: Pick<AgentConfig, "sdk_tools"> | null | undefined): boolean {
+  return agent?.sdk_tools === "bridged";
+}
+
+/**
+ * Whether the session sandbox the bridge serves is isolated from this host:
+ * under OMA_REQUIRE_ISOLATED_SANDBOX=1 every sandbox the engine builds is,
+ * and a remote executor reports its capabilities (Daytona). A subprocess
+ * sandbox (or none) runs on this machine.
+ */
+export function claudeSdkSandboxIsolated(sandbox: SandboxLike, env: EnvLike = process.env): boolean {
+  if (sandboxIsolationRequired(env)) return true;
+  return typeof sandbox?.sandboxCapabilities === "function";
+}
+
+/**
+ * The session tools that reach the sandbox's shell and filesystem. A bridged
+ * agent whose sandbox is not isolated (claudeSdkSandboxIsolated) is not
+ * served them: on a subprocess sandbox they would run on this host.
+ */
+export const HOST_FILESYSTEM_TOOLS: readonly string[] = ["bash", "read", "write", "edit", "glob", "grep"];
+
+/**
  * The whole environment of a Claude Code process that must not see this
  * server's secrets: enough to start, verify TLS and sign in to the
  * subscription. No database URL, platform secret, provider key or
@@ -709,6 +817,10 @@ const SANDBOX_TOOLS_NOTE =
   `All of your tools are the ${SANDBOX_TOOL_PREFIX}* tools. Shell commands, files, the browser and the desktop ` +
   "run on your cloud sandbox, not on the machine running this conversation; paths are the sandbox's. " +
   "You have no other tools.";
+
+/** Added when a bridged session's sandbox is not isolated from the host. */
+const NO_FILESYSTEM_NOTE =
+  "This session has no shell or file tools: its sandbox is not isolated from the server, so they are not offered.";
 
 /** process.env minus every var that could route billing to API credits. */
 function curatedEnv(): Record<string, string> {
@@ -1221,19 +1333,29 @@ export class ClaudeAgentSdkHarness {
     // engine switch (G6) clears it there, and this process's entry would
     // otherwise resume a conversation that missed the other engine's turns.
     const durableVendorIds = !!this.#deps.readSessionMetadata && !!this.#deps.patchSessionMetadata;
-    const resumeId = opts.noResume
+    const savedResumeId = opts.noResume
       ? undefined
       : durableVendorIds
         ? storedVendorId
         : (sdkSessions.get(sessionId) ?? storedVendorId);
     const events = turnEvents(runtime);
+    const currentUserMessageId = (ctx.userMessage as { id?: string } | undefined)?.id;
+    // The last user message the saved conversation was given, kept with it.
+    const savedSeen = savedResumeId === undefined
+      ? undefined
+      : durableVendorIds
+        ? storedVendorSeen(sessionMeta)
+        : (sdkSeen.get(sessionId) ?? storedVendorSeen(sessionMeta));
+    // Another engine ran turns since (a scheduled wakeup on the agent's own
+    // engine): a new conversation seeded with the digest, which has them.
+    const resumeId = missedTurns(events, savedSeen, currentUserMessageId) ? undefined : savedResumeId;
     const userText = textOfUserMessage(ctx);
     // Pending approvals the model was told to wait on, and what came of them
     // (G5): on the machine's RESUME turn, or when the user moved on instead.
     const outcomes = approvalOutcomes(events);
     const digest = resumeId
       ? null
-      : buildTranscriptDigest(events, { excludeIds: [(ctx.userMessage as { id?: string } | undefined)?.id] });
+      : buildTranscriptDigest(events, { excludeIds: [currentUserMessageId] });
     const prompt = [
       digest,
       outcomes.length > 0 ? approvalOutcomePrompt(outcomes) : null,
@@ -1251,13 +1373,22 @@ export class ClaudeAgentSdkHarness {
     // the server's subscription, and none of them gets tools on this host.
     // A setup session has no tools but the in-process oma_setup ones, so it
     // needs no sandbox.
-    const toolsOn = claudeSdkToolsOn(runtime.sandbox);
+    // The operator checks below judge where the tools WOULD run
+    // (nativeToolsOn), so a bridged agent never passes one it would fail
+    // otherwise.
+    const nativeToolsOn = claudeSdkToolsOn(runtime.sandbox);
+    // A bridged agent (`_oma.sdk_tools: "bridged"`, what a G6 engine override
+    // is accepted on) always runs bridged: built-ins off, its tools served
+    // through the loopback bridge. Where the sandbox is not isolated from
+    // this host, the shell and file tools are left out (see below).
+    const bridgedAgent = claudeSdkBridged(ctx.agent);
+    const toolsOn = bridgedAgent ? "sandbox" : nativeToolsOn;
     const restricted = process.env.OMA_CLAUDE_ALLOWED_AGENTS !== undefined;
     // Host isolation (OMA_REQUIRE_ISOLATED_SANDBOX=1): tools only ever run in
     // the session's own isolated sandbox. A working turn without one is
     // refused rather than handed this host.
     if (sandboxIsolationRequired(process.env)) {
-      if (toolsOn !== "sandbox") {
+      if (nativeToolsOn !== "sandbox") {
         fail("OMA_REQUIRE_ISOLATED_SANDBOX=1: the claude-agent-sdk harness refuses host tools.");
       }
       if (!isSetup && typeof runtime.sandbox?.exec !== "function") {
@@ -1271,7 +1402,7 @@ export class ClaudeAgentSdkHarness {
       if (!claudeSdkAllowed(process.env, ctx.tenant_id, ctx.agent.id ?? "")) {
         fail("Claude subscription access on this server is restricted to operator-approved agents.");
       }
-      if (!isSetup && toolsOn !== "sandbox") {
+      if (!isSetup && nativeToolsOn !== "sandbox") {
         fail(
           "Claude subscription access on this server needs a cloud sandbox for the agent's tools. " +
             "Give the agent a cloud environment.",
@@ -1282,6 +1413,10 @@ export class ClaudeAgentSdkHarness {
     const isolated = restricted || toolsOn === "sandbox";
     /** Isolated working session: its only tools are the sandbox's. */
     const sandboxed = isolated && !isSetup;
+    /** Bridged onto a sandbox that runs on this host (or onto none): no
+     *  shell or file tools are served. Only a bridged agent gets here: every
+     *  other way into sandbox mode has an isolated sandbox. */
+    const withoutHostFilesystem = sandboxed && !claudeSdkSandboxIsolated(runtime.sandbox);
     const childEnv = isolated ? isolatedClaudeEnv(process.env) : curatedEnv();
 
     // Isolated: Claude Code is given no upstream MCP server (and so none of
@@ -1396,13 +1531,14 @@ export class ClaudeAgentSdkHarness {
         }
       : undefined;
     if (sandboxed) {
-      const tools = await codexComputerTools(ctx, {
+      const servable = (name: string) => !withoutHostFilesystem || !HOST_FILESYSTEM_TOOLS.includes(name);
+      const tools = (await codexComputerTools(ctx, {
         label: "The claude-agent-sdk harness",
         signal: abort.signal,
-      }).catch((err) => fail(err instanceof Error ? err.message : String(err)));
-      const asks = deferredApprovalsEnabled()
+      }).catch((err) => fail(err instanceof Error ? err.message : String(err)))).filter((t) => servable(t.name));
+      const asks = (deferredApprovalsEnabled()
         ? await askGatedTools(ctx.tools, ctx.agent.tools as unknown[] | undefined)
-        : [];
+        : []).filter((t) => servable(t.name));
       for (const t of [...tools, ...asks]) {
         // Claude Code would fold two such names into one, and a call could
         // then be recorded (and judged) as the other tool.
@@ -1574,6 +1710,17 @@ export class ClaudeAgentSdkHarness {
     /** Claude Code reported its init: the vendor session is live. */
     let sawInit = false;
     let persistedVendorId = storedVendorId;
+    let persistedSeen = storedVendorId ? storedVendorSeen(sessionMeta) : undefined;
+    // What this turn's conversation has been given once it starts: the
+    // current user message, else (the machine's RESUME turn) what a resumed
+    // one had, or the log's last user message for one seeded from it.
+    const seenAfterTurn =
+      currentUserMessageId ??
+      (resumeId
+        ? savedSeen
+        : (events.filter((e) => e.type === "user.message").at(-1) as { id?: string } | undefined)?.id);
+    /** Claude Code's stderr tail on a resumed turn (UNKNOWN_CONVERSATION_LINE). */
+    let stderrTail = "";
     /** Rate-limit states already reported this turn (G12). */
     const rateLimitsSeen = new Set<string>();
     const reportRateLimit = (msg: unknown) => {
@@ -1613,6 +1760,11 @@ export class ClaudeAgentSdkHarness {
           env: childEnv,
           abortController: abort,
           resume: resumeId,
+          // Resumed turns only: the tail is kept to recognize a conversation
+          // Claude Code no longer has, never logged or shown.
+          ...(resumeId
+            ? { stderr: (data: string) => { stderrTail = (stderrTail + data).slice(-STDERR_TAIL_MAX); } }
+            : {}),
           ...claudeCodeExecutableOption(),
           model,
           ...claudeSdkReasoningOptions(model, ctx.agent.reasoning_level),
@@ -1630,7 +1782,9 @@ export class ClaudeAgentSdkHarness {
             : sandboxed
               ? // Not the claude_code preset: it describes tools and a working
                 // directory this session does not have.
-                [ctx.systemPrompt, skillsBlock, SANDBOX_TOOLS_NOTE].filter(Boolean).join("\n\n")
+                [ctx.systemPrompt, skillsBlock, SANDBOX_TOOLS_NOTE, withoutHostFilesystem ? NO_FILESYSTEM_NOTE : ""]
+                  .filter(Boolean)
+                  .join("\n\n")
               : {
                 type: "preset",
                 preset: "claude_code",
@@ -1755,6 +1909,12 @@ export class ClaudeAgentSdkHarness {
           reportRateLimit(msg);
           continue;
         }
+        // A resumed conversation Claude Code does not have: its error result
+        // comes before any init. Recognized here, ahead of the isolation
+        // check below (which would stop the turn on any output before init).
+        if (resumeId && !sawInit && resultSaysUnknownConversation(msg)) {
+          throw new UnknownConversationError();
+        }
         const isInit = msg.type === "system" && "subtype" in msg && msg.subtype === "init";
         if (!initValidated && !isInit) {
           // Other system notices may come first; anything else may not.
@@ -1810,12 +1970,24 @@ export class ClaudeAgentSdkHarness {
           sawInit = true;
           const vendorId = (msg as { session_id: string }).session_id;
           sdkSessions.set(sessionId, vendorId);
-          // Kept with the session (G9), so a restarted engine resumes it.
-          if (vendorId && vendorId !== persistedVendorId && this.#deps.patchSessionMetadata) {
+          if (seenAfterTurn) sdkSeen.set(sessionId, seenAfterTurn);
+          else sdkSeen.delete(sessionId);
+          // Kept with the session (G9), so a restarted engine resumes it,
+          // with the last user message it was given (see missedTurns).
+          if (
+            vendorId &&
+            (vendorId !== persistedVendorId || seenAfterTurn !== persistedSeen) &&
+            this.#deps.patchSessionMetadata
+          ) {
             persistedVendorId = vendorId;
+            persistedSeen = seenAfterTurn;
             await this.#deps
               .patchSessionMetadata(tenantForMeta, sessionId, {
-                [VENDOR_SESSION_KEY]: { harness: VENDOR_HARNESS, session_id: vendorId },
+                [VENDOR_SESSION_KEY]: {
+                  harness: VENDOR_HARNESS,
+                  session_id: vendorId,
+                  ...(seenAfterTurn ? { last_user_message_id: seenAfterTurn } : {}),
+                },
               })
               .catch(() => {});
           }
@@ -1912,13 +2084,17 @@ export class ClaudeAgentSdkHarness {
       // Only Claude Code's own "unknown conversation" answer counts: a CLI
       // crash, a bad token or a network failure before init leaves the
       // conversation intact, so the stored id is kept and the turn fails.
+      // Recognized from the error result (in the stream, or the SDK's error
+      // carrying its text) or, where the SDK saw no result, from stderr.
       const resumeNeverStarted =
         !!resumeId &&
         !sawInit &&
-        UNKNOWN_CONVERSATION.test(message) &&
         !(err instanceof ForeignToolsError) &&
         !abort.signal.aborted &&
-        !runtime.abortSignal?.aborted;
+        !runtime.abortSignal?.aborted &&
+        (err instanceof UnknownConversationError ||
+          UNKNOWN_CONVERSATION.test(message) ||
+          UNKNOWN_CONVERSATION_LINE.test(stderrTail));
       // Foreign tools at init, nothing run yet: remove them by name and start
       // the turn again instead of failing it (see learnedForeignTools). Only
       // when every one is a name not already being removed: one that is
@@ -1979,6 +2155,7 @@ export class ClaudeAgentSdkHarness {
     }
     if (resumeFailed) {
       sdkSessions.delete(sessionId);
+      sdkSeen.delete(sessionId);
       if (storedVendorId && this.#deps.patchSessionMetadata) {
         await this.#deps.patchSessionMetadata(tenantForMeta, sessionId, { [VENDOR_SESSION_KEY]: null }).catch(() => {});
       }

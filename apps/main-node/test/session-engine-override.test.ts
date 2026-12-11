@@ -138,11 +138,35 @@ describe("applySessionModelOverride (turn overlay)", () => {
     expect(isScheduledTurn(undefined)).toBe(false);
   });
 
-  it("no harness: the old card-checked model override is unchanged", async () => {
+  it("no harness: a card-checked model override is unchanged", async () => {
     const a = agent({ harness: "claude-agent-sdk" });
     expect((await applySessionModelOverride(a, { model: "card-model" }, known, ON)).model).toBe("card-model");
-    expect((await applySessionModelOverride(a, { model: "claude-sonnet-4-6" }, known, ON)).model).toBe("claude-opus-5-5");
+    expect((await applySessionModelOverride(a, { model: "no-card-model" }, known, ON)).model).toBe("claude-opus-5-5");
+    expect((await applySessionModelOverride(agent(), { model: "claude-sonnet-4-6" }, known, ON)).model).toBe("claude-opus-5-5");
     expect(readSessionModelOverride({ harness: "bogus" })).toEqual({});
+  });
+
+  // An agent already on the engine: the API accepts one of the engine's
+  // models (no card needed), so the turn must apply it, not keep the agent's.
+  it("an agent already on claude-agent-sdk takes that engine's models with no card, named or not", async () => {
+    const a = agent({ harness: "claude-agent-sdk", model: "claude-sonnet-4-6", sdk_tools: "bridged" });
+    const meta = { harness: "claude-agent-sdk", model: "claude-opus-5-5" };
+    expect(checkSessionEngineOverride({ tenantId: TENANT, agent: a, metadata: meta }, ON)).toBeNull();
+    expect(await applySessionModelOverride(a, meta, known, ON)).toMatchObject({
+      harness: "claude-agent-sdk",
+      model: "claude-opus-5-5",
+    });
+    expect((await applySessionModelOverride(a, { model: "claude-opus-5-5" }, known, ON)).model).toBe("claude-opus-5-5");
+    // The engine by the server default (OMA_DEFAULT_HARNESS), the operator's list.
+    const viaDefault = await applySessionModelOverride(
+      agent({ model: "claude-sonnet-4-6" }),
+      { model: "claude-haiku-9" },
+      known,
+      { ...ON, OMA_DEFAULT_HARNESS: "claude-agent-sdk", OMA_CLAUDE_SDK_MODELS: "claude-haiku-9" },
+    );
+    expect(viaDefault.model).toBe("claude-haiku-9");
+    // Neither on the engine's list nor a card: dropped, the agent's own runs.
+    expect((await applySessionModelOverride(a, { model: "gpt-6.1-sol" }, known, ON)).model).toBe("claude-sonnet-4-6");
   });
 });
 

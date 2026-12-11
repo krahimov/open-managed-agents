@@ -714,7 +714,9 @@ export class SessionRegistry {
           // A scheduled turn (the bot's own `schedule` wakeup) never runs on
           // a session's subscription engine: scheduled work stays on the
           // agent's own engine (the operator's rule for subscriptions), and
-          // such turns skip any admission cap the client keeps.
+          // such turns skip any admission cap the client keeps. The saved
+          // Claude Code conversation stays: its next turn sees this one was
+          // run without it and reseeds from the log (missedTurns).
           if (meta && isScheduledTurn(turn?.event) && isSdkHarness(readSessionModelOverride(meta).harness)) {
             const { harness: _h, model: _m, ...rest } = meta;
             meta = rest;

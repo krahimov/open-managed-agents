@@ -35,6 +35,7 @@ import {
   forgetLearnedForeignTools,
   forgetVendorSessions,
   inlineSkillsBlock,
+  missedTurns,
 } from "../src/lib/claude-agent-sdk-harness.js";
 import { APPROVAL_PLACEHOLDER, approvalOutcomes, DeferredApprovals } from "../src/lib/deferred-approvals.js";
 import { DIGEST_MAX_CHARS, buildTranscriptDigest, estimateTokens } from "../src/lib/transcript-digest.js";
@@ -100,7 +101,7 @@ async function setup(script: Script, opts: { agent?: Partial<AgentConfig> } = {}
         }
       },
     });
-  let current = harness();
+  let current: { run: (ctx: any) => Promise<void> } = harness();
 
   const agent = {
     id: "ag",
@@ -183,6 +184,21 @@ async function setup(script: Script, opts: { agent?: Partial<AgentConfig> } = {}
     restart: () => {
       forgetVendorSessions();
       current = harness();
+    },
+    /** A turn another engine runs (a scheduled wakeup on the agent's own
+     *  engine, registry.ts): its exchange is in the log only. */
+    foreignTurn: async (event: Msg, reply: string) => {
+      const claude = current;
+      current = {
+        run: async (ctx: any) => {
+          ctx.runtime.broadcast({ type: "agent.message", id: `sevt-reply-${Math.random()}`, content: [{ type: "text", text: reply }] });
+        },
+      };
+      try {
+        await machine.runTurn("ag", event as never, { eventLog });
+      } finally {
+        current = claude;
+      }
     },
   };
 }
@@ -373,7 +389,7 @@ describe("claude-agent-sdk vendor session across restarts (G9)", () => {
   it("the Claude Code session id is stored in the session metadata and resumed after a restart", async () => {
     const s = await setup(chat);
     await s.turn(userMsg("one"));
-    expect(s.metadata[VENDOR_SESSION_KEY]).toEqual({ harness: "claude-agent-sdk", session_id: "sdk-first" });
+    expect(s.metadata[VENDOR_SESSION_KEY]).toMatchObject({ harness: "claude-agent-sdk", session_id: "sdk-first" });
     s.restart();
     await s.turn(userMsg("two"));
     expect(s.optionsSeen[1].resume).toBe("sdk-first");
@@ -400,29 +416,88 @@ describe("claude-agent-sdk vendor session across restarts (G9)", () => {
     expect(estimateTokens(digest)).toBeLessThanOrEqual(8_000);
   });
 
-  it("a stored id Claude Code can't resume: dropped, and the turn runs again fresh from the digest", async () => {
+  // How the SDK (0.3.170, and Claude Code 2.1.340 through
+  // OMA_CLAUDE_CODE_EXECUTABLE) reports a resume id it has no conversation
+  // for, as observed against the real CLI: an error result with the text in
+  // `errors` and on stderr, before any init. The SDK queues that result and
+  // then fails the query: "Claude Code returned an error result: …" (no
+  // message reaches the consumer when the failure wins the race), or the
+  // result first. Where the SDK saw no result its error has only the exit
+  // code, and the text is on stderr only.
+  const NOT_FOUND = "No conversation found with session ID: sdk-first";
+  const unknownResult = {
+    type: "result",
+    subtype: "error_during_execution",
+    is_error: true,
+    errors: [NOT_FOUND],
+    session_id: "sdk-first",
+  };
+  it.each([
+    ["the SDK's error carrying the result's text (no message first)", async function* () {
+      throw new Error(`Claude Code returned an error result: ${NOT_FOUND}`);
+    }],
+    ["the error result itself, before init (isolated: ahead of the isolation check)", async function* () {
+      yield unknownResult;
+      throw new Error(`Claude Code returned an error result: ${NOT_FOUND}`);
+    }],
+    ["the error result, then the stream just ends", async function* () {
+      yield unknownResult;
+    }],
+    ["stderr only, then the bare process-exit error", async function* (options: Options) {
+      options.stderr?.(`${NOT_FOUND}\n`);
+      throw new Error("Claude Code process exited with code 1");
+    }],
+  ] as Array<[string, (options: Options) => AsyncGenerator<Msg>]>)(
+    "a stored id Claude Code can't resume (%s): dropped, and the turn runs again fresh from the digest",
+    async (_shape, unknown) => {
+      const s = await setup(async function* (options, _p, call) {
+        if (call === 1) {
+          yield init(["mcp__oma__bash"], "sdk-first");
+          yield assistant([{ type: "text", text: "first answer" }], "sdk-first");
+          yield success;
+          return;
+        }
+        if (options.resume) {
+          yield* unknown(options);
+          return;
+        }
+        yield init(["mcp__oma__bash"], "sdk-fresh");
+        yield success;
+      });
+      await s.turn(userMsg("one"));
+      s.restart();
+      const r = await s.turn(userMsg("two"));
+      expect(r.status).toBe("completed");
+      expect(s.optionsSeen[1].resume).toBe("sdk-first");
+      // Only a resumed turn listens to stderr.
+      expect(typeof s.optionsSeen[1].stderr).toBe("function");
+      expect(s.optionsSeen[2].resume).toBeUndefined();
+      expect(s.optionsSeen[2].stderr).toBeUndefined();
+      expect(s.prompts[2]).toContain("first answer");
+      expect(s.metadata[VENDOR_SESSION_KEY]).toMatchObject({ harness: "claude-agent-sdk", session_id: "sdk-fresh" });
+      const events = await s.log();
+      expect(events.some((e) => e.type === "session.warning" && e.source === "vendor_session")).toBe(true);
+      expect(events.some((e) => e.type === "session.error")).toBe(false);
+      // stderr is only matched, never recorded.
+      expect(JSON.stringify(events)).not.toContain(NOT_FOUND);
+    },
+  );
+
+  it("other stderr before a bare exit keeps the stored id and fails the turn", async () => {
     const s = await setup(async function* (options, _p, call) {
       if (call === 1) {
         yield init(["mcp__oma__bash"], "sdk-first");
-        yield assistant([{ type: "text", text: "first answer" }], "sdk-first");
         yield success;
         return;
       }
-      if (options.resume) throw new Error("Claude Code process exited with code 1: No conversation found with session ID");
-      yield init(["mcp__oma__bash"], "sdk-fresh");
-      yield success;
+      options.stderr?.("Error: Invalid API key · Please run /login\n");
+      throw new Error("Claude Code process exited with code 1");
     });
     await s.turn(userMsg("one"));
     s.restart();
-    const r = await s.turn(userMsg("two"));
-    expect(r.status).toBe("completed");
-    expect(s.optionsSeen[1].resume).toBe("sdk-first");
-    expect(s.optionsSeen[2].resume).toBeUndefined();
-    expect(s.prompts[2]).toContain("first answer");
-    expect(s.metadata[VENDOR_SESSION_KEY]).toEqual({ harness: "claude-agent-sdk", session_id: "sdk-fresh" });
-    const events = await s.log();
-    expect(events.some((e) => e.type === "session.warning" && e.source === "vendor_session")).toBe(true);
-    expect(events.some((e) => e.type === "session.error")).toBe(false);
+    await s.turn(userMsg("two")).catch(() => undefined);
+    expect(s.optionsSeen).toHaveLength(2);
+    expect(s.metadata[VENDOR_SESSION_KEY]).toMatchObject({ harness: "claude-agent-sdk", session_id: "sdk-first" });
   });
 
   it("a failure before init that is not an unknown conversation keeps the stored id and fails the turn", async () => {
@@ -439,7 +514,7 @@ describe("claude-agent-sdk vendor session across restarts (G9)", () => {
     s.restart();
     await s.turn(userMsg("two")).catch(() => undefined);
     expect(s.optionsSeen).toHaveLength(2);
-    expect(s.metadata[VENDOR_SESSION_KEY]).toEqual({ harness: "claude-agent-sdk", session_id: "sdk-first" });
+    expect(s.metadata[VENDOR_SESSION_KEY]).toMatchObject({ harness: "claude-agent-sdk", session_id: "sdk-first" });
   });
 
   it("the stored id is the authority: once cleared (an engine switch), the in-memory one is not resumed", async () => {
@@ -454,6 +529,69 @@ describe("claude-agent-sdk vendor session across restarts (G9)", () => {
     expect(s.optionsSeen[1].resume).toBeUndefined();
     expect(s.prompts[1]).toContain("<conversation_so_far>");
     expect(s.prompts[1]).toContain("answer 1");
+  });
+
+  // A scheduled wakeup runs on the agent's own engine, never on a session's
+  // subscription override (registry.ts): its exchange is in the log only.
+  describe("turns another engine ran in between", () => {
+    const chatting = async function* (_o: Options, prompt: string, call: number) {
+      yield init(["mcp__oma__bash"], "sdk-first");
+      yield assistant([{ type: "text", text: `answer ${call} to ${prompt.slice(-5)}` }], "sdk-first");
+      yield success;
+    };
+
+    it("are not hidden from Claude: the next turn starts a new conversation seeded with them", async () => {
+      const s = await setup(chatting);
+      await s.turn(userMsg("one"));
+      await s.foreignTurn(
+        { id: "sevt_wk_check", type: "user.message", content: [{ type: "text", text: "scheduled: check the deploy" }], metadata: { kind: "wakeup" } },
+        "deploy is green",
+      );
+      await s.turn(userMsg("what happened?"));
+      expect(s.optionsSeen).toHaveLength(2);
+      expect(s.optionsSeen[1].resume).toBeUndefined();
+      expect(s.prompts[1]).toContain("<conversation_so_far>");
+      expect(s.prompts[1]).toContain("scheduled: check the deploy");
+      expect(s.prompts[1]).toContain("deploy is green");
+      expect(s.prompts[1].endsWith("what happened?")).toBe(true);
+    });
+
+    it("the same after an engine restart (the stored record says what it was given)", async () => {
+      const s = await setup(chatting);
+      await s.turn(userMsg("one"));
+      s.restart();
+      await s.foreignTurn({ id: "sevt_wk_x", type: "user.message", content: [{ type: "text", text: "scheduled ping" }] }, "pong");
+      await s.turn(userMsg("and now?"));
+      expect(s.optionsSeen[1].resume).toBeUndefined();
+      expect(s.prompts[1]).toContain("pong");
+    });
+
+    it("missedTurns: an answered message after the last one given, never the current one or an unanswered one", () => {
+      const ev = (type: string, id: string) => ({ type, id }) as never;
+      const base = [ev("user.message", "m1"), ev("agent.message", "a1")];
+      expect(missedTurns([...base, ev("user.message", "m2")], "m1", "m2")).toBe(false);
+      expect(missedTurns([...base, ev("user.message", "wk"), ev("agent.message", "a2"), ev("user.message", "m3")], "m1", "m3")).toBe(true);
+      expect(missedTurns([...base, ev("user.message", "wk"), ev("agent.tool_use", "t1")], "m1", undefined)).toBe(true);
+      // A turn that failed before it started (nothing answered it).
+      expect(missedTurns([...base, ev("user.message", "m2"), ev("session.error", "e"), ev("user.message", "m3")], "m1", "m3")).toBe(false);
+      // Unknown: no record of what was given, or it is not in the log.
+      expect(missedTurns([...base, ev("user.message", "wk"), ev("agent.message", "a2")], undefined, "m3")).toBe(false);
+      expect(missedTurns([...base, ev("user.message", "wk"), ev("agent.message", "a2")], "gone", "m3")).toBe(false);
+    });
+
+    it("consecutive Claude turns still resume, and a record without the field resumes as before", async () => {
+      const s = await setup(chatting);
+      await s.turn(userMsg("one"));
+      await s.turn(userMsg("two"));
+      expect(s.optionsSeen[1].resume).toBe("sdk-first");
+      expect(s.prompts[1]).toBe("two");
+      // Written before the field existed: no way to tell, so resumed.
+      s.restart();
+      s.metadata[VENDOR_SESSION_KEY] = { harness: "claude-agent-sdk", session_id: "sdk-first" };
+      await s.foreignTurn({ id: "sevt_wk_y", type: "user.message", content: [{ type: "text", text: "ping" }] }, "pong");
+      await s.turn(userMsg("three"));
+      expect(s.optionsSeen[2].resume).toBe("sdk-first");
+    });
   });
 
   it("another engine's stored id is not resumed", async () => {

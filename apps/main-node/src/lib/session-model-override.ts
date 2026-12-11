@@ -136,18 +136,27 @@ export async function applySessionModelOverride(
   // The engine first: it decides what a model override may name. Checked
   // again here (not only at the API) because the snapshot can change under
   // a stored override (an agent switched back to native tools).
+  const ownHarness = agent.harness ?? env.OMA_DEFAULT_HARNESS ?? "default";
   const engineOverride =
     !!o.harness &&
-    o.harness !== (agent.harness ?? env.OMA_DEFAULT_HARNESS ?? "default") &&
+    o.harness !== ownHarness &&
     harnessOverrideAllowed(agent, o.harness);
   if (engineOverride) next = { ...next, harness: o.harness };
   if (o.model && o.model !== handleOf(agent.model)) {
-    const models = engineOverride ? engineModels(o.harness!, env) : null;
-    const known = models
-      ? models.includes(o.model)
-      : isKnownModel
-        ? await isKnownModel(o.model).catch(() => false)
-        : true;
+    // Checked against the engine the turn runs on, switched or not: an
+    // agent already on claude-agent-sdk takes one of that engine's models
+    // with no model card, as a switched session does. A switched session
+    // takes nothing else; on the agent's own engine a model with a card
+    // is still honored, as before.
+    const effectiveHarness = engineOverride ? o.harness! : ownHarness;
+    const models = engineModels(effectiveHarness, env);
+    const known = models?.includes(o.model)
+      ? true
+      : engineOverride && models
+        ? false
+        : isKnownModel
+          ? await isKnownModel(o.model).catch(() => false)
+          : true;
     if (known) next = { ...next, model: o.model };
   }
   if (o.reasoning_level && o.reasoning_level !== next.reasoning_level) {

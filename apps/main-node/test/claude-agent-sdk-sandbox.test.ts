@@ -750,6 +750,120 @@ describe("ClaudeAgentSdkHarness — sandbox mode", () => {
   });
 });
 
+// G6 accepts a subscription engine for an agent with `_oma.sdk_tools:
+// "bridged"`. The harness must honour that field, whatever the operator
+// configured: built-ins off, tools through the bridge, and no shell or file
+// tool where the sandbox is this host.
+describe("ClaudeAgentSdkHarness — a bridged agent (_oma.sdk_tools)", () => {
+  const box = (scope?: string) => ({
+    exec: async () => "",
+    readFile: async () => "",
+    writeFile: async () => {},
+    ...(scope ? { sandboxCapabilities: () => ({ scope }) } : {}),
+  });
+  const sessionTools = () => {
+    const ran: string[] = [];
+    const t = (name: string) => ({
+      description: name,
+      inputSchema: jsonSchema({ type: "object", properties: {} }),
+      execute: async () => {
+        ran.push(name);
+        return `${name} ran`;
+      },
+    });
+    return {
+      ran,
+      set: Object.fromEntries(
+        ["bash", "read", "write", "edit", "glob", "grep", "web_fetch", "mcp__linear__list_issues"].map((n) => [n, t(n)]),
+      ),
+    };
+  };
+  const listTools = async (options: Options) =>
+    overBridge(options, async (client) => (await client.listTools()).tools.map((x) => x.name).sort());
+
+  it("no flags, subprocess sandbox: bridged, built-ins off, no server env, and no shell or file tool", async () => {
+    vi.stubEnv("DATABASE_URL", "postgres://secret");
+    vi.stubEnv("ANTHROPIC_API_KEY", "sk-ant");
+    const t = sessionTools();
+    let listed: string[] = [];
+    let refused: any;
+    const { query, seen } = fakeQuery(async function* (options) {
+      yield init(["mcp__oma__web_fetch", "mcp__oma__mcp__linear__list_issues"]);
+      listed = await listTools(options);
+      refused = await overBridge(options, (client) => client.callTool({ name: "bash", arguments: {} }));
+      yield success;
+    });
+    const resolveMcpTarget = vi.fn();
+    const { ctx, broadcasts } = makeCtx({ agent: { sdk_tools: "bridged" }, tools: t.set, sandbox: box() });
+    await new ClaudeAgentSdkHarness({ query, resolveMcpTarget }).run(ctx);
+
+    const o = seen.options!;
+    expect(o.tools).toEqual([]);
+    expect(o.disallowedTools).toEqual(expect.arrayContaining(["Bash", "Read", "Write", "Edit", "Glob", "Grep"]));
+    expect(o.strictMcpConfig).toBe(true);
+    expect(o.permissionMode).toBe("default");
+    expect(typeof o.canUseTool).toBe("function");
+    expect(o.env).not.toHaveProperty("DATABASE_URL");
+    expect(o.env).not.toHaveProperty("ANTHROPIC_API_KEY");
+    expect(Object.keys(o.mcpServers)).toEqual(["oma"]);
+    expect(resolveMcpTarget).not.toHaveBeenCalled();
+    expect(listed).toEqual(["mcp__linear__list_issues", "web_fetch"]);
+    expect(refused.isError).toBe(true);
+    expect(t.ran).toEqual([]);
+    expect(o.systemPrompt).toContain("no shell or file tools");
+    // Claude Code's own Bash is refused too, should it ever be offered.
+    expect((await o.canUseTool("Bash", { command: "env" })).behavior).toBe("deny");
+    expect(broadcasts.some((b) => b.type === "session.error")).toBe(false);
+  });
+
+  it("no sandbox at all: the same, never host tools", async () => {
+    const t = sessionTools();
+    let listed: string[] = [];
+    const { query, seen } = fakeQuery(async function* (options) {
+      yield init(["mcp__oma__web_fetch", "mcp__oma__mcp__linear__list_issues"]);
+      listed = await listTools(options);
+      yield success;
+    });
+    await new ClaudeAgentSdkHarness({ query }).run(makeCtx({ agent: { sdk_tools: "bridged" }, tools: t.set, sandbox: null }).ctx);
+    expect(seen.options!.tools).toEqual([]);
+    expect(listed).toEqual(["mcp__linear__list_issues", "web_fetch"]);
+  });
+
+  it("an isolated sandbox (remote executor) keeps the shell and file tools, on the sandbox", async () => {
+    const t = sessionTools();
+    let listed: string[] = [];
+    const { query, seen } = fakeQuery(async function* (options) {
+      yield init(Object.keys(t.set).map((n) => `mcp__oma__${n}`));
+      listed = await listTools(options);
+      await overBridge(options, (client) => client.callTool({ name: "bash", arguments: {} }));
+      yield success;
+    });
+    await new ClaudeAgentSdkHarness({ query }).run(
+      makeCtx({ agent: { sdk_tools: "bridged" }, tools: t.set, sandbox: box("session") }).ctx,
+    );
+    expect(seen.options!.tools).toEqual([]);
+    expect(listed).toEqual(Object.keys(t.set).sort());
+    expect(t.ran).toEqual(["bash"]);
+    expect(seen.options!.systemPrompt).not.toContain("no shell or file tools");
+  });
+
+  it("a native agent on the same sandbox keeps host mode (unchanged)", async () => {
+    const { query, seen } = fakeQuery(() => [success]);
+    await new ClaudeAgentSdkHarness({ query }).run(makeCtx({ agent: { sdk_tools: "native" }, tools: { bash: {} }, sandbox: box() }).ctx);
+    expect(seen.options!.tools).toBeUndefined();
+    expect(seen.options!.permissionMode).toBe("bypassPermissions");
+  });
+
+  it("never loosens the operator restriction: a bridged agent without a cloud sandbox is still refused", async () => {
+    vi.stubEnv("OMA_CLAUDE_ALLOWED_AGENTS", "tnt-1/*");
+    const { query, seen } = fakeQuery(() => [success]);
+    await expect(
+      new ClaudeAgentSdkHarness({ query }).run(makeCtx({ agent: { sdk_tools: "bridged" }, sandbox: box() }).ctx),
+    ).rejects.toThrow(/needs a cloud sandbox/);
+    expect(seen.calls).toBe(0);
+  });
+});
+
 describe("ClaudeAgentSdkHarness — host mode is unchanged", () => {
   it("a single-operator deployment keeps Claude Code's own tools and the claude_code preset", async () => {
     vi.stubEnv("ANTHROPIC_API_KEY", "sk-ant");
