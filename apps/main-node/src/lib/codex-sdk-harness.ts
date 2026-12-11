@@ -38,8 +38,7 @@
  */
 
 import { matchMcpServerUrl } from "./access-request-route.js";
-import { chmod, copyFile, lstat, mkdir, readFile, readlink, rename, symlink, unlink, writeFile } from "node:fs/promises";
-import { homedir } from "node:os";
+import { chmod, mkdir, readFile, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { Codex } from "@openai/codex-sdk";
 import { parse as parseToml } from "smol-toml";
@@ -61,10 +60,27 @@ import {
   type SessionEvent,
 } from "@open-managed-agents/api-types";
 import type { AgentConfig } from "@open-managed-agents/shared";
-import { generateId, mcpServerMayAsk } from "@open-managed-agents/shared";
+import { evaluatePolicy, generateId, mcpServerMayAsk } from "@open-managed-agents/shared";
 import type { HarnessPatch, McpTarget } from "./claude-agent-sdk-harness.js";
 import { startMcpHttpBridge, type BridgeTool, type McpHttpBridge } from "./mcp-http-bridge.js";
-import { codexComputerTools, computerCodexEnv, COMPUTER_CODEX_FEATURES } from "./codex-computer-tools.js";
+import {
+  codexBridgeCallId,
+  codexComputerTools,
+  codexHomes,
+  computerCodexEnv,
+  COMPUTER_CODEX_FEATURES,
+  HOST_REACHING_TOOLS,
+  prepareIsolatedCodexHome,
+} from "./codex-computer-tools.js";
+import {
+  APPROVAL_PENDING_REFUSAL,
+  APPROVAL_PLACEHOLDER,
+  DeferredApprovals,
+  approvalOutcomePrompt,
+  approvalOutcomes,
+  deferredApprovalsEnabled,
+} from "./deferred-approvals.js";
+import { buildTranscriptDigest } from "./transcript-digest.js";
 import { codexSdkAllowed } from "./engine-allowlist.js";
 import { sandboxIsolationRequired } from "./sandbox-isolation.js";
 import {
@@ -81,8 +97,36 @@ import {
   type SdkMemoryPort,
 } from "./sdk-harness-memory.js";
 
-/** OMA session id → Codex thread id, for resume continuity across turns. */
+/** OMA session id → Codex thread id, for resume continuity across turns.
+ *  Also kept in the session's metadata (VENDOR_SESSION_KEY) when the deps
+ *  can read and patch it, so an engine restart resumes the same thread. */
 const codexThreads = new Map<string, string>();
+
+/** Session metadata key holding the vendor's session id (V3 design G9);
+ *  shared with the claude-agent-sdk harness, told apart by `harness`. */
+export const VENDOR_SESSION_KEY = "_oma_vendor_session";
+const VENDOR_HARNESS = "codex-sdk";
+const VENDOR_THREAD_ID = /^[A-Za-z0-9_-]{8,128}$/;
+/** Codex could not find the thread it was asked to resume (codex 0.153 messages). */
+const UNKNOWN_THREAD = /no rollout found|No saved session found|thread not found|Session not found for thread_id/i;
+
+/** The Codex thread id this harness stored for the session, if any. Another
+ *  engine's entry (a G6 switch) or a malformed one counts as none. */
+export function storedCodexThread(meta: Record<string, unknown> | null | undefined): string | undefined {
+  const v = meta?.[VENDOR_SESSION_KEY] as { harness?: unknown; session_id?: unknown } | null | undefined;
+  if (!v || typeof v !== "object" || v.harness !== VENDOR_HARNESS) return undefined;
+  return typeof v.session_id === "string" && VENDOR_THREAD_ID.test(v.session_id) ? v.session_id : undefined;
+}
+
+/** The loopback bridge's MCP server name, as Codex sees it. */
+const BRIDGE_SERVER = "oma_platform";
+/** How long a bridged call still running when the turn ends gets to stop. */
+const TOOL_DRAIN_MS = 2_000;
+
+/** Test seam: an engine restart (no in-memory threads). */
+export function forgetCodexThreads(): void {
+  codexThreads.clear();
+}
 
 /** OMA session id → last harness view broadcast from THAT session's
  *  update_harness calls (setup sessions). Same rationale as the
@@ -120,11 +164,19 @@ export interface CodexSdkHarnessDeps {
     refs: Array<{ skill_id: string; type: string }> | undefined,
   ) => Promise<Array<{ name: string; content: string }>>;
   memory?: SdkMemoryPort;
-  /** Used to detect setup sessions (metadata.oma_setup). */
+  /** Used to detect setup sessions (metadata.oma_setup), and to read the
+   *  stored Codex thread id (G9). */
   readSessionMetadata?: (
     tenantId: string,
     sessionId: string,
   ) => Promise<Record<string, unknown> | null>;
+  /** Per-key merge into a session's metadata (drop a key by passing null):
+   *  keeps the Codex thread id with the session (G9). */
+  patchSessionMetadata?: (
+    tenantId: string,
+    sessionId: string,
+    patch: Record<string, unknown>,
+  ) => Promise<void>;
   /** Apply a setup session's refined harness to its agent (enables setup
    *  sessions on this harness via the oma_setup bridge tool). */
   updateAgent?: (
@@ -222,13 +274,79 @@ export function curatedCodexEnv(base: NodeJS.ProcessEnv = process.env): Record<s
   return env;
 }
 
+/** The latest user message's text; "" for the machine's RESUME message. */
 function textOfUserMessage(ctx: HarnessContext): string {
   const blocks = ctx.userMessage?.content ?? [];
-  const text = blocks
+  return blocks
     .map((b) => (b.type === "text" ? b.text : ""))
     .filter(Boolean)
     .join("\n\n");
-  return text || "(empty message)";
+}
+
+/** The session's event log as the runtime loaded it for this turn. */
+function turnEvents(runtime: HarnessContext["runtime"]): SessionEvent[] {
+  const history = (runtime as { history?: { getEvents?: () => SessionEvent[] } }).history;
+  try {
+    return history?.getEvents?.() ?? [];
+  } catch {
+    return [];
+  }
+}
+
+// ─── G12: usage limits ─────────────────────────────────────────────────
+
+/** Codex usage-limit errors become `session.warning {source:"rate_limit"}`
+ *  only with OMA_CODEX_USAGE_LIMIT_WARNINGS=1: the classifier is a heuristic
+ *  over error text, not yet checked against a captured real error. */
+export function codexUsageLimitWarningsEnabled(env: Record<string, string | undefined> = process.env): boolean {
+  return env.OMA_CODEX_USAGE_LIMIT_WARNINGS === "1";
+}
+
+export interface CodexUsageLimit {
+  status: "rejected";
+  rateLimitType: "usage_limit";
+  /** Epoch seconds (as Claude's rate_limit_event reports it), when the text says. */
+  resetsAt?: number;
+}
+
+const UNIT_SECONDS: Record<string, number> = { s: 1, sec: 1, second: 1, ms: 0.001, m: 60, min: 60, minute: 60, h: 3600, hr: 3600, hour: 3600, d: 86400, day: 86400 };
+
+/**
+ * A Codex error message that says the ChatGPT plan's usage limit was hit
+ * ("You've hit your usage limit. … Try again at 3:40 PM." in codex 0.153's
+ * strings), or null. HEURISTIC, UNVERIFIED against a real error. A reset
+ * time is read from "try again in <n> <unit>" or "try again at <time>"
+ * (an absolute date, or a clock time taken as the next one, local time).
+ */
+export function classifyCodexUsageLimit(message: string, now: number = Date.now()): CodexUsageLimit | null {
+  if (!/usage limit|usage_limit_reached|UsageLimitExceeded/i.test(message)) return null;
+  const out: CodexUsageLimit = { status: "rejected", rateLimitType: "usage_limit" };
+  const rel = /try again in\s*(\d+(?:\.\d+)?)\s*(ms|s|secs?|seconds?|m|mins?|minutes?|h|hrs?|hours?|d|days?)\b/i.exec(message);
+  if (rel) {
+    const unit = rel[2].toLowerCase();
+    const secs = Number(rel[1]) * (UNIT_SECONDS[unit] ?? UNIT_SECONDS[unit.replace(/s$/, "")] ?? 0);
+    if (secs > 0) out.resetsAt = Math.round(now / 1000 + secs);
+    return out;
+  }
+  const at = /try again at\s+([^\n]+?)\s*(?:\.\s|\.$|$)/i.exec(message);
+  if (at) {
+    const text = at[1].trim();
+    const absolute = Date.parse(text);
+    if (Number.isFinite(absolute) && /\d{4}|[A-Za-z]{3}\s+\d/.test(text)) {
+      out.resetsAt = Math.round(absolute / 1000);
+      return out;
+    }
+    const clock = /^(\d{1,2}):(\d{2})\s*([AaPp][Mm])?/.exec(text);
+    if (clock) {
+      let hours = Number(clock[1]) % (clock[3] ? 12 : 24);
+      if (clock[3]?.toLowerCase() === "pm") hours += 12;
+      const d = new Date(now);
+      d.setHours(hours, Number(clock[2]), 0, 0);
+      if (d.getTime() <= now) d.setDate(d.getDate() + 1);
+      out.resetsAt = Math.round(d.getTime() / 1000);
+    }
+  }
+  return out;
 }
 
 /** Bare OpenAI model ids pass through; custom model-card ids mean nothing to
@@ -342,89 +460,45 @@ export async function codexMcpServerNames(files: string[]): Promise<string[]> {
  * declares none.
  */
 export async function hostCodexMcpServerNames(
-  homes: string[] = [process.env.CODEX_HOME ?? path.join(homedir(), ".codex")],
+  homes: string[] = [codexHomes(process.env).hostHome],
 ): Promise<string[]> {
   return codexMcpServerNames(homes.map((home) => path.join(home, "config.toml")));
 }
 
-/** The config.toml of a sanitized codex home: no MCP servers (the turn's
- *  authorized ones arrive as --config overrides, so no credential is ever
- *  written here), no trusted projects (so no project .codex/config.toml
- *  loads), and file-backed auth so the auth.json link is what codex uses. */
-export const ISOLATED_CODEX_CONFIG_TOML = [
-  "# Generated by OMA for isolated codex-sdk sessions; rewritten every turn.",
-  "# The host's own config.toml is never read. The turn's MCP servers arrive",
-  "# as --config overrides, so this file declares none.",
-  'cli_auth_credentials_store = "file"',
-  "",
-].join("\n");
-
-/**
- * Prepare `home` as a sanitized CODEX_HOME for an isolated session:
- *   - config.toml is ISOLATED_CODEX_CONFIG_TOML, so neither the host's
- *     config nor the auth cache's config.toml (the host's ~/.codex when an
- *     operator points OMA_CODEX_HOME there) is ever loaded;
- *   - auth.json is a symlink to `authHome`/auth.json, so a token refresh
- *     writes through to the real cache. If codex ever replaced the link
- *     with a regular file, that file holds the newest tokens: it is copied
- *     back to the cache before the link is restored;
- *   - sessions/ links to `authHome`/sessions, so threads started when the
- *     auth cache itself was CODEX_HOME still resume.
- */
-export async function prepareIsolatedCodexHome(home: string, authHome: string): Promise<void> {
-  if (path.resolve(home) === path.resolve(authHome)) {
-    throw new Error("OMA_CODEX_HOME must not be the isolated codex home itself");
-  }
-  await mkdir(home, { recursive: true, mode: 0o700 });
-  await chmod(home, 0o700);
-  await mkdir(authHome, { recursive: true, mode: 0o700 });
-
-  const configPath = path.join(home, "config.toml");
-  const tmp = `${configPath}.${process.pid}.${Math.random().toString(36).slice(2)}.tmp`;
-  await writeFile(tmp, ISOLATED_CODEX_CONFIG_TOML, { mode: 0o600 });
-  await rename(tmp, configPath);
-
-  const authTarget = path.join(authHome, "auth.json");
-  const authLink = path.join(home, "auth.json");
-  const linked = await lstat(authLink).catch(() => null);
-  if (linked?.isSymbolicLink()) {
-    if ((await readlink(authLink)) !== authTarget) {
-      await unlink(authLink);
-      await symlink(authTarget, authLink);
-    }
-  } else {
-    if (linked) {
-      await copyFile(authLink, authTarget);
-      await chmod(authTarget, 0o600);
-      await unlink(authLink);
-    }
-    await symlink(authTarget, authLink);
-  }
-
-  const sessionsTarget = path.join(authHome, "sessions");
-  const sessionsLink = path.join(home, "sessions");
-  if (!(await lstat(sessionsLink).catch(() => null))) {
-    await mkdir(sessionsTarget, { recursive: true, mode: 0o700 });
-    await symlink(sessionsTarget, sessionsLink);
-  }
-}
+export { ISOLATED_CODEX_CONFIG_TOML, prepareIsolatedCodexHome } from "./codex-computer-tools.js";
 
 type SandboxLike = { sandboxCapabilities?: () => { scope?: string } | undefined } | null | undefined;
 
 /**
- * Where a codex-sdk session's tools run. "sandbox": Codex's own shell,
- * patch and image tools are off and its only tools are the session's
- * prepared ones (ctx.tools), bridged to the session sandbox. Used for an
- * agent computer, and for every session, always, under
+ * Where a codex-sdk session's tools run. "sandbox" (bridged): Codex's own
+ * shell, patch and image tools are off and its only tools are the
+ * session's prepared ones (ctx.tools), served over the loopback bridge and
+ * run on the session sandbox. Used for an agent computer, for an agent with
+ * `_oma.sdk_tools: "bridged"` (G19), and for every session, always, under
  * OMA_REQUIRE_ISOLATED_SANDBOX=1 (run() refuses a working turn that has no
  * sandbox; there is no fallback to host tools). Otherwise "host".
  */
 export function codexSdkToolsOn(
   sandbox: SandboxLike,
   env: Record<string, string | undefined> = process.env,
+  agent?: { sdk_tools?: unknown } | null,
 ): "host" | "sandbox" {
   if (sandboxIsolationRequired(env)) return "sandbox";
+  if (agent?.sdk_tools === "bridged") return "sandbox";
   return sandbox?.sandboxCapabilities?.()?.scope === "agent" ? "sandbox" : "host";
+}
+
+/**
+ * The session sandbox keeps the agent's commands off this host: the operator
+ * requires isolation (only isolated providers then build), or the executor
+ * reports capabilities (Daytona, the one that does). A bridged session on
+ * anything else (the subprocess sandbox) gets no shell or file tools (D3).
+ */
+export function codexSandboxIsolated(
+  sandbox: SandboxLike,
+  env: Record<string, string | undefined> = process.env,
+): boolean {
+  return sandboxIsolationRequired(env) || typeof sandbox?.sandboxCapabilities === "function";
 }
 
 function sandboxModeFromEnv(): "read-only" | "workspace-write" | "danger-full-access" {
@@ -753,14 +827,18 @@ export class CodexSdkHarness {
     return tools;
   }
 
-  async run(ctx: HarnessContext): Promise<void> {
+  /** `opts.noResume`: start a new Codex thread (the stored one could not be
+   *  resumed) and seed it from the session log. */
+  async run(ctx: HarnessContext, opts: { noResume?: boolean } = {}): Promise<void> {
     const runtime = ctx.runtime;
     const sessionId = ctx.session_id ?? "unknown-session";
     const tenantId = ctx.tenant_id ?? "default";
     /** An agent computer (a persistent, agent-scoped Daytona box). */
     const agentComputer = ctx.runtime.sandbox?.sandboxCapabilities?.().scope === "agent";
-    /** Every tool runs in the session sandbox; none of Codex's own. */
-    const computer = codexSdkToolsOn(ctx.runtime.sandbox) === "sandbox";
+    /** Bridged: every tool is the session's, through the bridge; none of Codex's own. */
+    const computer = codexSdkToolsOn(ctx.runtime.sandbox, process.env, ctx.agent) === "sandbox";
+    /** The session sandbox keeps commands off this host (else no shell/file tools, D3). */
+    const sandboxIsolated = codexSandboxIsolated(ctx.runtime.sandbox);
     const isolationRequired = sandboxIsolationRequired(process.env);
     const cwd = workdirFor(sessionId);
     await mkdir(cwd, { recursive: true });
@@ -770,12 +848,15 @@ export class CodexSdkHarness {
       throw new Error(message);
     };
 
-    // Optional operator restriction for subscription-backed acceptance runs.
-    // Bind both tenant and agent, and require the isolated computer path.
-    // (engine-allowlist.ts: the same parse the console's engine list uses.)
+    // Optional operator restriction for subscription-backed runs. Bind both
+    // tenant and agent, and require bridged tools (an agent computer, an
+    // isolated sandbox, or `_oma.sdk_tools: "bridged"`, whose shell and file
+    // tools are dropped when its sandbox is not isolated): never Codex's own
+    // shell on this host. (engine-allowlist.ts: the same parse the console's
+    // engine list uses.)
     if (process.env.OMA_CODEX_ALLOWED_AGENTS !== undefined) {
-      if (!codexSdkAllowed(process.env, ctx.tenant_id, ctx.agent.id) || !agentComputer) {
-        fail("Codex subscription access is restricted to operator-approved agents with a cloud computer.");
+      if (!codexSdkAllowed(process.env, ctx.tenant_id, ctx.agent.id) || !computer) {
+        fail("Codex subscription access is restricted to operator-approved agents with a cloud computer or bridged tools.");
       }
     }
 
@@ -785,6 +866,8 @@ export class CodexSdkHarness {
     // in-process transport.
     const sessionMeta = await this.#deps.readSessionMetadata?.(tenantId, sessionId);
     const isSetup = sessionMeta?.["oma_setup"] === true && !!this.#deps.updateAgent;
+    /** A working session whose tools are the session's, bridged (and logged by the bridge). */
+    const bridgedWork = computer && !isSetup;
     // Host isolation (OMA_REQUIRE_ISOLATED_SANDBOX=1): tools only ever run in
     // the session's own isolated sandbox. A working turn without one is
     // refused rather than handed this host.
@@ -803,13 +886,17 @@ export class CodexSdkHarness {
     const isolated = computer || (isSetup && Boolean(process.env.OMA_CODEX_HOME || process.env.OMA_CODEX_AUTH_JSON));
 
     // No per-tool permission callback in the Codex SDK, so a pinned access
-    // policy cannot be enforced on this path. Fail closed instead of running
-    // the session more open than the operator ratified.
+    // policy cannot be enforced on Codex's own tools. Fail closed instead of
+    // running the session more open than the operator ratified (G4). A
+    // bridged working session is the exception: its tools are ctx.tools,
+    // which buildTools already shaped by the policy (deny removed, ask
+    // without execute), and the bridge re-checks every call below.
     const policy = ctx.agent.effective_policy;
-    if (policy?.rules?.length) {
+    const hasPolicy = !!policy?.rules?.length;
+    if (hasPolicy && !bridgedWork) {
       fail(
-        "This agent has a pinned access policy, which the codex-sdk harness cannot enforce yet. " +
-          "Use the default or claude-agent-sdk harness, or remove the policy.",
+        "This agent has a pinned access policy, which the codex-sdk harness cannot enforce on Codex's own tools. " +
+          "Use bridged tools (_oma.sdk_tools \"bridged\" or a cloud computer), the default or claude-agent-sdk harness, or remove the policy.",
       );
     }
     // Same for toolset permission policies — but only where one applies to
@@ -819,10 +906,10 @@ export class CodexSdkHarness {
     // built-ins, so an always_ask on the built-in toolset alone never
     // governed them and doesn't fail the session. Setup sessions only
     // expose the platform's oma_setup tools, which no toolset governs.
-    // Computer sessions never mount the agent's servers in codex: they get
+    // Bridged sessions never mount the agent's servers in codex: they get
     // ctx.tools over the bridge, where buildTools already stripped execute
-    // from ask-gated tools and codexComputerTools drops them (refused per
-    // tool, the way claude-agent-sdk does).
+    // from ask-gated tools; those are approved through the session machine
+    // (OMA_SDK_DEFERRED_APPROVALS=1, G5) or left out.
     const askingServers = (isSetup || computer)
       ? []
       : (ctx.agent.mcp_servers ?? []).map((s) => s.name).filter((name) => mcpServerMayAsk(ctx.agent.tools, name));
@@ -833,6 +920,37 @@ export class CodexSdkHarness {
           "Use the default harness (it asks before running those tools), or set them to always_allow.",
       );
     }
+
+    // Vendor context (G9): the Codex thread of the previous turn. Where the
+    // session's metadata can hold it, it is the authority (an engine switch,
+    // G6, clears it there; this process's entry would otherwise resume a
+    // thread that missed the other engine's turns). With none, the first
+    // turn is seeded with a digest of the event log.
+    const durableThreadIds = !!this.#deps.readSessionMetadata && !!this.#deps.patchSessionMetadata;
+    const storedThreadId = opts.noResume ? undefined : storedCodexThread(sessionMeta);
+    const threadIdPath = path.join(cwd, ".codex-thread-id");
+    const resumeId = opts.noResume
+      ? undefined
+      : durableThreadIds
+        ? storedThreadId
+        : (codexThreads.get(sessionId) ??
+            (isolated ? (await readFile(threadIdPath, "utf8").catch(() => undefined))?.trim() || undefined : undefined) ??
+            storedThreadId);
+    const events = turnEvents(runtime);
+    const userText = textOfUserMessage(ctx);
+    // Pending approvals the model was told to wait on, and what came of them
+    // (G5): on the machine's RESUME turn, or when the user moved on instead.
+    const outcomes = bridgedWork ? approvalOutcomes(events) : [];
+    const digest = resumeId
+      ? null
+      : buildTranscriptDigest(events, { excludeIds: [(ctx.userMessage as { id?: string } | undefined)?.id] });
+    const prompt = [
+      digest,
+      outcomes.length > 0 ? approvalOutcomePrompt(outcomes) : null,
+      userText || (outcomes.length > 0 ? "Continue the task with this information." : "(empty message)"),
+    ]
+      .filter(Boolean)
+      .join("\n\n");
 
     // Materialize attached skills under <cwd>/skills/<name>/SKILL.md and
     // index them from AGENTS.md. Idempotent per turn (overwrite) so skill
@@ -900,16 +1018,91 @@ export class CodexSdkHarness {
           .join("\n\n");
     if (agentsMd) await writeFile(path.join(cwd, "AGENTS.md"), agentsMd, "utf8");
 
-    // Platform tools ride the loopback MCP bridge — handlers run in THIS
-    // process (the codex child calls back over HTTP with a per-turn bearer
-    // token), so they can append session events, update the agent row, and
-    // schedule wakeups exactly like the claude-agent-sdk in-process servers.
-    const bridgeTools = computer && !isSetup
-      ? await codexComputerTools(ctx)
-      : this.#bridgeToolsFor(ctx, runtime, sessionId, isSetup);
+    // ── Bridged tools (G19/G20/G5) ──
+    // A bridged working session's tools are the session's own (ctx.tools),
+    // served over the loopback bridge. The bridge is the single source of
+    // call ids and logs every call itself (platform name, validated input,
+    // one id: Codex's own from `_meta` when usable, else a new one), so the
+    // stream's mcp_tool_call items for the bridge are skipped. Ask-gated
+    // tools are recorded for the user's approval (OMA_SDK_DEFERRED_APPROVALS=1)
+    // and run by the session machine once allowed; their placeholder result
+    // is never logged.
+    const approvals = new DeferredApprovals({
+      broadcast: (e) => runtime.broadcast(e),
+      pending: runtime.pendingConfirmations,
+    });
+    /** Calls are served from the start of the codex run to the end of its stream. */
+    let acceptingCalls = true;
+    const outstandingCalls = new Set<Promise<unknown>>();
+    const turnAbort = new AbortController();
+    const onParentAbort = () => turnAbort.abort();
+    if (runtime.abortSignal?.aborted) turnAbort.abort();
+    else runtime.abortSignal?.addEventListener("abort", onParentAbort, { once: true });
+    const usedIds = new Set(
+      events.map((e) => (e as { id?: unknown }).id).filter((id): id is string => typeof id === "string"),
+    );
+    const callId = (meta: Record<string, unknown>): string => {
+      if (process.env.OMA_CODEX_LOG_BRIDGE_META === "1") {
+        // Spike aid (G20): which `_meta` keys Codex sends. Keys only.
+        console.info(`[codex-sdk] bridge tools/call _meta keys: ${Object.keys(meta).join(", ") || "(none)"}`);
+      }
+      const vendorId = codexBridgeCallId(meta);
+      const id = vendorId && !usedIds.has(vendorId) ? vendorId : generateId();
+      usedIds.add(id);
+      return id;
+    };
+    const writeEvent = async (e: SessionEvent) => {
+      if (runtime.persist) await runtime.persist(e);
+      else runtime.broadcast(e);
+    };
+    let bridgeTools: BridgeTool[];
+    if (bridgedWork) {
+      const served = await codexComputerTools(ctx, {
+        label: "The codex-sdk harness",
+        signal: turnAbort.signal,
+        log: { id: callId, write: writeEvent, sessionId },
+        omit: sandboxIsolated ? undefined : (name) => HOST_REACHING_TOOLS.has(name),
+        refuse: (name, kind) => {
+          if (!acceptingCalls) return "This tool is not available: the turn has ended.";
+          if (hasPolicy) {
+            const decision = evaluatePolicy(policy, name);
+            if (kind === "run" ? decision.effect !== "allow" : decision.effect === "deny") {
+              return "Denied by access policy. This tool is not available in this session.";
+            }
+          }
+          // An approval is pending: the model was told to end its turn.
+          if (approvals.asked.size > 0) return APPROVAL_PENDING_REFUSAL;
+          return null;
+        },
+        onAsk: deferredApprovalsEnabled()
+          ? (name, input, meta) => {
+              const vendorId = codexBridgeCallId(meta);
+              approvals.fromBridge(name, input, vendorId && approvals.asked.has(vendorId) ? vendorId : callId(meta));
+              return { text: APPROVAL_PLACEHOLDER };
+            }
+          : undefined,
+      }).catch((err) => fail(err instanceof Error ? err.message : String(err)));
+      bridgeTools = served.map((t) => ({
+        ...t,
+        handler: async (args, meta) => {
+          const call = t.handler(args, meta);
+          outstandingCalls.add(call);
+          try {
+            return await call;
+          } finally {
+            outstandingCalls.delete(call);
+          }
+        },
+      }));
+    } else {
+      bridgeTools = this.#bridgeToolsFor(ctx, runtime, sessionId, isSetup);
+    }
     const bridge: McpHttpBridge | null =
-      bridgeTools.length > 0 ? await startMcpHttpBridge("oma_platform", bridgeTools) : null;
+      bridgeTools.length > 0 ? await startMcpHttpBridge(BRIDGE_SERVER, bridgeTools) : null;
 
+    /** The stream reached Codex's turn (a resume failure after this is a real failure). */
+    let turnStarted = false;
+    let resumeFailed = false;
     try {
     // Setup: the bridge is the ONLY MCP surface (mirrors strictMcpConfig on
     // the claude harness); working sessions get the agent's servers too.
@@ -921,7 +1114,7 @@ export class CodexSdkHarness {
     const omaServers = Object.fromEntries(
       Object.entries({
         ...(agentMcpServers ?? {}),
-        ...(bridge ? { oma_platform: { url: bridge.url, http_headers: bridge.headers } } : {}),
+        ...(bridge ? { [BRIDGE_SERVER]: { url: bridge.url, http_headers: bridge.headers } } : {}),
       }).map(([name, server]) => [name, { ...server, default_tools_approval_mode: "approve" }]),
     );
     // Host MCP servers from the operator's ~/.codex/config.toml (ChatGPT-app
@@ -931,29 +1124,30 @@ export class CodexSdkHarness {
     // sessions run unattended, so that's off by default; set
     // OMA_CODEX_INHERIT_HOST_MCP=1 to opt back in (host sessions only).
     //
-    // An isolated session (an agent computer, or any session under
-    // OMA_REQUIRE_ISOLATED_SANDBOX=1) never reads the host's codex config at
-    // all: its CODEX_HOME is a sanitized home holding only a generated
-    // config.toml and a link to the private auth cache's auth.json (see
-    // prepareIsolatedCodexHome). Only the system layers remain, and any
+    // An isolated session (an agent computer, a bridged agent, or any
+    // session under OMA_REQUIRE_ISOLATED_SANDBOX=1) never reads the host's
+    // codex config at all: its CODEX_HOME is a sanitized home holding only a
+    // generated config.toml and a link to the auth cache's auth.json (see
+    // prepareIsolatedCodexHome; G8). Only the system layers remain, and any
     // server they declare is switched off below.
     //
     // Every config source is parsed as TOML (inline tables, dotted keys and
     // [mcp_servers.x] tables alike). A declared server whose name a --config
     // override can't address is refused rather than inherited.
-    // A private, persistent auth cache; seed once so CLI token refresh survives deploys.
-    // Operators opt in to subscription auth. Never copy these credentials into Daytona.
-    const sandboxRoot = process.env.SANDBOX_WORKDIR ?? "./data/sandboxes";
-    const authHome = path.resolve(process.env.OMA_CODEX_HOME ?? path.join(sandboxRoot, "codex-auth"));
-    const isolatedHome = path.resolve(sandboxRoot, "codex-isolated-home");
-    const hostHome = process.env.CODEX_HOME ?? path.join(homedir(), ".codex");
+    // The auth cache (codexHomes): OMA_CODEX_HOME, else the operator's own
+    // ~/.codex on a single-operator engine, else a private cache seeded once
+    // from OMA_CODEX_AUTH_JSON so CLI token refresh survives deploys. Never
+    // copy these credentials into Daytona.
+    const homes = codexHomes(process.env);
+    const authHome = homes.authHome;
+    const isolatedHome = homes.isolatedHome;
     const hostServerNames =
       !isolated && process.env.OMA_CODEX_INHERIT_HOST_MCP === "1"
         ? []
         : await codexMcpServerNames(
             isolated
               ? codexConfigSources({ home: isolatedHome })
-              : codexConfigSources({ home: hostHome, cwd }),
+              : codexConfigSources({ home: homes.hostHome, cwd }),
           );
     const unaddressable = hostServerNames.filter((n) => !(n in omaServers) && !OVERRIDABLE_SERVER_NAME.test(n));
     if (unaddressable.length > 0) {
@@ -974,14 +1168,22 @@ export class CodexSdkHarness {
       ...omaServers,
     };
     if (isolated) {
-      await mkdir(authHome, { recursive: true, mode: 0o700 });
-      await chmod(authHome, 0o700);
-      if (process.env.OMA_CODEX_AUTH_JSON) {
-        try { await writeFile(path.join(authHome, "auth.json"), process.env.OMA_CODEX_AUTH_JSON, { mode: 0o600, flag: "wx" }); }
-        catch (err) { if ((err as NodeJS.ErrnoException).code !== "EEXIST") throw err; }
+      // The operator's own home is never created, re-permissioned or seeded.
+      if (!homes.hostAuth) {
+        await mkdir(authHome, { recursive: true, mode: 0o700 });
+        await chmod(authHome, 0o700);
+        if (process.env.OMA_CODEX_AUTH_JSON) {
+          try { await writeFile(path.join(authHome, "auth.json"), process.env.OMA_CODEX_AUTH_JSON, { mode: 0o600, flag: "wx" }); }
+          catch (err) { if ((err as NodeJS.ErrnoException).code !== "EEXIST") throw err; }
+        }
       }
-      await prepareIsolatedCodexHome(isolatedHome, authHome);
+      await prepareIsolatedCodexHome(isolatedHome, authHome, { hostAuth: homes.hostAuth });
     }
+    const toolsNote = agentComputer
+      ? "All files, shell commands, browser actions and desktop actions use the oma_platform MCP tools. They run on your persistent cloud Linux computer."
+      : sandboxIsolated
+        ? "All files and shell commands use the oma_platform MCP tools. They run on your isolated cloud Linux sandbox."
+        : "Your only tools are the oma_platform MCP tools. This session has no shell and no file tools.";
     const codexOptions: CodexOptions = {
       env: isolated ? computerCodexEnv(process.env, isolatedHome) : curatedCodexEnv(),
       // Escape hatch when the vendored @openai/codex platform binary is
@@ -995,9 +1197,12 @@ export class CodexSdkHarness {
         ...(isolated ? {
           features: COMPUTER_CODEX_FEATURES,
           forced_login_method: "chatgpt",
-          developer_instructions: isSetup ? (ctx.systemPrompt || buildSetupPrompt(ctx.agent)) : (agentComputer
-            ? "All files, shell commands, browser actions and desktop actions use the oma_platform MCP tools. They run on your persistent cloud Linux computer."
-            : "All files and shell commands use the oma_platform MCP tools. They run on your isolated cloud Linux sandbox.") + " Local shell and image tools are disabled; the local process has a read-only sandbox. Do not use local apply_patch. Your workspace is /workspace on the remote computer. " + ctx.systemPrompt,
+          developer_instructions: isSetup
+            ? (ctx.systemPrompt || buildSetupPrompt(ctx.agent))
+            : toolsNote +
+              " Local shell and image tools are disabled; the local process has a read-only sandbox. Do not use local apply_patch." +
+              (agentComputer || sandboxIsolated ? " Your workspace is /workspace on the remote computer. " : " ") +
+              ctx.systemPrompt,
         } : {}),
         ...(Object.keys(mcpServers).length > 0 ? { mcp_servers: mcpServers } : {}),
       },
@@ -1026,11 +1231,10 @@ export class CodexSdkHarness {
       // JS repl. Live mode searches the actual web.
       webSearchMode: isolated ? "disabled" : "live",
     };
-    const threadIdPath = path.join(cwd, ".codex-thread-id");
-    const priorThreadId = codexThreads.get(sessionId) ?? (isolated ? await readFile(threadIdPath, "utf8").catch(() => undefined) : undefined);
-    const thread = priorThreadId
-      ? codex.resumeThread(priorThreadId, threadOptions)
+    const thread = resumeId
+      ? codex.resumeThread(resumeId, threadOptions)
       : codex.startThread(threadOptions);
+    let persistedThreadId = storedThreadId;
 
     // codex item ids ("item_0", "item_1", …) restart every turn, so they'd
     // collide in the durable event log — mint OMA ids and pair tool_use /
@@ -1099,6 +1303,10 @@ export class CodexSdkHarness {
           }
           break;
         case "mcp_tool_call":
+          // G20: a bridged session's bridge logged this call itself
+          // (platform-shaped, under one id); an ask call's placeholder
+          // result must never be logged.
+          if (bridgedWork && item.server === BRIDGE_SERVER) break;
           broadcastToolUse(item, `mcp__${item.server}__${item.tool}`, {
             arguments: item.arguments ?? {},
           });
@@ -1134,22 +1342,36 @@ export class CodexSdkHarness {
       }
     };
 
-      const { events } = await thread.runStreamed(textOfUserMessage(ctx), {
+      const { events: stream } = await thread.runStreamed(prompt, {
         signal: runtime.abortSignal,
       });
-      for await (const event of events) {
+      for await (const event of stream) {
         switch (event.type) {
-          case "thread.started":
-            codexThreads.set(sessionId, event.thread_id);
-            if (isolated) await writeFile(threadIdPath, event.thread_id, { mode: 0o600 });
+          case "thread.started": {
+            const threadId = event.thread_id;
+            codexThreads.set(sessionId, threadId);
+            if (isolated) await writeFile(threadIdPath, threadId, { mode: 0o600 });
+            // Kept with the session (G9), so a restarted engine resumes it.
+            if (threadId !== persistedThreadId && VENDOR_THREAD_ID.test(threadId) && durableThreadIds) {
+              persistedThreadId = threadId;
+              await this.#deps
+                .patchSessionMetadata!(tenantId, sessionId, {
+                  [VENDOR_SESSION_KEY]: { harness: VENDOR_HARNESS, session_id: threadId },
+                })
+                .catch(() => {});
+            }
             break;
+          }
           case "item.started":
+            turnStarted = true;
             handleItem("started", event.item);
             break;
           case "item.updated":
+            turnStarted = true;
             handleItem("updated", event.item);
             break;
           case "item.completed":
+            turnStarted = true;
             handleItem("completed", event.item);
             break;
           case "turn.failed":
@@ -1176,15 +1398,65 @@ export class CodexSdkHarness {
             break;
           }
           case "turn.started":
+            turnStarted = true;
             break;
         }
       }
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
-      runtime.broadcast({ type: "session.error", error: message } as SessionEvent);
-      throw err;
+      if (resumeId && !turnStarted && UNKNOWN_THREAD.test(message) && !runtime.abortSignal?.aborted) {
+        // The stored thread is gone (G9): start a fresh one from the log.
+        resumeFailed = true;
+      } else {
+        // G12 (flagged, heuristic): a plan usage limit becomes the same
+        // warning Claude's rate_limit_event gives, ahead of the error.
+        const limit = codexUsageLimitWarningsEnabled() ? classifyCodexUsageLimit(message) : null;
+        if (limit) {
+          const resetIso = limit.resetsAt !== undefined ? new Date(limit.resetsAt * 1000).toISOString() : undefined;
+          runtime.broadcast({
+            type: "session.warning",
+            source: "rate_limit",
+            message: `ChatGPT plan usage limit reached${resetIso ? `; it resets at ${resetIso}` : ""}.`,
+            details: {
+              harness: VENDOR_HARNESS,
+              status: limit.status,
+              rateLimitType: limit.rateLimitType,
+              ...(limit.resetsAt !== undefined ? { resetsAt: limit.resetsAt } : {}),
+              classifier: "heuristic",
+            },
+          } as SessionEvent);
+        }
+        runtime.broadcast({ type: "session.error", error: message } as SessionEvent);
+        throw err;
+      }
     } finally {
-      if (bridge) await bridge.close();
+      // No new bridged call from here on. One still running (the turn failed
+      // or was stopped under it) is cancelled and given a moment to stop
+      // before the bridge goes, so it cannot outlive the turn.
+      acceptingCalls = false;
+      if (outstandingCalls.size > 0) {
+        turnAbort.abort();
+        await Promise.race([
+          Promise.allSettled([...outstandingCalls]),
+          new Promise((resolve) => setTimeout(resolve, TOOL_DRAIN_MS)),
+        ]);
+      }
+      if (bridge) await bridge.close().catch(() => {});
+      runtime.abortSignal?.removeEventListener("abort", onParentAbort);
+    }
+
+    if (resumeFailed) {
+      codexThreads.delete(sessionId);
+      await writeFile(threadIdPath, "", { mode: 0o600 }).catch(() => {});
+      if (storedThreadId && this.#deps.patchSessionMetadata) {
+        await this.#deps.patchSessionMetadata(tenantId, sessionId, { [VENDOR_SESSION_KEY]: null }).catch(() => {});
+      }
+      runtime.broadcast({
+        type: "session.warning",
+        source: "vendor_session",
+        message: "Codex's saved thread could not be resumed; continuing from the session log.",
+      } as SessionEvent);
+      return this.run(ctx, { noResume: true });
     }
 
     // Turn finished cleanly (the catch above re-throws) — sync any memory

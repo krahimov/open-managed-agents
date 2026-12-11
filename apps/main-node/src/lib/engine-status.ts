@@ -1,8 +1,9 @@
 // Subscription engines: what this server can tell a client about them, and
 // how a session on one runs without an API key.
 //
-// G7 — GET /v1/engines/status (claude only for now):
-//   { claude: { enabled, allowed, logged_in, method, plan?, expires_at?, models } }
+// G7 — GET /v1/engines/status:
+//   { claude: { enabled, allowed, logged_in, method, plan?, expires_at?, models },
+//     codex:  { enabled, allowed, logged_in, method, mode, models } }
 // `enabled` is the operator flag (OMA_ENABLE_CLAUDE_AGENT_SDK=1); `allowed`
 // is what OMA_CLAUDE_ALLOWED_AGENTS grants the caller's workspace;
 // `logged_in` / `method` / `plan` come from `claude auth status --json`, run
@@ -14,19 +15,30 @@
 // spawned: the token is what the harness signs in with (`method:
 // "oauth_token"`; its validity shows only when a turn runs).
 //
-// G3 — a session on claude-agent-sdk bills the subscription: Claude Code
-// gets no ANTHROPIC_API_KEY (the harness strips it) and the engine must not
-// need one either. `runsWithoutApiKey` tells index.ts to skip model
+// The codex block follows the same rules: OMA_ENABLE_CODEX_SDK=1 and
+// OMA_CODEX_ALLOWED_AGENTS; `codex login status` runs in the environment a
+// bridged Codex run gets (the sanitized CODEX_HOME linked to the auth cache,
+// G8), its output reduced to `logged_in` and `mode` ("chatgpt" | "api_key");
+// `models` are the visible slugs of Codex's own models_cache.json (never its
+// account fields). The masked API key Codex prints is never kept.
+//
+// G3 — a session on claude-agent-sdk or codex-sdk bills the subscription:
+// the vendor CLI gets no API key (the harnesses strip it) and the engine
+// must not need one either. `runsWithoutApiKey` tells index.ts to skip model
 // credentials; `engineOwnedModel` stands in for the LanguageModel the
 // session machine hands every harness (the SDK harness never calls it);
 // `withOutcomeJudgeFallback` turns "no judge credentials" into a
 // `session.warning` instead of a failed turn.
 
 import { execFile } from "node:child_process";
+import { existsSync, readFileSync, realpathSync } from "node:fs";
+import { createRequire } from "node:module";
+import path from "node:path";
 import { Hono } from "hono";
 import type { LanguageModel } from "ai";
 import type { SessionEvent } from "@open-managed-agents/shared";
-import { claudeSdkApprovals } from "./engine-allowlist";
+import { claudeSdkApprovals, codexSdkApprovals } from "./engine-allowlist";
+import { codexHomes, computerCodexEnv, prepareIsolatedCodexHome } from "./codex-computer-tools";
 
 type Env = Record<string, string | undefined>;
 
@@ -49,7 +61,72 @@ export function claudeSdkModels(env: Env = process.env): string[] {
 
 /** The model list of an engine, or null when this server keeps none. */
 export function engineModels(harness: string, env: Env = process.env): string[] | null {
-  return harness === "claude-agent-sdk" ? claudeSdkModels(env) : null;
+  if (harness === "claude-agent-sdk") return claudeSdkModels(env);
+  if (harness === "codex-sdk") return codexSdkModels(env);
+  return null;
+}
+
+/** A model id the codex-sdk harness passes to Codex (codexModelFor). */
+const CODEX_MODEL_ID = /^(gpt-|o[0-9]|codex)[a-z0-9._-]{0,60}$/i;
+
+/**
+ * The model slugs Codex lists in a models_cache.json: entries whose
+ * `visibility` is "list" (or unset), and only ids the harness passes on.
+ * Every other field (the cache's `identity`, instructions, prices) is
+ * dropped here. Unparseable: none.
+ */
+export function codexModelsFromCache(text: string): string[] {
+  let models: unknown;
+  try {
+    const data = JSON.parse(text) as unknown;
+    models = Array.isArray(data) ? data : (data as { models?: unknown } | null)?.models;
+  } catch {
+    return [];
+  }
+  if (!Array.isArray(models)) return [];
+  const out: string[] = [];
+  for (const m of models) {
+    if (!m || typeof m !== "object") continue;
+    const { slug, visibility } = m as { slug?: unknown; visibility?: unknown };
+    if (typeof slug !== "string" || !CODEX_MODEL_ID.test(slug)) continue;
+    if (visibility !== undefined && visibility !== "list") continue;
+    if (!out.includes(slug)) out.push(slug);
+  }
+  return out;
+}
+
+const codexModelsCache = new Map<string, { at: number; models: string[] | null }>();
+
+/**
+ * The models the codex-sdk engine offers here, or null when it can't tell.
+ * OMA_CODEX_SDK_MODELS (comma-separated) wins; else Codex's own
+ * models_cache.json, in the sanitized home bridged runs use, then the auth
+ * cache's (the operator's ~/.codex on a single-operator engine). Read at
+ * most every 30 s.
+ */
+export function codexSdkModels(env: Env = process.env, now: number = Date.now()): string[] | null {
+  const raw = env.OMA_CODEX_SDK_MODELS;
+  if (raw !== undefined) {
+    return [...new Set(raw.split(",").map((s) => s.trim()).filter((s) => CODEX_MODEL_ID.test(s)))];
+  }
+  const homes = codexHomes(env);
+  const key = `${homes.isolatedHome}\u0000${homes.authHome}`;
+  const hit = codexModelsCache.get(key);
+  if (hit && now - hit.at < ENGINE_STATUS_TTL_MS) return hit.models;
+  let models: string[] | null = null;
+  for (const home of [homes.isolatedHome, homes.authHome]) {
+    try {
+      const found = codexModelsFromCache(readFileSync(path.join(home, "models_cache.json"), "utf8"));
+      if (found.length > 0) {
+        models = found;
+        break;
+      }
+    } catch {
+      // no cache in this home
+    }
+  }
+  codexModelsCache.set(key, { at: now, models });
+  return models;
 }
 
 // ─── Auth probe ─────────────────────────────────────────────────────────
@@ -143,6 +220,98 @@ export function cliClaudeAuthProbe(opts: {
   };
 }
 
+// ─── Codex auth probe ───────────────────────────────────────────────────
+
+export type CodexAuthMode = "chatgpt" | "api_key" | "none" | "unknown";
+
+export interface CodexAuthState {
+  logged_in: boolean;
+  /** How Codex is signed in: the ChatGPT plan, or an API key (bills API credits). */
+  mode: CodexAuthMode;
+  error?: "cli_not_found" | "cli_failed" | "cli_timeout" | "unparseable";
+}
+
+export type CodexAuthProbe = () => Promise<CodexAuthState>;
+
+/**
+ * Reduce `codex login status` output to `logged_in` and `mode`. Codex
+ * prints the API key it uses, masked ("Logged in using an API key - sk-…");
+ * nothing of the text but the mode leaves this function.
+ */
+export function parseCodexLoginStatus(output: string): CodexAuthState {
+  if (/Not logged in/i.test(output)) return { logged_in: false, mode: "none" };
+  if (/Logged in using ChatGPT/i.test(output)) return { logged_in: true, mode: "chatgpt" };
+  if (/Logged in using an API key/i.test(output)) return { logged_in: true, mode: "api_key" };
+  if (/Logged in using/i.test(output)) return { logged_in: true, mode: "unknown" };
+  return { logged_in: false, mode: "unknown", error: "unparseable" };
+}
+
+/** The Codex binary the SDK runs (its vendored platform package), if found. */
+export function vendoredCodexBinary(): string | undefined {
+  try {
+    // The SDK's package.json is not exported; find it on the lookup paths.
+    const req = createRequire(import.meta.url);
+    const sdkPkg = (req.resolve.paths("@openai/codex-sdk") ?? [])
+      .map((dir) => path.join(dir, "@openai", "codex-sdk", "package.json"))
+      .find((file) => existsSync(file));
+    if (!sdkPkg) return undefined;
+    const codexPkg = createRequire(realpathSync(sdkPkg)).resolve("@openai/codex/package.json");
+    const triple = ({
+      "darwin-arm64": "aarch64-apple-darwin", "darwin-x64": "x86_64-apple-darwin",
+      "linux-arm64": "aarch64-unknown-linux-musl", "linux-x64": "x86_64-unknown-linux-musl",
+    } as Record<string, string>)[`${process.platform}-${process.arch}`];
+    if (!triple) return undefined;
+    const platformPkg = createRequire(codexPkg).resolve(
+      `@openai/codex-${process.platform}-${process.arch}/package.json`,
+    );
+    const bin = path.join(path.dirname(platformPkg), "vendor", triple, "bin", "codex");
+    return existsSync(bin) ? bin : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * The real probe: `codex login status` (OMA_CODEX_PATH, else the SDK's own
+ * binary, else `codex` on PATH) in `childEnv()`, the environment a bridged
+ * Codex run gets. Output is parsed in memory and never logged.
+ */
+export function cliCodexAuthProbe(opts: {
+  env?: Env;
+  childEnv: () => Promise<Record<string, string>> | Record<string, string>;
+  timeoutMs?: number;
+}): CodexAuthProbe {
+  const env = opts.env ?? process.env;
+  return async () => {
+    const childEnv = await opts.childEnv();
+    const bin = env.OMA_CODEX_PATH?.trim() || vendoredCodexBinary() || "codex";
+    return await new Promise<CodexAuthState>((resolve) => {
+      execFile(
+        bin,
+        ["login", "status"],
+        { env: childEnv, timeout: opts.timeoutMs ?? 10_000, maxBuffer: 64 * 1024, windowsHide: true },
+        (err, stdout, stderr) => {
+          const e = err as (NodeJS.ErrnoException & { killed?: boolean; signal?: string | null }) | null;
+          if (e?.code === "ENOENT") return resolve({ logged_in: false, mode: "unknown", error: "cli_not_found" });
+          if (e?.killed || e?.signal === "SIGTERM") return resolve({ logged_in: false, mode: "unknown", error: "cli_timeout" });
+          // Signed out exits non-zero and still says so; Codex writes it to stderr.
+          const text = `${String(stdout ?? "")}\n${String(stderr ?? "")}`.trim();
+          if (!text) return resolve({ logged_in: false, mode: "unknown", error: "cli_failed" });
+          resolve(parseCodexLoginStatus(text));
+        },
+      );
+    });
+  };
+}
+
+/** The environment of a bridged Codex run (G8): the sanitized CODEX_HOME,
+ *  prepared, linked to the auth cache. */
+export async function bridgedCodexProbeEnv(env: Env = process.env): Promise<Record<string, string>> {
+  const homes = codexHomes(env);
+  await prepareIsolatedCodexHome(homes.isolatedHome, homes.authHome, { hostAuth: homes.hostAuth });
+  return computerCodexEnv(env as NodeJS.ProcessEnv, homes.isolatedHome);
+}
+
 // ─── Status ─────────────────────────────────────────────────────────────
 
 export interface ClaudeEngineStatus extends ClaudeAuthState {
@@ -155,8 +324,23 @@ export interface ClaudeEngineStatus extends ClaudeAuthState {
   models: string[];
 }
 
+export interface CodexEngineStatus {
+  /** The operator switched the engine on (OMA_ENABLE_CODEX_SDK=1). */
+  enabled: boolean;
+  /** The caller's workspace has agents approved for it (OMA_CODEX_ALLOWED_AGENTS). */
+  allowed: boolean;
+  agents?: string[];
+  logged_in: boolean;
+  /** Same as `mode`, under the name the claude block uses. */
+  method: CodexAuthMode;
+  mode: CodexAuthMode;
+  error?: CodexAuthState["error"];
+  models: string[];
+}
+
 export interface EngineStatusBody {
   claude: ClaudeEngineStatus;
+  codex: CodexEngineStatus;
 }
 
 export const ENGINE_STATUS_TTL_MS = 30_000;
@@ -164,32 +348,82 @@ export const ENGINE_STATUS_TTL_MS = 30_000;
 export interface EngineStatusDeps {
   env?: Env;
   claudeProbe: ClaudeAuthProbe;
+  /** Default: `codex login status` in a bridged run's environment. */
+  codexProbe?: CodexAuthProbe;
+  /** Default: codexSdkModels(env). */
+  codexModels?: () => string[] | null;
   now?: () => number;
   ttlMs?: number;
+}
+
+/** One probe, cached for `ttl`, one run at a time. */
+function cachedProbe<T>(probe: () => Promise<T>, failed: T, now: () => number, ttl: number) {
+  let cached: { at: number; value: T } | null = null;
+  let inflight: Promise<T> | null = null;
+  return {
+    get(): Promise<T> {
+      if (cached && now() - cached.at < ttl) return Promise.resolve(cached.value);
+      if (!inflight) {
+        inflight = probe()
+          .catch(() => failed)
+          .then((value) => {
+            cached = { at: now(), value };
+            return value;
+          })
+          .finally(() => {
+            inflight = null;
+          });
+      }
+      return inflight;
+    },
+    clear() {
+      cached = null;
+    },
+  };
 }
 
 export function createEngineStatus(deps: EngineStatusDeps) {
   const env = deps.env ?? process.env;
   const now = deps.now ?? Date.now;
   const ttl = deps.ttlMs ?? ENGINE_STATUS_TTL_MS;
-  let cached: { at: number; value: ClaudeAuthState } | null = null;
-  let inflight: Promise<ClaudeAuthState> | null = null;
+  const claudeAuth = cachedProbe<ClaudeAuthState>(
+    () => deps.claudeProbe(),
+    { logged_in: false, method: "unknown", error: "cli_failed" },
+    now,
+    ttl,
+  );
+  const codexAuth = cachedProbe<CodexAuthState>(
+    () => (deps.codexProbe ?? cliCodexAuthProbe({ env, childEnv: () => bridgedCodexProbeEnv(env) }))(),
+    { logged_in: false, mode: "unknown", error: "cli_failed" },
+    now,
+    ttl,
+  );
 
-  async function claudeAuth(): Promise<ClaudeAuthState> {
-    if (cached && now() - cached.at < ttl) return cached.value;
-    if (!inflight) {
-      inflight = deps
-        .claudeProbe()
-        .catch((): ClaudeAuthState => ({ logged_in: false, method: "unknown", error: "cli_failed" }))
-        .then((value) => {
-          cached = { at: now(), value };
-          return value;
-        })
-        .finally(() => {
-          inflight = null;
-        });
+  async function codexStatus(tenantId: string | undefined): Promise<CodexEngineStatus> {
+    const enabled = env.OMA_ENABLE_CODEX_SDK === "1";
+    const approvals = codexSdkApprovals(env, tenantId);
+    const allowed = enabled && (approvals.all || approvals.agents.length > 0);
+    // Switched off, or nothing of this workspace may use it: no process is
+    // spawned and nothing of the operator's own Codex is read.
+    const auth: CodexAuthState = allowed ? await codexAuth.get() : { logged_in: false, mode: "none" };
+    let models: string[] = [];
+    if (allowed) {
+      try {
+        models = (deps.codexModels ?? (() => codexSdkModels(env)))() ?? [];
+      } catch {
+        models = [];
+      }
     }
-    return inflight;
+    return {
+      enabled,
+      allowed,
+      ...(enabled && !approvals.all && approvals.agents.length > 0 ? { agents: approvals.agents } : {}),
+      logged_in: auth.logged_in,
+      method: auth.mode,
+      mode: auth.mode,
+      ...(auth.error ? { error: auth.error } : {}),
+      models,
+    };
   }
 
   async function status(tenantId: string | undefined): Promise<EngineStatusBody> {
@@ -198,7 +432,10 @@ export function createEngineStatus(deps: EngineStatusDeps) {
     const allowed = enabled && (approvals.all || approvals.agents.length > 0);
     // Switched off, or this workspace may not use it: no process is spawned
     // and nothing about the operator's own account (plan, expiry) is shown.
-    const auth: ClaudeAuthState = allowed ? await claudeAuth() : { logged_in: false, method: "none" };
+    const [auth, codex] = await Promise.all([
+      allowed ? claudeAuth.get() : Promise.resolve<ClaudeAuthState>({ logged_in: false, method: "none" }),
+      codexStatus(tenantId),
+    ]);
     return {
       claude: {
         enabled,
@@ -207,6 +444,7 @@ export function createEngineStatus(deps: EngineStatusDeps) {
         ...auth,
         models: claudeSdkModels(env),
       },
+      codex,
     };
   }
 
@@ -217,24 +455,35 @@ export function createEngineStatus(deps: EngineStatusDeps) {
     return c.json(await status(c.var.tenant_id));
   });
 
-  return { status, app, /** test seam */ clearCache: () => { cached = null; } };
+  return {
+    status,
+    app,
+    /** test seam */
+    clearCache: () => {
+      claudeAuth.clear();
+      codexAuth.clear();
+    },
+  };
 }
 
 // ─── G3: subscription sessions need no API key ──────────────────────────
 
+/** The engines that drive their own model on a subscription. */
+export const SUBSCRIPTION_HARNESSES: ReadonlySet<string> = new Set(["claude-agent-sdk", "codex-sdk"]);
+
 /** True when the agent's (effective) harness bills a subscription and so
- *  must not resolve API model credentials (claude-agent-sdk). */
+ *  must not resolve API model credentials (claude-agent-sdk, codex-sdk). */
 export function runsWithoutApiKey(
   agent: { harness?: string } | null | undefined,
   env: Env = process.env,
 ): boolean {
-  return (agent?.harness ?? env.OMA_DEFAULT_HARNESS) === "claude-agent-sdk";
+  return SUBSCRIPTION_HARNESSES.has(agent?.harness ?? env.OMA_DEFAULT_HARNESS ?? "");
 }
 
 /**
  * The LanguageModel handed to an engine that drives its own model (the
- * session machine builds one for every harness). The claude-agent-sdk
- * harness never calls it; anything that does gets a clear error instead of
+ * session machine builds one for every harness). The SDK harnesses never
+ * call it; anything that does gets a clear error instead of
  * a silent API-credit call.
  */
 export function engineOwnedModel(harness: string): LanguageModel {

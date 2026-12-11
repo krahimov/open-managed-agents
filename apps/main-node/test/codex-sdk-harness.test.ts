@@ -62,6 +62,8 @@ function makeCtx(overrides: Record<string, unknown> = {}) {
 
 beforeEach(() => {
   process.env.SANDBOX_WORKDIR = mkdtempSync(path.join(tmpdir(), "codex-harness-test-"));
+  // Never the operator's own ~/.codex: a test sets its own CODEX_HOME when it needs one.
+  vi.stubEnv("CODEX_HOME", mkdtempSync(path.join(tmpdir(), "codex-host-home-")));
 });
 
 afterEach(() => vi.unstubAllEnvs());
