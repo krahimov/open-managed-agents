@@ -577,6 +577,11 @@ describe("claude-agent-sdk vendor session across restarts (G9)", () => {
       // Unknown: no record of what was given, or it is not in the log.
       expect(missedTurns([...base, ev("user.message", "wk"), ev("agent.message", "a2")], undefined, "m3")).toBe(false);
       expect(missedTurns([...base, ev("user.message", "wk"), ev("agent.message", "a2")], "gone", "m3")).toBe(false);
+      // A wakeup started before the current message was posted, then answered
+      // after it: logged M1, a1, W, M2, d1 — Claude never saw W's exchange.
+      expect(missedTurns([...base, ev("user.message", "wk"), ev("user.message", "m2"), ev("agent.message", "d1")], "m1", "m2")).toBe(true);
+      // M2 posted during Claude's own turn for M1 (answered by Claude): nothing missed.
+      expect(missedTurns([ev("user.message", "m1"), ev("user.message", "m2"), ev("agent.message", "a1")], "m1", "m2")).toBe(false);
     });
 
     it("consecutive Claude turns still resume, and a record without the field resumes as before", async () => {

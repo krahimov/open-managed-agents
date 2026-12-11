@@ -45,7 +45,7 @@ import {
   statSync,
   symlinkSync,
 } from "node:fs";
-import { dirname, isAbsolute, join, resolve } from "node:path";
+import { dirname, isAbsolute, join, posix, resolve, sep } from "node:path";
 import type { ProcessHandle, SandboxExecOptions, SandboxExecutor, SandboxFactory } from "../ports";
 import { getLogger } from "@open-managed-agents/observability";
 import { withSessionProxyContext } from "./outbound-proxy";
@@ -466,12 +466,23 @@ export class LocalSubprocessSandbox implements SandboxExecutor {
    * `.mnt/...` mirror so harness tools still land on the right files.
    */
   private resolvePath(p: string): string {
+    const full = resolve(this.resolvePathUnchecked(p));
+    // A sandbox path never leaves its root: `..` that climbs out of the
+    // session workdir (or a real /mnt mount) is refused, not followed onto
+    // the host (e.g. a tool's save_path of "/workspace/../../etc/x").
+    const inside = (root: string) => full === root || full.startsWith(root.endsWith(sep) ? root : root + sep);
+    const roots = [resolve(this.workdir), "/mnt/memory", "/mnt/session/outputs"];
+    if (!roots.some(inside)) throw new Error(`Path ${JSON.stringify(p)} is outside the sandbox.`);
+    return full;
+  }
+
+  private resolvePathUnchecked(p: string): string {
     let normalised = p;
     // Memory mount: /mnt/memory/<storeName>/<rest> → <workdir>/.mnt/memory/...
     if (normalised.startsWith("/mnt/memory/") || normalised === "/mnt/memory") {
       // When the real /mnt/memory symlink exists, prefer it — bash and
       // tools see the same path.
-      if (this.rootMountExists("/mnt/memory")) return normalised;
+      if (this.rootMountExists("/mnt/memory")) return posix.normalize(normalised);
       normalised = normalised === "/mnt/memory"
         ? ".mnt/memory"
         : ".mnt/memory/" + normalised.slice("/mnt/memory/".length);
@@ -479,7 +490,7 @@ export class LocalSubprocessSandbox implements SandboxExecutor {
       normalised.startsWith("/mnt/session/outputs/") ||
       normalised === "/mnt/session/outputs"
     ) {
-      if (this.rootMountExists("/mnt/session/outputs")) return normalised;
+      if (this.rootMountExists("/mnt/session/outputs")) return posix.normalize(normalised);
       normalised = normalised === "/mnt/session/outputs"
         ? ".mnt/session/outputs"
         : ".mnt/session/outputs/" + normalised.slice("/mnt/session/outputs/".length);

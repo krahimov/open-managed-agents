@@ -178,7 +178,10 @@ export function missedTurns(
   let unseenMessage = false;
   for (const e of events.slice(at + 1)) {
     if (e.type === "user.message") {
-      if ((e as { id?: unknown }).id === currentId) break;
+      // The current message is skipped, not a stop: turns run one at a
+      // time, so another engine's answer logged after it (a wakeup that
+      // started before it was posted) is still one Claude never saw.
+      if ((e as { id?: unknown }).id === currentId) continue;
       unseenMessage = true;
     } else if (unseenMessage && e.type.startsWith("agent.")) {
       return true;

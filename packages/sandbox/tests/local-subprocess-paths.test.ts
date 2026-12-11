@@ -172,6 +172,19 @@ describe.skipIf(hostHasRootMounts)("LocalSubprocessSandbox shell paths", () => {
     expect(await sb.readFile("/mnt/session/outputs/r/x")).toBe("copied");
   });
 
+  it("file tools refuse paths that climb out of the sandbox", async () => {
+    const sb = new LocalSubprocessSandbox({ workdir, logger: quiet });
+    await expect(sb.writeFile("/workspace/../escaped.txt", "x")).rejects.toThrow(/outside the sandbox/);
+    await expect(sb.writeFileBytes("/workspace/../../escaped.png", new Uint8Array([1]))).rejects.toThrow(/outside the sandbox/);
+    await expect(sb.writeFile("/mnt/session/outputs/../../../../escaped.txt", "x")).rejects.toThrow(/outside the sandbox/);
+    await expect(sb.readFile("../../etc/passwd")).rejects.toThrow(/outside the sandbox/);
+    expect(existsSync(join(dir, "escaped.txt"))).toBe(false);
+    expect(existsSync(join(dir, "escaped.png"))).toBe(false);
+    // `..` that stays inside is fine.
+    await sb.writeFile("/workspace/a/../b.txt", "ok");
+    expect(await sb.readFile("/workspace/b.txt")).toBe("ok");
+  });
+
   it("/workspace is the session workdir, same as the file tools", async () => {
     const sb = new LocalSubprocessSandbox({ workdir, logger: quiet });
     await sb.writeFile("/workspace/notes.txt", "from-write-tool");
