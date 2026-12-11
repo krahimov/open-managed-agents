@@ -46,6 +46,8 @@ export type {
   SessionRoutesDeps,
   SessionLifecycleHooks,
   OutputsAdapter,
+  SessionEventIdempotencyStore,
+  SessionEventIdempotencyBegin,
 } from "./sessions";
 
 export { buildMemoryRoutes } from "./memory";

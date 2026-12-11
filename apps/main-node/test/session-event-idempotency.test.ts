@@ -1,0 +1,215 @@
+// POST /v1/sessions/:id/events with an optional `Idempotency-Key` header.
+//
+// A repeat of the same key for the same session within 24 h returns the
+// original response (with `Idempotent-Replayed: true`) and appends nothing,
+// so no second turn runs. The record is in the database (SQLite here, and
+// Postgres when PG_TEST_URL is set), not in memory. Without the header the
+// route behaves exactly as before.
+
+import { describe, it, expect, beforeAll, afterAll } from "vitest";
+import Database from "better-sqlite3";
+import { Hono } from "hono";
+import { buildSessionRoutes } from "@open-managed-agents/http-routes";
+import { createInMemorySessionService } from "@open-managed-agents/sessions-store/test-fakes";
+import { BetterSqlite3SqlClient } from "@open-managed-agents/sql-client/adapters/better-sqlite3";
+import { createPostgresSqlClient, type SqlClient } from "@open-managed-agents/sql-client";
+import {
+  IDEMPOTENCY_WINDOW_MS,
+  NodeSessionEventIdempotency,
+} from "../src/lib/session-event-idempotency.js";
+
+const TENANT = "default";
+const msg = (text: string, extra: object = {}) => ({ events: [{ type: "user.message", content: [{ type: "text", text }], ...extra }] });
+
+async function makeApp(o: {
+  store?: NodeSessionEventIdempotency;
+  append?: (sessionId: string, ev: unknown) => Promise<{ status: number; body: string }>;
+} = {}) {
+  const { service: sessions } = createInMemorySessionService();
+  const appended: Array<{ sessionId: string; ev: any }> = [];
+  const router = {
+    appendEvent: async (sessionId: string, ev: unknown) => {
+      const r = o.append ? await o.append(sessionId, ev) : { status: 202, body: '{"accepted":true}' };
+      if (r.status < 400) appended.push({ sessionId, ev });
+      return r;
+    },
+  };
+  const app = new Hono<{ Variables: { tenant_id: string } }>();
+  app.use("*", async (c, next) => {
+    c.set("tenant_id", TENANT);
+    await next();
+  });
+  app.route(
+    "/v1/sessions",
+    buildSessionRoutes({
+      services: { sessions } as never,
+      router: router as never,
+      ...(o.store ? { idempotency: o.store } : {}),
+    }),
+  );
+  const s1 = (await sessions.create({ tenantId: TENANT, agentId: "agent_1", environmentId: "env_1" })).session.id;
+  const s2 = (await sessions.create({ tenantId: TENANT, agentId: "agent_1", environmentId: "env_1" })).session.id;
+  const post = (sessionId: string, body: unknown, key?: string) =>
+    app.request(`/v1/sessions/${sessionId}/events`, {
+      method: "POST",
+      headers: { "content-type": "application/json", ...(key !== undefined ? { "Idempotency-Key": key } : {}) },
+      body: JSON.stringify(body),
+    });
+  return { app, post, appended, s1, s2 };
+}
+
+async function sqliteStore(now?: () => number, db = new Database(":memory:")) {
+  const store = new NodeSessionEventIdempotency({ sql: new BetterSqlite3SqlClient(db), dialect: "sqlite", now });
+  await store.ensureSchema();
+  return { store, db };
+}
+
+describe("POST /v1/sessions/:id/events — Idempotency-Key", () => {
+  it("without the header nothing changes: every post appends", async () => {
+    const { store } = await sqliteStore();
+    const { post, appended, s1 } = await makeApp({ store });
+    expect((await post(s1, msg("hi"))).status).toBe(202);
+    expect((await post(s1, msg("hi"))).status).toBe(202);
+    expect(appended).toHaveLength(2);
+  });
+
+  it("a repeat key returns the original response and appends nothing (no second turn)", async () => {
+    const { store } = await sqliteStore();
+    const { post, appended, s1 } = await makeApp({ store });
+    const first = await post(s1, msg("hi"), "key-1");
+    expect(first.status).toBe(202);
+    expect(first.headers.get("idempotent-replayed")).toBeNull();
+    const again = await post(s1, msg("hi"), "key-1");
+    expect(again.status).toBe(202);
+    expect(again.headers.get("idempotent-replayed")).toBe("true");
+    expect(await again.text()).toBe(await first.text());
+    expect(appended).toHaveLength(1);
+  });
+
+  it("the same key with a different body is refused with 422 and appends nothing", async () => {
+    const { store } = await sqliteStore();
+    const { post, appended, s1 } = await makeApp({ store });
+    await post(s1, msg("hi"), "key-1");
+    const other = await post(s1, msg("something else"), "key-1");
+    expect(other.status).toBe(422);
+    expect(appended).toHaveLength(1);
+  });
+
+  it("keys are per session", async () => {
+    const { store } = await sqliteStore();
+    const { post, appended, s1, s2 } = await makeApp({ store });
+    await post(s1, msg("hi"), "key-1");
+    await post(s2, msg("hi"), "key-1");
+    expect(appended.map((a) => a.sessionId)).toEqual([s1, s2]);
+  });
+
+  it("the window is 24 hours: after it, the key is new again", async () => {
+    let t = 1_000_000;
+    const { store } = await sqliteStore(() => t);
+    const { post, appended, s1 } = await makeApp({ store });
+    await post(s1, msg("hi"), "key-1");
+    t += IDEMPOTENCY_WINDOW_MS - 1;
+    expect((await post(s1, msg("hi"), "key-1")).headers.get("idempotent-replayed")).toBe("true");
+    expect(appended).toHaveLength(1);
+    t += 2;
+    const late = await post(s1, msg("hi"), "key-1");
+    expect(late.status).toBe(202);
+    expect(late.headers.get("idempotent-replayed")).toBeNull();
+    expect(appended).toHaveLength(2);
+    expect(IDEMPOTENCY_WINDOW_MS).toBe(24 * 60 * 60 * 1000);
+  });
+
+  it("is persisted: a fresh store on the same database (a restart, another replica) replays", async () => {
+    const db = new Database(":memory:");
+    const a = await sqliteStore(undefined, db);
+    const { post, s1 } = await makeApp({ store: a.store });
+    await post(s1, msg("hi"), "key-1");
+    const b = await sqliteStore(undefined, db);
+    const replay = await b.store.begin({ tenantId: TENANT, sessionId: s1, key: "key-1", fingerprint: await fingerprintOf(msg("hi")) });
+    expect(replay).toEqual({ state: "replay", status: 202, body: "", contentType: null });
+  });
+
+  it("a request that appended nothing (refused downstream) does not hold the key", async () => {
+    const { store } = await sqliteStore();
+    let fail = true;
+    const { post, appended, s1 } = await makeApp({
+      store,
+      append: async () => (fail ? { status: 503, body: '{"error":"busy"}' } : { status: 202, body: "{}" }),
+    });
+    expect((await post(s1, msg("hi"), "key-1")).status).toBe(503);
+    fail = false;
+    const retry = await post(s1, msg("hi"), "key-1");
+    expect(retry.status).toBe(202);
+    expect(retry.headers.get("idempotent-replayed")).toBeNull();
+    expect(appended).toHaveLength(1);
+  });
+
+  it("a repeat while the first is still being processed gets 409, and appends nothing", async () => {
+    const { store } = await sqliteStore();
+    let release!: () => void;
+    const gate = new Promise<void>((r) => (release = r));
+    const { post, appended, s1 } = await makeApp({
+      store,
+      append: async () => (await gate, { status: 202, body: "{}" }),
+    });
+    const first = post(s1, msg("hi"), "key-1");
+    await new Promise((r) => setTimeout(r, 20));
+    const second = await post(s1, msg("hi"), "key-1").finally(() => release());
+    expect(second.status).toBe(409);
+    expect((await first).status).toBe(202);
+    expect(appended).toHaveLength(1);
+  });
+
+  it("an empty or oversized key is a 400", async () => {
+    const { store } = await sqliteStore();
+    const { post, appended, s1 } = await makeApp({ store });
+    expect((await post(s1, msg("hi"), "")).status).toBe(400);
+    expect((await post(s1, msg("hi"), "k".repeat(256))).status).toBe(400);
+    expect(appended).toHaveLength(0);
+  });
+
+  it("a runtime with no idempotency store ignores the header (unchanged)", async () => {
+    const { post, appended, s1 } = await makeApp();
+    await post(s1, msg("hi"), "key-1");
+    await post(s1, msg("hi"), "key-1");
+    expect(appended).toHaveLength(2);
+  });
+});
+
+async function fingerprintOf(body: unknown): Promise<string> {
+  const bytes = new TextEncoder().encode(JSON.stringify(body));
+  const digest = await crypto.subtle.digest("SHA-256", bytes);
+  return Array.from(new Uint8Array(digest)).map((b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+// The store on Postgres (prod). Skipped unless PG_TEST_URL is set.
+const PG_URL = process.env.PG_TEST_URL ?? "";
+const pgEnabled = PG_URL.startsWith("postgres://") || PG_URL.startsWith("postgresql://");
+(pgEnabled ? describe : describe.skip)("NodeSessionEventIdempotency on Postgres", () => {
+  let sql: SqlClient;
+  const sid = `sess_idem_${Date.now()}`;
+  beforeAll(async () => {
+    sql = await createPostgresSqlClient(PG_URL);
+  });
+  afterAll(async () => {
+    if (!sql) return;
+    await sql.prepare(`DELETE FROM session_event_idempotency WHERE session_id = ?`).bind(sid).run();
+  });
+
+  it("begin / finish / replay / mismatch / expiry, repeatably", async () => {
+    let t = Date.now();
+    const store = new NodeSessionEventIdempotency({ sql, dialect: "postgres", now: () => t });
+    await store.ensureSchema();
+    await store.ensureSchema();
+    const k = { tenantId: TENANT, sessionId: sid, key: "pg-key" };
+    expect(await store.begin({ ...k, fingerprint: "f1" })).toEqual({ state: "new" });
+    expect(await store.begin({ ...k, fingerprint: "f1" })).toEqual({ state: "in_progress" });
+    await store.finish({ ...k, status: 202, body: "", contentType: null });
+    expect(await store.begin({ ...k, fingerprint: "f1" })).toEqual({ state: "replay", status: 202, body: "", contentType: null });
+    expect(await store.begin({ ...k, fingerprint: "f2" })).toEqual({ state: "mismatch" });
+    t += IDEMPOTENCY_WINDOW_MS + 1;
+    expect(await store.begin({ ...k, fingerprint: "f1" })).toEqual({ state: "new" });
+    await store.release(k);
+    expect(await store.begin({ ...k, fingerprint: "f1" })).toEqual({ state: "new" });
+  });
+});

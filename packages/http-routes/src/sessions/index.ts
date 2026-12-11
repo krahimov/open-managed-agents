@@ -168,6 +168,41 @@ export interface SessionLifecycleHooks {
   }) => Promise<unknown>;
 }
 
+/** What an `Idempotency-Key` claim found (see SessionEventIdempotencyStore). */
+export type SessionEventIdempotencyBegin =
+  | { state: "new" }
+  | { state: "replay"; status: number; body: string; contentType: string | null }
+  | { state: "in_progress" }
+  | { state: "mismatch" };
+
+/**
+ * Persisted record of `Idempotency-Key` on POST /v1/sessions/:id/events,
+ * per (tenant, session, key), for the store's window (Node: 24 h).
+ * `begin` claims the key (or reports what an earlier request left);
+ * `finish` stores the response the claiming request returned; `release`
+ * frees a claim whose request appended nothing.
+ */
+export interface SessionEventIdempotencyStore {
+  begin(input: { tenantId: string; sessionId: string; key: string; fingerprint: string }): Promise<SessionEventIdempotencyBegin>;
+  finish(input: {
+    tenantId: string;
+    sessionId: string;
+    key: string;
+    status: number;
+    body: string;
+    contentType: string | null;
+  }): Promise<void>;
+  release(input: { tenantId: string; sessionId: string; key: string }): Promise<void>;
+}
+
+/** An Idempotency-Key: 1–255 printable ASCII characters. */
+const IDEMPOTENCY_KEY = /^[\x20-\x7E]{1,255}$/;
+
+async function sha256Hex(text: string): Promise<string> {
+  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(text));
+  return Array.from(new Uint8Array(digest)).map((b) => b.toString(16).padStart(2, "0")).join("");
+}
+
 export interface SessionRoutesDeps {
   services: RouteServicesArg;
   /** Per-request SessionRouter — CF resolves per-tenant; Node returns
@@ -211,6 +246,14 @@ export interface SessionRoutesDeps {
     /** The session's metadata as it will be stored. */
     metadata: Record<string, unknown>;
   }) => Promise<string | null>;
+  /**
+   * Optional `Idempotency-Key` support on POST /:id/events. Absent: the
+   * header is ignored (no runtime change). Present: a repeat of a key for
+   * the same session returns the first response (`Idempotent-Replayed:
+   * true`) and appends nothing; a different body under it is a 422; a
+   * repeat while the first is still running is a 409.
+   */
+  idempotency?: SessionEventIdempotencyStore;
 }
 
 function resolveRouter(
@@ -1047,39 +1090,103 @@ export function buildSessionRoutes(deps: SessionRoutesDeps) {
       }
     }
 
-    for (const ev of body.events) {
-      let outgoing: SessionEvent = ev;
-      if (
-        (ev.type === "user.message" || ev.type === "user.custom_tool_result") &&
-        deps.lifecycle?.resolveFileIds
-      ) {
-        const e = ev as { content?: ContentBlock[] };
-        if (Array.isArray(e.content)) {
-          try {
-            const { blocks, mountFileIds } = await deps.lifecycle.resolveFileIds({
-              tenantId: t,
-              blocks: e.content,
-            });
-            outgoing = {
-              ...ev,
-              content: blocks,
-              ...(mountFileIds.length > 0 ? { _mount_file_ids: mountFileIds } : {}),
-            } as SessionEvent;
-          } catch (err) {
-            const msg = err instanceof Error ? err.message : String(err);
-            return c.json({ error: `file_id resolution failed: ${msg}` }, 400);
-          }
-        }
+    // Optional Idempotency-Key (only where the runtime keeps a record).
+    const rawKey = deps.idempotency ? c.req.header("idempotency-key") : undefined;
+    let claim: { tenantId: string; sessionId: string; key: string } | null = null;
+    if (rawKey !== undefined && deps.idempotency) {
+      const key = rawKey.trim();
+      if (!IDEMPOTENCY_KEY.test(key)) {
+        return c.json({ error: "Idempotency-Key must be 1-255 printable ASCII characters" }, 400);
       }
-      const result = await router.appendEvent(id, outgoing);
-      if (result.status >= 400) {
-        return new Response(result.body, {
-          status: result.status,
-          headers: { "content-type": "application/json" },
+      const fingerprint = await sha256Hex(await c.req.text());
+      const found = await deps.idempotency.begin({ tenantId: t, sessionId: id, key, fingerprint });
+      if (found.state === "replay") {
+        return new Response(found.body === "" ? null : found.body, {
+          status: found.status,
+          headers: {
+            ...(found.contentType ? { "content-type": found.contentType } : {}),
+            "idempotent-replayed": "true",
+          },
         });
       }
+      if (found.state === "mismatch") {
+        return c.json({ error: "This Idempotency-Key was already used with a different request body" }, 422);
+      }
+      if (found.state === "in_progress") {
+        return c.json({ error: "A request with this Idempotency-Key is still being processed" }, 409);
+      }
+      claim = { tenantId: t, sessionId: id, key };
     }
-    return c.body(null, 202);
+    const store = deps.idempotency;
+    /** The response, recorded against the key when anything was appended
+     *  (a repeat must not append again); otherwise the key is freed. */
+    let appended = 0;
+    const settle = async (res: Response): Promise<Response> => {
+      if (!claim || !store) return res;
+      if (appended === 0) {
+        await store.release(claim);
+        return res;
+      }
+      const text = res.body ? await res.clone().text() : "";
+      await store.finish({ ...claim, status: res.status, body: text, contentType: res.headers.get("content-type") });
+      return res;
+    };
+
+    try {
+      return await settle(await appendUserEvents());
+    } catch (err) {
+      if (claim && store) {
+        if (appended === 0) await store.release(claim).catch(() => undefined);
+        else {
+          await store
+            .finish({
+              ...claim,
+              status: 500,
+              body: JSON.stringify({ error: "The events were only partly accepted" }),
+              contentType: "application/json",
+            })
+            .catch(() => undefined);
+        }
+      }
+      throw err;
+    }
+
+    async function appendUserEvents(): Promise<Response> {
+      for (const ev of body.events) {
+        let outgoing: SessionEvent = ev;
+        if (
+          (ev.type === "user.message" || ev.type === "user.custom_tool_result") &&
+          deps.lifecycle?.resolveFileIds
+        ) {
+          const e = ev as { content?: ContentBlock[] };
+          if (Array.isArray(e.content)) {
+            try {
+              const { blocks, mountFileIds } = await deps.lifecycle.resolveFileIds({
+                tenantId: t,
+                blocks: e.content,
+              });
+              outgoing = {
+                ...ev,
+                content: blocks,
+                ...(mountFileIds.length > 0 ? { _mount_file_ids: mountFileIds } : {}),
+              } as SessionEvent;
+            } catch (err) {
+              const msg = err instanceof Error ? err.message : String(err);
+              return c.json({ error: `file_id resolution failed: ${msg}` }, 400);
+            }
+          }
+        }
+        const result = await router.appendEvent(id, outgoing);
+        if (result.status >= 400) {
+          return new Response(result.body, {
+            status: result.status,
+            headers: { "content-type": "application/json" },
+          });
+        }
+        appended++;
+      }
+      return c.body(null, 202);
+    }
   });
 
   // ── Messages convenience (one-shot user.message + stream) ─────────────

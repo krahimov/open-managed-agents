@@ -242,6 +242,7 @@ import { PgEventStreamHub } from "./lib/pg-event-stream-hub";
 import { NodeHarnessRuntime } from "./lib/node-harness-runtime";
 import { NodeSessionWakeups } from "./lib/node-session-wakeups";
 import { NodeUsageTracker } from "./lib/node-usage-tracker";
+import { NodeSessionEventIdempotency } from "./lib/session-event-idempotency";
 import { buildWorkspaceAccessRoutes } from "./lib/workspace-access-routes";
 import { engineCapabilities, serverFeaturesBody } from "./lib/server-features";
 import {
@@ -1620,6 +1621,13 @@ await sessionWakeups.ensureSchema();
 // starts on the day this ships.
 const usageTracker = new NodeUsageTracker({ sql, dialect });
 await usageTracker.ensureSchema();
+
+// Optional `Idempotency-Key` on POST /v1/sessions/:id/events: a repeat key
+// for the same session within 24 h replays the first response and appends
+// nothing. Unused (no rows) unless a client sends the header. DDL owned by
+// ensureSchema, like the session tables above.
+const sessionEventIdempotency = new NodeSessionEventIdempotency({ sql, dialect });
+await sessionEventIdempotency.ensureSchema();
 
 await sessionRegistry.bootstrap();
 void sessionWorkQueue.sweep().catch((err) => {
@@ -3045,6 +3053,7 @@ async function repairComposioRoutersBeforeSession(tenantId: string, vaultIds: st
 const sessionRoutesApp = buildSessionRoutes({
   services,
   router: sessionRouter,
+  idempotency: sessionEventIdempotency,
   // G6: `metadata.harness` / `model` per session (lib/session-model-override.ts).
   checkSessionEngineOverride: async (input) => checkSessionEngineOverride(input),
   outputs: agentComputerOutputsAdapter({
