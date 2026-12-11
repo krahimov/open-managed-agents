@@ -117,6 +117,7 @@ import {
   describeSetupAccessStatus,
 } from "./lib/setup-harness.js";
 import { refreshSessionsAfterGraft } from "./lib/session-graft-refresh.js";
+import { scopeAgentComposio, normalizeToolkitList, type ComposioScopeDeps } from "./lib/composio-agent-scope.js";
 import { ALL_TOOLS, buildTools, getEnabledTools } from "@open-managed-agents/agent/harness/tools";
 import { resolveModel, type ApiCompat } from "@open-managed-agents/agent/harness/provider";
 import { composeSystemPrompt } from "@open-managed-agents/agent/harness/platform-guidance";
@@ -2005,9 +2006,8 @@ const composioGraftRoutes = new Hono<{ Variables: { tenant_id: string; user_id?:
 composioGraftRoutes.post("/:id/composio/graft", async (c) => {
   const tenantId = c.var.tenant_id;
   const sessionId = c.req.param("id");
-  const body = await c.req
-    .json<{ toolkit?: string; vault_id?: string }>()
-    .catch(() => ({}) as { toolkit?: string; vault_id?: string });
+  type GraftBody = { toolkit?: string; vault_id?: string; router_vault_id?: string; toolkits?: unknown };
+  const body = await c.req.json<GraftBody>().catch(() => ({}) as GraftBody);
   // Composio slugs are bare alphanumerics ("google-drive" → googledrive).
   const toolkit = (body.toolkit ?? "").trim().toLowerCase().replace(/[-_.\s]+/g, "");
   const vaultId = (body.vault_id ?? "").trim();
@@ -2018,6 +2018,25 @@ composioGraftRoutes.post("/:id/composio/graft", async (c) => {
   if (!session?.agent_id) return c.json({ error: "Session has no agent" }, 404);
   const agent = await agentsService.get({ tenantId, agentId: session.agent_id });
   if (!agent) return c.json({ error: "Agent not found" }, 404);
+
+  // Scoped mode (router_vault_id): the agent gets its OWN router for exactly
+  // `toolkits` (+ the granted one) instead of the shared vault's router.
+  const routerVaultId = typeof body.router_vault_id === "string" ? body.router_vault_id.trim() : "";
+  if (routerVaultId) {
+    const priorMeta = (agent.metadata as Record<string, unknown> | null) ?? {};
+    const current = priorMeta.composio_router_vault_id === routerVaultId ? priorMeta.composio_toolkits : [];
+    const scoped = await scopeAgentComposio(composioScopeDeps, {
+      tenantId,
+      agentId: agent.id,
+      sessionId,
+      sourceVaultId: vaultId,
+      routerVaultId,
+      toolkits: Array.isArray(body.toolkits) ? normalizeToolkitList(body.toolkits) : normalizeToolkitList(current),
+      grantedToolkit: toolkit,
+    });
+    if (!scoped.ok) return c.json({ error: scoped.error }, scoped.status);
+    return c.json(scoped);
+  }
 
   const metadata = { ...((agent.metadata as Record<string, unknown> | null) ?? {}) };
   const priorToolkits = Array.isArray(metadata.composio_toolkits)
@@ -2224,6 +2243,46 @@ composioGraftRoutes.post("/:id/access/attach", async (c) => {
 });
 
 v1.route("/sessions", composioGraftRoutes);
+
+// Per-agent Composio scope (see lib/composio-agent-scope.ts).
+const composioScopeDeps: ComposioScopeDeps = {
+  agents: agentsService as never,
+  sessions: sessionsService as never,
+  credentials: credentialService as never,
+  withVaultLock: (tenantId, vaultId, fn) => composioRouterRefresher.withVaultLock(tenantId, vaultId, fn),
+  markReplaced: (tenantId, credentialId) => composioRouterRefresher.markReplaced(tenantId, credentialId),
+  composioKey: (tenantId) => composioKeyForTenant(tenantId),
+  // A getter: COMPOSIO_TOOL_ROUTER_URL is declared further down (TDZ at load).
+  get routerServer() {
+    return { name: "composio", type: "url" as const, url: COMPOSIO_TOOL_ROUTER_URL };
+  },
+  isComposioServer: (s) => typeof s?.url === "string" && s.url.includes("composio.dev/tool_router"),
+  onSessionError: (sid, err) =>
+    logger.warn({ err, op: "composio.scope_session_refresh_failed", session_id: sid }, "scope: session snapshot refresh failed"),
+};
+
+// POST /v1/agents/:id/composio/scope { vault_id, router_vault_id, toolkits }
+// — set EXACTLY which Composio toolkits the agent can use, through its own
+// router in `router_vault_id` (one of its vaults); accounts come from
+// `vault_id`'s Composio user, and that shared vault is unlinked from the
+// agent and its open sessions. `toolkits: []` removes Composio. No grant
+// check (no new OAuth): used to migrate agents grafted onto a shared router
+// and to remove apps.
+v1.post("/agents/:id/composio/scope", async (c) => {
+  const tenantId = c.var.tenant_id;
+  type ScopeBody = { vault_id?: unknown; router_vault_id?: unknown; toolkits?: unknown };
+  const body = await c.req.json<ScopeBody>().catch(() => ({}) as ScopeBody);
+  if (!Array.isArray(body.toolkits)) return c.json({ error: "toolkits (array) is required" }, 400);
+  const result = await scopeAgentComposio(composioScopeDeps, {
+    tenantId,
+    agentId: c.req.param("id"),
+    sourceVaultId: typeof body.vault_id === "string" ? body.vault_id.trim() : "",
+    routerVaultId: typeof body.router_vault_id === "string" ? body.router_vault_id.trim() : "",
+    toolkits: normalizeToolkitList(body.toolkits),
+  });
+  if (!result.ok) return c.json({ error: result.error }, result.status);
+  return c.json(result);
+});
 
 // GET /v1/agents/:id/evidence/approvals — grant version lineage with
 // per-version rule diffs (who approved which change, when).

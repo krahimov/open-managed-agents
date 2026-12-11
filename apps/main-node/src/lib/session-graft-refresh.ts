@@ -83,21 +83,15 @@ export interface GraftSessionsPort {
 /** Page size while walking the agent's open sessions (the list API max). */
 export const GRAFT_REFRESH_PAGE_SIZE = 200;
 
-/**
- * Merge the graft into the requesting session and EVERY other open session
- * of the agent (all pages, terminated ones filtered in the query). Each
- * session is merged against its current row with compare-and-swap, so two
- * grafts racing (different vaults / toolkits) both land. Returns the ids
- * actually changed. A failure on one session never stops the others (the
- * agent row already carries the graft).
- */
-export async function refreshSessionsAfterGraft(
+/** The ids of the agent's open sessions (all pages), plus `sessionId`.
+ *  A listing failure is reported and the ids read so far are returned. */
+async function openSessionIds(
   sessions: GraftSessionsPort,
-  input: { tenantId: string; agentId: string; sessionId: string } & GraftWiring,
+  input: { tenantId: string; agentId: string; sessionId?: string },
   onError?: (sessionId: string, err: unknown) => void,
-): Promise<string[]> {
+): Promise<Set<string>> {
   const { tenantId, agentId, sessionId } = input;
-  const ids = new Set<string>([sessionId]);
+  const ids = new Set<string>(sessionId ? [sessionId] : []);
   try {
     const seenCursors = new Set<string>();
     let cursor: string | undefined;
@@ -120,10 +114,48 @@ export async function refreshSessionsAfterGraft(
     } while (cursor !== undefined);
   } catch (err) {
     // Still refresh the requesting session (and whatever pages were read).
-    onError?.(sessionId, err);
+    onError?.(sessionId ?? agentId, err);
   }
+  return ids;
+}
 
-  const merge = (row: GraftSessionRow) => {
+type SessionMerge = (row: GraftSessionRow) => { agentSnapshot?: AgentConfig; vaultIds?: string[] } | null;
+
+async function applyToSessions(
+  sessions: GraftSessionsPort,
+  tenantId: string,
+  ids: Iterable<string>,
+  merge: SessionMerge,
+  onError?: (sessionId: string, err: unknown) => void,
+): Promise<string[]> {
+  const changed: string[] = [];
+  for (const id of ids) {
+    try {
+      const result = await sessions.mergeOpenConfig({ tenantId, sessionId: id, merge });
+      if (result.outcome === "updated") changed.push(id);
+    } catch (err) {
+      onError?.(id, err);
+    }
+  }
+  return changed;
+}
+
+/**
+ * Merge the graft into the requesting session and EVERY other open session
+ * of the agent (all pages, terminated ones filtered in the query). Each
+ * session is merged against its current row with compare-and-swap, so two
+ * grafts racing (different vaults / toolkits) both land. Returns the ids
+ * actually changed. A failure on one session never stops the others (the
+ * agent row already carries the graft).
+ */
+export async function refreshSessionsAfterGraft(
+  sessions: GraftSessionsPort,
+  input: { tenantId: string; agentId: string; sessionId: string } & GraftWiring,
+  onError?: (sessionId: string, err: unknown) => void,
+): Promise<string[]> {
+  const { tenantId, agentId } = input;
+  const ids = await openSessionIds(sessions, input, onError);
+  const merge: SessionMerge = (row) => {
     if (row.agent_id !== agentId) return null;
     // A snapshot of another agent (never expected) is left alone.
     if (row.agent_snapshot?.id && row.agent_snapshot.id !== agentId) return null;
@@ -136,15 +168,92 @@ export async function refreshSessionsAfterGraft(
       ...(addVault ? { vaultIds: [...vaults, input.vaultId] } : {}),
     };
   };
+  return applyToSessions(sessions, tenantId, ids, merge, onError);
+}
 
-  const changed: string[] = [];
-  for (const id of ids) {
-    try {
-      const result = await sessions.mergeOpenConfig({ tenantId, sessionId: id, merge });
-      if (result.outcome === "updated") changed.push(id);
-    } catch (err) {
-      onError?.(id, err);
-    }
+// ─── Per-agent scope (Aurra: a bot gets exactly the apps added to it) ─────
+
+export interface ScopeWiring {
+  /** The tool-router server to declare (the generic sentinel URL). */
+  server: McpServer;
+  isComposioServer: (server: McpServer) => boolean;
+  /** The agent's own vault holding its scoped router. */
+  routerVaultId: string;
+  /** Vaults that must NOT reach the agent's Composio anymore (the shared
+   *  Connected Apps vault whose router spans every app of the tenant). */
+  dropVaultIds: string[];
+  /** EXACTLY the agent's toolkits; empty removes Composio altogether. */
+  toolkits: string[];
+}
+
+function sameJson(a: unknown, b: unknown): boolean {
+  return JSON.stringify(a) === JSON.stringify(b);
+}
+
+/** Server list and metadata with the scope REPLACING whatever Composio wiring
+ *  was there (unlike a graft, which only adds): one router server (the
+ *  name of the first existing one, so toolsets/policies keyed by it still
+ *  apply), the router vault in, the dropped vaults out, the exact toolkits. */
+export function scopeAgentConfig<T extends Pick<AgentConfig, "mcp_servers" | "metadata">>(config: T, wiring: ScopeWiring): T {
+  const existing = config.mcp_servers ?? [];
+  const firstComposio = existing.find((s) => wiring.isComposioServer(s));
+  const servers = existing.filter((s) => !wiring.isComposioServer(s));
+  if (wiring.toolkits.length > 0) {
+    servers.push({ ...wiring.server, name: firstComposio?.name ?? wiring.server.name });
   }
-  return changed;
+  const metadata = { ...((config.metadata as Record<string, unknown> | null | undefined) ?? {}) };
+  const drop = new Set(wiring.dropVaultIds);
+  const vaults = strings(metadata.default_vault_ids).filter((v) => !drop.has(v));
+  if (!vaults.includes(wiring.routerVaultId)) vaults.push(wiring.routerVaultId);
+  metadata.default_vault_ids = vaults;
+  if (wiring.toolkits.length > 0) metadata.composio_toolkits = [...wiring.toolkits];
+  else delete metadata.composio_toolkits;
+  metadata.composio_router_vault_id = wiring.routerVaultId;
+  return { ...config, mcp_servers: servers, metadata };
+}
+
+/** The snapshot with the scope applied, or null when it already matches. */
+export function scopeAgentSnapshot(snapshot: AgentConfig, wiring: ScopeWiring): AgentConfig | null {
+  const next = scopeAgentConfig(snapshot, wiring);
+  if (sameJson(next.mcp_servers ?? [], snapshot.mcp_servers ?? []) && sameJson(next.metadata, snapshot.metadata ?? {})) {
+    return null;
+  }
+  return next;
+}
+
+/** A session's vault list under the scope (dropped vaults out, router vault
+ *  in), or null when unchanged. */
+export function scopeSessionVaults(vaultIds: string[] | null, wiring: ScopeWiring): string[] | null {
+  const current = vaultIds ?? [];
+  const drop = new Set(wiring.dropVaultIds);
+  const next = current.filter((v) => !drop.has(v));
+  if (!next.includes(wiring.routerVaultId)) next.push(wiring.routerVaultId);
+  return sameJson(next, current) ? null : next;
+}
+
+/**
+ * Apply a per-agent scope to the agent's OPEN sessions (and `sessionId`):
+ * their snapshots get exactly the scoped Composio wiring and their vault
+ * lists lose the shared vault — otherwise a chat opened before the scope
+ * kept the tenant-wide router (every app of the tenant) until it ended.
+ */
+export async function refreshSessionsAfterScope(
+  sessions: GraftSessionsPort,
+  input: { tenantId: string; agentId: string; sessionId?: string } & ScopeWiring,
+  onError?: (sessionId: string, err: unknown) => void,
+): Promise<string[]> {
+  const { tenantId, agentId } = input;
+  const ids = await openSessionIds(sessions, input, onError);
+  const merge: SessionMerge = (row) => {
+    if (row.agent_id !== agentId) return null;
+    if (row.agent_snapshot?.id && row.agent_snapshot.id !== agentId) return null;
+    const snapshot = row.agent_snapshot ? scopeAgentSnapshot(row.agent_snapshot, input) : null;
+    const vaults = scopeSessionVaults(row.vault_ids, input);
+    if (!snapshot && !vaults) return null;
+    return {
+      ...(snapshot ? { agentSnapshot: snapshot } : {}),
+      ...(vaults ? { vaultIds: vaults } : {}),
+    };
+  };
+  return applyToSessions(sessions, tenantId, ids, merge, onError);
 }
