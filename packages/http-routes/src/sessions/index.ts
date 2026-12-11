@@ -197,6 +197,20 @@ export interface SessionRoutesDeps {
    *  optional — Node leaves them undefined and the package degrades
    *  gracefully (no-op). */
   lifecycle?: SessionLifecycleHooks;
+  /**
+   * Per-session engine override (`metadata.harness`, with `metadata.model`).
+   * Returns an error message (→ 400) or null. Runs on create when the
+   * metadata names a harness, and on update when the merged metadata does
+   * (the update also has to find the session idle). Absent: the runtime
+   * has no per-session engine, and `metadata.harness` stays plain metadata.
+   */
+  checkSessionEngineOverride?: (input: {
+    tenantId: string;
+    /** The agent config the session runs (its snapshot on update). */
+    agent: AgentConfig;
+    /** The session's metadata as it will be stored. */
+    metadata: Record<string, unknown>;
+  }) => Promise<string | null>;
 }
 
 function resolveRouter(
@@ -223,6 +237,8 @@ function snapshotToSessionAgent(
   const {
     aux_model: _a,
     harness: _h,
+    sdk_tools: _st,
+    allowed_harnesses: _ah,
     runtime_binding: _rb,
     appendable_prompts: _ap,
     callable_agents,
@@ -362,7 +378,30 @@ export function invalidSessionModelOverride(
   if (m !== undefined && m !== null && (typeof m !== "string" || !m.trim())) {
     return "metadata.model must be a non-empty model card model_id";
   }
+  const h = metadata.harness;
+  if (h !== undefined && h !== null && (typeof h !== "string" || !/^[a-z0-9][a-z0-9_.-]{0,63}$/.test(h))) {
+    return "metadata.harness must be a harness name";
+  }
   return null;
+}
+
+/** A per-session engine override in a metadata blob (`metadata.harness`). */
+function harnessOverrideOf(metadata: Record<string, unknown> | null | undefined): string | null {
+  const h = metadata?.harness;
+  return typeof h === "string" && h ? h : null;
+}
+
+/** Session metadata after a merge write (per-key delete on null). */
+function mergedMetadata(
+  current: Record<string, unknown> | null | undefined,
+  patch: Record<string, unknown>,
+): Record<string, unknown> {
+  const out: Record<string, unknown> = { ...(current ?? {}) };
+  for (const [k, v] of Object.entries(patch)) {
+    if (v === null) delete out[k];
+    else out[k] = v;
+  }
+  return out;
 }
 
 function toApiSession(row: {
@@ -475,6 +514,15 @@ export function buildSessionRoutes(deps: SessionRoutesDeps) {
 
     const agentRow = await services.agents.get({ tenantId: t, agentId });
     if (!agentRow) return c.json({ error: "Agent not found" }, 404);
+
+    if (deps.checkSessionEngineOverride && body.metadata && harnessOverrideOf(body.metadata)) {
+      const engineError = await deps.checkSessionEngineOverride({
+        tenantId: t,
+        agent: agentRow,
+        metadata: mergedMetadata(null, body.metadata),
+      });
+      if (engineError) return c.json({ error: engineError }, 400);
+    }
 
     const agentIsLocalRuntime = !!agentRow.runtime_binding;
 
@@ -809,7 +857,7 @@ export function buildSessionRoutes(deps: SessionRoutesDeps) {
     }
   });
 
-  app.post("/:id", async (c) => {
+  const updateSession = async (c: Context<Vars>) => {
     const services = resolveServices(deps.services, c);
     const body = await c.req.json<{
       title?: string;
@@ -820,7 +868,49 @@ export function buildSessionRoutes(deps: SessionRoutesDeps) {
     const overrideError = invalidSessionModelOverride(body.metadata);
     if (overrideError) return c.json({ error: overrideError }, 400);
     const t = c.var.tenant_id;
-    const id = c.req.param("id");
+    const id = c.req.param("id")!;
+
+    // Engine switch (`metadata.harness`): only while idle, effective from
+    // the next turn; checked like a create against the session's own
+    // agent snapshot. A model change under an engine override is checked
+    // against that engine too.
+    if (
+      deps.checkSessionEngineOverride &&
+      body.metadata &&
+      typeof body.metadata === "object" &&
+      ("harness" in body.metadata || "model" in body.metadata)
+    ) {
+      const sess = await services.sessions.get({ tenantId: t, sessionId: id });
+      if (!sess) return c.json({ error: "Session not found" }, 404);
+      const row = sess as unknown as {
+        agent_id: string;
+        agent_snapshot?: AgentConfig | null;
+        metadata?: Record<string, unknown> | null;
+        status?: string;
+        archived_at?: string | null;
+        terminated_at?: string | null;
+      };
+      const next = mergedMetadata(row.metadata, body.metadata);
+      const harnessChanged = harnessOverrideOf(row.metadata) !== harnessOverrideOf(next);
+      if (harnessChanged) {
+        if (row.archived_at || row.terminated_at || row.status === "terminated") {
+          return c.json({ error: "Session is closed and cannot change engine" }, 409);
+        }
+        if (row.status === "running" || row.status === "rescheduling") {
+          return c.json(
+            { error: "Session is busy. Switch its engine once it is idle.", code: "session_busy" },
+            409,
+          );
+        }
+      }
+      if (harnessOverrideOf(next) && (harnessChanged || "model" in body.metadata)) {
+        const agent =
+          row.agent_snapshot ?? (await services.agents.get({ tenantId: t, agentId: row.agent_id }));
+        if (!agent) return c.json({ error: "Agent not found" }, 404);
+        const engineError = await deps.checkSessionEngineOverride({ tenantId: t, agent, metadata: next });
+        if (engineError) return c.json({ error: engineError }, 400);
+      }
+    }
 
     // Moving a session: the next turn runs in the new environment's sandbox
     // (e.g. an existing chat adopting the agent's new computer). Only while
@@ -872,7 +962,9 @@ export function buildSessionRoutes(deps: SessionRoutesDeps) {
     } catch (err) {
       return mapSessionError(c, err);
     }
-  });
+  };
+  app.post("/:id", updateSession);
+  app.patch("/:id", updateSession);
 
   app.delete("/:id", async (c) => {
     const services = resolveServices(deps.services, c);

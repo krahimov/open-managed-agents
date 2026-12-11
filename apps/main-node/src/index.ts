@@ -103,7 +103,7 @@ import {
   type EnableMemoryResult,
 } from "./lib/agent-memory-mode.js";
 import { MemoryPromptBuilder, createSessionMemoryContext } from "./lib/memory-prompt.js";
-import { ClaudeAgentSdkHarness, claudeSdkToolsOn } from "./lib/claude-agent-sdk-harness.js";
+import { ClaudeAgentSdkHarness, claudeSdkToolsOn, isolatedClaudeEnv } from "./lib/claude-agent-sdk-harness.js";
 import { createPublicFetch } from "./lib/public-fetch.js";
 import type { PiHarness } from "@open-managed-agents/agent/harness/pi";
 import {
@@ -242,7 +242,27 @@ import { NodeHarnessRuntime } from "./lib/node-harness-runtime";
 import { NodeSessionWakeups } from "./lib/node-session-wakeups";
 import { NodeUsageTracker } from "./lib/node-usage-tracker";
 import { buildWorkspaceAccessRoutes } from "./lib/workspace-access-routes";
-import { serverFeaturesBody } from "./lib/server-features";
+import { engineCapabilities, serverFeaturesBody } from "./lib/server-features";
+import {
+  claudeSdkModels,
+  cliClaudeAuthProbe,
+  createEngineStatus,
+  engineOwnedModel,
+  NoJudgeCredentialsError,
+  runsWithoutApiKey,
+  withOutcomeJudgeFallback,
+} from "./lib/engine-status";
+import { checkSessionEngineOverride } from "./lib/session-model-override";
+import { deferredApprovalsEnabled } from "./lib/deferred-approvals";
+import { claudeSdkApprovals } from "./lib/engine-allowlist";
+import {
+  autoRefreshKeys,
+  isOmaRefreshKey,
+  refreshOpenSessionSnapshots,
+  SESSION_REFRESH_FIELDS,
+  systemByVersion,
+  type SessionRefreshField,
+} from "./lib/session-refresh";
 import {
   resolveClerkConfig,
   ClerkTokenVerifier,
@@ -981,9 +1001,18 @@ const sessionRegistry: SessionRegistry = new SessionRegistry({
   buildSandbox,
   sandboxWorkdirRoot: process.env.SANDBOX_WORKDIR ?? "./data/sandboxes",
   sqlDialect: dialect,
-  runOutcome: createNodeOutcomeRunner({
+  // G3: a subscription session (claude-agent-sdk) may have no API key at
+  // all; grading then skips with a session.warning instead of failing the
+  // turn (withOutcomeJudgeFallback).
+  runOutcome: withOutcomeJudgeFallback(createNodeOutcomeRunner({
     resolveJudgeModel: async (agent, tenantId) => {
-      const creds = await resolveNodeModelCredentials(agent, tenantId);
+      let creds: Awaited<ReturnType<typeof resolveNodeModelCredentials>>;
+      try {
+        creds = await resolveNodeModelCredentials(agent, tenantId);
+      } catch (err) {
+        if (runsWithoutApiKey(agent)) throw new NoJudgeCredentialsError(err);
+        throw err;
+      }
       return {
         model: resolveModel(creds.model, creds.apiKey, creds.baseURL, creds.apiCompat, creds.customHeaders),
         modelId: creds.model,
@@ -999,7 +1028,7 @@ const sessionRegistry: SessionRegistry = new SessionRegistry({
         await sessionRegistry.getOrCreate(sessionId, tenantId);
       return parseVerifyExec(await entry.sandbox.exec(wrapVerifyCommand(cmd), timeoutMs));
     },
-  }),
+  })),
   isKnownModel: async (tenantId, modelId) =>
     (await modelCardService.findByModelId({ tenantId, modelId })) !== null,
   // composioScopeDeps is declared further down; only read at turn time.
@@ -1007,6 +1036,9 @@ const sessionRegistry: SessionRegistry = new SessionRegistry({
     await reconcileComposioScope(composioScopeDeps, { tenantId, agentId, sessionId });
   },
   buildModel: async (agent, tenantId) => {
+    // G3: the subscription engine drives its own model and bills the plan;
+    // resolving API credentials here would fail (or bill) for nothing.
+    if (runsWithoutApiKey(agent)) return engineOwnedModel("claude-agent-sdk");
     const creds = await resolveNodeModelCredentials(agent, tenantId);
     return resolveModel(
       creds.model,
@@ -1054,7 +1086,12 @@ const sessionRegistry: SessionRegistry = new SessionRegistry({
         env: { TAVILY_API_KEY: process.env.TAVILY_API_KEY },
       });
     }
-    const creds = await resolveNodeModelCredentials(agent, context.tenantId);
+    // G3: no API key on a subscription session. Tools that need one
+    // (call_agent_*) are left out; web_fetch summarizes only with an
+    // auxModel, which this path never passes.
+    const creds = runsWithoutApiKey(agent)
+      ? null
+      : await resolveNodeModelCredentials(agent, context.tenantId);
     // An agent computer with its browser on: browser tools are part of the
     // agent's default toolset (unless it switched them off), since the
     // computer exists for visible work. computer_* ride along on a desktop.
@@ -1063,8 +1100,8 @@ const sessionRegistry: SessionRegistry = new SessionRegistry({
       ? createSandboxBrowserHarness(sandbox) : undefined;
     if (browser) sessionBrowsers.set(context.sessionId, browser);
     return buildTools(agent, sandbox, {
-      ANTHROPIC_API_KEY: creds.apiCompat.startsWith("ant") ? creds.apiKey : undefined,
-      ANTHROPIC_BASE_URL: creds.apiCompat.startsWith("ant") ? creds.baseURL : undefined,
+      ANTHROPIC_API_KEY: creds?.apiCompat.startsWith("ant") ? creds.apiKey : undefined,
+      ANTHROPIC_BASE_URL: creds?.apiCompat.startsWith("ant") ? creds.baseURL : undefined,
       // When set, the default web_search tool rides Tavily instead of the
       // rate-limit-prone DuckDuckGo scrape (see tools.ts web search block).
       TAVILY_API_KEY: process.env.TAVILY_API_KEY,
@@ -1280,7 +1317,10 @@ const sessionRegistry: SessionRegistry = new SessionRegistry({
   },
   buildHarnessContext: async (input) => {
     const harness = input.agent.harness ?? process.env.OMA_DEFAULT_HARNESS;
-    const creds = await resolveNodeModelCredentials(input.agent, input.tenantId);
+    // G3: see buildModel — nothing on a subscription session uses these.
+    const creds = runsWithoutApiKey(input.agent)
+      ? null
+      : await resolveNodeModelCredentials(input.agent, input.tenantId);
     const runtime = new NodeHarnessRuntime({
       sessionId: input.sessionId,
       log: input.eventLog,
@@ -1298,7 +1338,7 @@ const sessionRegistry: SessionRegistry = new SessionRegistry({
       onModelUsage: ({ model, usage }) => {
         const agentModel =
           typeof input.agent.model === "string" ? input.agent.model : input.agent.model?.id;
-        const sentModel = !model || model === agentModel ? creds.model || agentModel : model;
+        const sentModel = !model || model === agentModel ? creds?.model || agentModel : model;
         const cacheRead = usage.cache_read_input_tokens ?? 0;
         const cacheWrite = usage.cache_creation_input_tokens ?? 0;
         void usageTracker
@@ -1388,8 +1428,9 @@ const sessionRegistry: SessionRegistry = new SessionRegistry({
         return { bytes: await object.bytes(), mediaType: file.media_type, filename: file.filename };
       },
       env: {
-        ANTHROPIC_API_KEY: creds.apiKey,
-        ANTHROPIC_BASE_URL: creds.apiCompat.startsWith("ant") ? creds.baseURL : undefined,
+        // "" = none: a subscription engine never reads it (G3).
+        ANTHROPIC_API_KEY: creds?.apiKey ?? "",
+        ANTHROPIC_BASE_URL: creds?.apiCompat.startsWith("ant") ? creds.baseURL : undefined,
         memoryStoreIds: memoryContext.storeIds,
       },
       runtime,
@@ -2354,6 +2395,49 @@ const maxAgentsPerTenant = resolveMaxAgentsPerTenant();
 const agentComputerCleanup = createAgentComputerCleanup({ machines: agentMachines });
 v1.route("/agents", buildAgentRoutes({
   services,
+  // G22: an update's engine keys (sdk_tools, allowed_harnesses; harness on
+  // bridged agents) reach the agent's open sessions on their next turn.
+  onAgentUpdated: async ({ tenantId, before, after }) => {
+    const omaKeys = autoRefreshKeys(before, after);
+    if (omaKeys.length === 0) return;
+    const report = await refreshOpenSessionSnapshots(
+      sessionsService,
+      { tenantId, agentId: after.id, live: after, fields: ["oma"], omaKeys },
+      (sid, err) =>
+        logger.warn({ err, op: "agents.session_refresh_failed", session_id: sid }, "agent update: session snapshot refresh failed"),
+    );
+    if (report.refreshed.length > 0) {
+      logger.info(
+        { op: "agents.sessions_refreshed", agent_id: after.id, keys: omaKeys, sessions: report.refreshed.length },
+        "agent update carried into open sessions",
+      );
+    }
+  },
+  refreshOpenSessions: async ({ tenantId, agent, fields, omaKeys, detachSkills }) => {
+    const wanted = fields ?? [...SESSION_REFRESH_FIELDS];
+    const bad = wanted.find((f) => !(SESSION_REFRESH_FIELDS as readonly string[]).includes(f));
+    if (bad) return { error: `fields must be among ${SESSION_REFRESH_FIELDS.join("|")}` };
+    const badKey = omaKeys?.find((k) => !isOmaRefreshKey(k));
+    if (badKey) return { error: `unknown oma key "${badKey}"` };
+    const history = wanted.includes("system")
+      ? await agentsService.listVersions({ tenantId, agentId: agent.id })
+      : [];
+    const report = await refreshOpenSessionSnapshots(
+      sessionsService,
+      {
+        tenantId,
+        agentId: agent.id,
+        live: agent,
+        fields: wanted as SessionRefreshField[],
+        ...(omaKeys ? { omaKeys: omaKeys.filter(isOmaRefreshKey) } : {}),
+        ...(detachSkills ? { detachSkills } : {}),
+        baseSystem: systemByVersion(agent, history),
+      },
+      (sid, err) =>
+        logger.warn({ err, op: "agents.session_refresh_failed", session_id: sid }, "refresh-sessions: session snapshot refresh failed"),
+    );
+    return { ...report };
+  },
   // Deleting an agent deletes its cloud computer; archiving stops and keeps it.
   onAgentDeleted: agentComputerCleanup.onAgentDeleted,
   onAgentArchived: agentComputerCleanup.onAgentArchived,
@@ -2933,6 +3017,8 @@ async function repairComposioRoutersBeforeSession(tenantId: string, vaultIds: st
 const sessionRoutesApp = buildSessionRoutes({
   services,
   router: sessionRouter,
+  // G6: `metadata.harness` / `model` per session (lib/session-model-override.ts).
+  checkSessionEngineOverride: async (input) => checkSessionEngineOverride(input),
   outputs: agentComputerOutputsAdapter({
     fallback: sessionOutputsBackend.adapter,
     resolve: async (tenantId, sessionId) => {
@@ -3987,7 +4073,31 @@ v1.delete("/files/:id", async (c) => {
 
 // GET /v1/server_features — the console's one read of what this server
 // backs; surfaces whose endpoints are missing stay hidden.
-v1.get("/server_features", (c) => c.json(serverFeaturesBody(process.env, c.var.tenant_id)));
+// `capabilities`: the harness-side keys follow what the harnesses do on
+// this server. sdk_tools_bridged — under OMA_REQUIRE_ISOLATED_SANDBOX=1
+// every SDK session runs bridged (vendor built-ins off, tools through the
+// loopback bridge). deferred_approvals — claude-agent-sdk ask-gated tools go
+// through the session machine (OMA_SDK_DEFERRED_APPROVALS=1).
+v1.get("/server_features", (c) =>
+  c.json(
+    serverFeaturesBody(
+      process.env,
+      c.var.tenant_id,
+      engineCapabilities({
+        sdk_tools_bridged: requireIsolatedSandbox,
+        deferred_approvals: deferredApprovalsEnabled(process.env),
+      }),
+    ),
+  ),
+);
+
+// G7: subscription engine status (claude). Spawns `claude auth status` only
+// where OMA_ENABLE_CLAUDE_AGENT_SDK=1, cached 30 s; never an email, org or
+// token in the body.
+const engineStatus = createEngineStatus({
+  claudeProbe: cliClaudeAuthProbe({ childEnv: () => isolatedClaudeEnv(process.env) }),
+});
+v1.route("/engines", engineStatus.app);
 
 // GET /v1/usage?since=<ms>&until=<ms> — token/cost analytics. Cost figures
 // are API-price estimates (see node-usage-tracker.ts); subscription-harness
@@ -4728,6 +4838,14 @@ async function validateNodeModel(
   const card = await modelCardService.findByModelId({ tenantId, modelId: id });
   if (card) return { valid: true };
   if (process.env.ANTHROPIC_API_KEY || process.env.OPENAI_API_KEY) return { valid: true };
+  // G3: with no API key at all, a Claude model the subscription engine
+  // offers is still a model this workspace can run (on claude-agent-sdk,
+  // directly or as a session override), where the operator enabled the
+  // engine for the workspace.
+  if (process.env.OMA_ENABLE_CLAUDE_AGENT_SDK === "1" && claudeSdkModels(process.env).includes(id)) {
+    const approvals = claudeSdkApprovals(process.env, tenantId);
+    if (approvals.all || approvals.agents.length > 0) return { valid: true };
+  }
   return {
     valid: false,
     error: `No model card with model_id "${id}". Create a model card first.`,

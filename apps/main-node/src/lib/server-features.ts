@@ -24,6 +24,46 @@ export const SERVER_FEATURES = [
 export type ServerFeatureKey = (typeof SERVER_FEATURES)[number];
 
 /**
+ * Engine capabilities a client feature-detects before it offers a
+ * subscription engine ("Runs on" in Aurra). Booleans, so a server that
+ * predates a key simply leaves it out (= false).
+ *   sdk_tools_bridged        — `_oma.sdk_tools: "bridged"` is stored AND the
+ *                              SDK harnesses honour it (vendor built-ins off,
+ *                              every tool through the loopback bridge).
+ *   session_harness_override — `session.metadata.harness` / `model` on
+ *                              POST /v1/sessions and idle POST|PATCH
+ *                              /v1/sessions/:id; GET /v1/engines/status.
+ *   deferred_approvals       — an `ask` tool on an SDK harness ends the turn
+ *                              with requires_action and runs once after
+ *                              approval (session machine path).
+ *   session_refresh          — POST /v1/agents/:id/refresh-sessions, and
+ *                              agent updates carry engine keys into open
+ *                              sessions.
+ *   ambient_session_metadata — an ambient rule's
+ *                              `trigger.config.session_metadata` {harness,
+ *                              model} reaches the sessions it creates.
+ * The two harness-side keys default to false here; index.ts passes their
+ * live values (isolation required; OMA_SDK_DEFERRED_APPROVALS) through
+ * `engineCapabilities`.
+ */
+export const ENGINE_CAPABILITIES = {
+  sdk_tools_bridged: false,
+  session_harness_override: true,
+  deferred_approvals: false,
+  session_refresh: true,
+  ambient_session_metadata: true,
+} as const;
+
+export type EngineCapabilityKey = keyof typeof ENGINE_CAPABILITIES;
+
+/** ENGINE_CAPABILITIES with the harness-provided keys applied. */
+export function engineCapabilities(
+  harness: Partial<Record<EngineCapabilityKey, boolean>> = {},
+): Record<EngineCapabilityKey, boolean> {
+  return { ...ENGINE_CAPABILITIES, ...harness };
+}
+
+/**
  * The trigger sources something on this server actually fires: schedule
  * rules (node-ambient-dispatch.ts sweep) and webhook rules (POST
  * …/ambient-rules/:ruleId/events). Rules of any other source save, but
@@ -60,11 +100,13 @@ type Env = Record<string, string | undefined>;
 export function serverFeaturesBody(
   env: Env = process.env,
   tenantId?: string,
+  capabilities: Record<string, boolean> = engineCapabilities(),
 ): {
   features: string[];
   ambient_trigger_sources: string[];
   engines: string[];
   engine_agents: Record<string, string[]>;
+  capabilities: Record<string, boolean>;
 } {
   const engines: string[] = [];
   const engineAgents: Record<string, string[]> = {};
@@ -79,5 +121,6 @@ export function serverFeaturesBody(
     ambient_trigger_sources: [...AMBIENT_TRIGGER_SOURCES],
     engines,
     engine_agents: engineAgents,
+    capabilities: { ...capabilities },
   };
 }

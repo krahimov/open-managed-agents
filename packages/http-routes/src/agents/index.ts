@@ -20,6 +20,7 @@ import type {
   AgentMemoryConfig,
   McpToolLoading,
   ReasoningLevel,
+  SdkToolsMode,
   VaultMcpServersMode,
 } from "@open-managed-agents/shared";
 import {
@@ -27,6 +28,7 @@ import {
   invalidMcpServerSessionContext,
   MCP_TOOL_LOADING_MODES,
   REASONING_LEVELS,
+  SDK_TOOLS_MODES,
   VAULT_MCP_SERVERS_MODES,
 } from "@open-managed-agents/shared";
 import {
@@ -57,6 +59,8 @@ function formatAgent(agent: AgentConfig) {
         : { id: agent.aux_model.id, speed: agent.aux_model.speed || ("standard" as const) };
   }
   if (agent.harness) oma.harness = agent.harness;
+  if (agent.sdk_tools) oma.sdk_tools = agent.sdk_tools;
+  if (agent.allowed_harnesses) oma.allowed_harnesses = agent.allowed_harnesses;
   if (agent.reasoning_level) oma.reasoning_level = agent.reasoning_level;
   if (agent.memory) oma.memory = agent.memory;
   if (agent.mcp_tool_loading) oma.mcp_tool_loading = agent.mcp_tool_loading;
@@ -92,6 +96,8 @@ function formatAgent(agent: AgentConfig) {
   const {
     aux_model: _aux,
     harness: _harness,
+    sdk_tools: _sdkTools,
+    allowed_harnesses: _allowedHarnesses,
     reasoning_level: _rl,
     memory: _mem,
     mcp_tool_loading: _mtl,
@@ -228,6 +234,28 @@ function invalidReasoningLevel(value: unknown): string | null {
   return `reasoning_level must be one of ${REASONING_LEVELS.join("|")}`;
 }
 
+/** Validate an _oma.sdk_tools value. `undefined`/`null` are fine (unset /
+ *  clear = "native"). */
+function invalidSdkTools(value: unknown): string | null {
+  if (value === undefined || value === null) return null;
+  if (typeof value === "string" && (SDK_TOOLS_MODES as readonly string[]).includes(value)) return null;
+  return `sdk_tools must be one of ${SDK_TOOLS_MODES.join("|")}`;
+}
+
+/** Validate an _oma.allowed_harnesses value: a list of harness names
+ *  (`undefined`/`null` = unset / clear). */
+function invalidAllowedHarnesses(value: unknown): string | null {
+  if (value === undefined || value === null) return null;
+  if (
+    Array.isArray(value) &&
+    value.length <= 16 &&
+    value.every((h) => typeof h === "string" && /^[a-z0-9][a-z0-9_.-]{0,63}$/.test(h))
+  ) {
+    return null;
+  }
+  return "allowed_harnesses must be a list of at most 16 harness names";
+}
+
 /** Validate an _oma.mcp_tool_loading value. `undefined`/`null` are fine
  *  (unset / clear = "auto"); anything else must be one of the enum values. */
 function invalidMcpToolLoading(value: unknown): string | null {
@@ -283,6 +311,23 @@ export interface AgentRoutesDeps extends AmbientWebhookDeps {
   /** Called after an ambient rule is created over REST. Node uses it to
    *  switch agent memory on (each firing is a fresh session, so memory is
    *  the only continuity) — same helper the create_ambient_rule tool runs. */
+  /** Runs after POST /v1/agents/:id changed the agent (version bumped).
+   *  Node carries the change's engine keys into the agent's open sessions.
+   *  Errors are logged and never change the response. */
+  onAgentUpdated?: (input: {
+    tenantId: string;
+    before: AgentConfig;
+    after: AgentConfig;
+  }) => Promise<void>;
+  /** POST /v1/agents/:id/refresh-sessions. Absent → 404. Returns the
+   *  refresh report, or `{ error }` for a bad request. */
+  refreshOpenSessions?: (input: {
+    tenantId: string;
+    agent: AgentConfig;
+    fields?: string[];
+    omaKeys?: string[];
+    detachSkills?: string[];
+  }) => Promise<Record<string, unknown> | { error: string }>;
   onAmbientRuleCreated?: (input: {
     tenantId: string;
     agentId: string;
@@ -310,6 +355,8 @@ export function buildAgentRoutes(deps: AgentRoutesDeps) {
       _oma?: {
         aux_model?: string | { id: string; speed?: "standard" | "fast" };
         harness?: string;
+        sdk_tools?: SdkToolsMode;
+        allowed_harnesses?: string[];
         reasoning_level?: ReasoningLevel;
         memory?: AgentMemoryConfig;
         mcp_tool_loading?: McpToolLoading;
@@ -330,6 +377,8 @@ export function buildAgentRoutes(deps: AgentRoutesDeps) {
     if (mtlError) return c.json({ error: mtlError }, 400);
     const vmsError = invalidVaultMcpServers(raw._oma?.vault_mcp_servers);
     if (vmsError) return c.json({ error: vmsError }, 400);
+    const sdkToolsError = invalidSdkTools(raw._oma?.sdk_tools) ?? invalidAllowedHarnesses(raw._oma?.allowed_harnesses);
+    if (sdkToolsError) return c.json({ error: sdkToolsError }, 400);
     const mcpCtxError = invalidMcpServerSessionContext(raw.mcp_servers);
     if (mcpCtxError) return c.json({ error: mcpCtxError }, 400);
 
@@ -338,6 +387,8 @@ export function buildAgentRoutes(deps: AgentRoutesDeps) {
       callable_agents: ma.list,
       aux_model: raw._oma?.aux_model,
       harness: raw._oma?.harness,
+      sdk_tools: raw._oma?.sdk_tools,
+      allowed_harnesses: raw._oma?.allowed_harnesses,
       reasoning_level: raw._oma?.reasoning_level,
       memory: raw._oma?.memory,
       mcp_tool_loading: raw._oma?.mcp_tool_loading,
@@ -412,6 +463,8 @@ export function buildAgentRoutes(deps: AgentRoutesDeps) {
         system: body.system,
         tools: body.tools,
         harness: body.harness,
+        sdk_tools: body.sdk_tools,
+        allowed_harnesses: body.allowed_harnesses,
         description: body.description,
         mcp_servers: body.mcp_servers,
         skills: body.skills,
@@ -742,6 +795,8 @@ export function buildAgentRoutes(deps: AgentRoutesDeps) {
       _oma?: {
         aux_model?: string | { id: string; speed?: "standard" | "fast" } | null;
         harness?: string;
+        sdk_tools?: SdkToolsMode | null;
+        allowed_harnesses?: string[] | null;
         reasoning_level?: ReasoningLevel | null;
         memory?: AgentMemoryConfig | null;
         mcp_tool_loading?: McpToolLoading | null;
@@ -768,6 +823,8 @@ export function buildAgentRoutes(deps: AgentRoutesDeps) {
     if (mtlError) return c.json({ error: mtlError }, 400);
     const vmsError = invalidVaultMcpServers(raw._oma?.vault_mcp_servers);
     if (vmsError) return c.json({ error: vmsError }, 400);
+    const sdkToolsError = invalidSdkTools(raw._oma?.sdk_tools) ?? invalidAllowedHarnesses(raw._oma?.allowed_harnesses);
+    if (sdkToolsError) return c.json({ error: sdkToolsError }, 400);
     const mcpCtxError = invalidMcpServerSessionContext(raw.mcp_servers);
     if (mcpCtxError) return c.json({ error: mcpCtxError }, 400);
 
@@ -776,6 +833,8 @@ export function buildAgentRoutes(deps: AgentRoutesDeps) {
       callable_agents: callableAgents,
       aux_model: raw._oma?.aux_model,
       harness: raw._oma?.harness,
+      sdk_tools: raw._oma?.sdk_tools,
+      allowed_harnesses: raw._oma?.allowed_harnesses,
       reasoning_level: raw._oma?.reasoning_level,
       memory: raw._oma?.memory,
       mcp_tool_loading: raw._oma?.mcp_tool_loading,
@@ -820,6 +879,8 @@ export function buildAgentRoutes(deps: AgentRoutesDeps) {
           system: body.system,
           tools: body.tools,
           harness: body.harness,
+          sdk_tools: body.sdk_tools,
+          allowed_harnesses: body.allowed_harnesses,
           description: body.description,
           mcp_servers: body.mcp_servers,
           skills: body.skills,
@@ -836,6 +897,17 @@ export function buildAgentRoutes(deps: AgentRoutesDeps) {
             .enable_general_subagent,
         },
       });
+      if (deps.onAgentUpdated && row.version !== existing.version) {
+        // Open sessions froze the agent at creation; the host carries the
+        // engine keys of this change into them before the reply, so the
+        // caller's next message already runs on the new config. Never
+        // changes the response.
+        try {
+          await deps.onAgentUpdated({ tenantId, before: existing, after: row });
+        } catch (err) {
+          console.warn("[agents] onAgentUpdated failed", err);
+        }
+      }
       return c.json(toApiAgent(row));
     } catch (err) {
       if (err instanceof AgentVersionMismatchError) {
@@ -852,6 +924,47 @@ export function buildAgentRoutes(deps: AgentRoutesDeps) {
   };
   app.post("/:id", updateAgent);
   app.put("/:id", updateAgent);
+
+  // POST /v1/agents/:id/refresh-sessions — carry the agent's current
+  // prompt / skills / `_oma` engine keys into its OPEN sessions (each froze
+  // the agent at creation). Body (all optional):
+  //   { fields?: ("system"|"skills"|"oma")[], oma_keys?: string[], detach_skills?: string[] }
+  // Merge rules live with the host (main-node lib/session-refresh.ts).
+  app.post("/:id/refresh-sessions", async (c) => {
+    if (!deps.refreshOpenSessions) return c.json({ error: "Not supported on this server" }, 404);
+    const services = resolveServices(deps.services, c);
+    const id = c.req.param("id");
+    const tenantId = c.var.tenant_id;
+    const agent = await services.agents.get({ tenantId, agentId: id });
+    if (!agent) return c.json({ error: "Agent not found" }, 404);
+    let raw: { fields?: unknown; oma_keys?: unknown; detach_skills?: unknown } = {};
+    const text = await c.req.text();
+    if (text.trim()) {
+      try {
+        raw = JSON.parse(text);
+      } catch {
+        return c.json({ error: "body must be JSON" }, 400);
+      }
+    }
+    const strings = (v: unknown, name: string): string[] | undefined | string => {
+      if (v === undefined || v === null) return undefined;
+      if (!Array.isArray(v) || !v.every((x) => typeof x === "string")) return `${name} must be a list of strings`;
+      return v as string[];
+    };
+    const fields = strings(raw.fields, "fields");
+    const omaKeys = strings(raw.oma_keys, "oma_keys");
+    const detach = strings(raw.detach_skills, "detach_skills");
+    for (const v of [fields, omaKeys, detach]) if (typeof v === "string") return c.json({ error: v }, 400);
+    const result = await deps.refreshOpenSessions({
+      tenantId,
+      agent,
+      fields: fields as string[] | undefined,
+      omaKeys: omaKeys as string[] | undefined,
+      detachSkills: detach as string[] | undefined,
+    });
+    if ("error" in result) return c.json({ error: result.error }, 400);
+    return c.json(result);
+  });
 
   // GET /v1/agents/:id/versions — list all versions
   app.get("/:id/versions", async (c) => {

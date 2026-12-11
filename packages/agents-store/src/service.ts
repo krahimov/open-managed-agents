@@ -31,6 +31,8 @@ export interface NewAgentInput {
   system?: string;
   tools?: ToolConfig[];
   harness?: string;
+  sdk_tools?: AgentConfig["sdk_tools"];
+  allowed_harnesses?: AgentConfig["allowed_harnesses"];
   description?: string;
   mcp_servers?: AgentConfig["mcp_servers"];
   skills?: AgentConfig["skills"];
@@ -55,6 +57,8 @@ export interface UpdateAgentInput {
   system?: string | null;
   tools?: ToolConfig[];
   harness?: string;
+  sdk_tools?: AgentConfig["sdk_tools"] | null;
+  allowed_harnesses?: AgentConfig["allowed_harnesses"] | null;
   description?: string | null;
   mcp_servers?: AgentConfig["mcp_servers"] | null;
   skills?: AgentConfig["skills"] | null;
@@ -82,6 +86,8 @@ const UPDATABLE_FIELDS = [
   "system",
   "tools",
   "harness",
+  "sdk_tools",
+  "allowed_harnesses",
   "description",
   "mcp_servers",
   "skills",
@@ -155,6 +161,8 @@ export class AgentService {
       system: opts.input.system ?? "",
       tools: opts.input.tools ?? DEFAULT_TOOLS,
       harness: opts.input.harness,
+      ...(opts.input.sdk_tools ? { sdk_tools: opts.input.sdk_tools } : {}),
+      ...(opts.input.allowed_harnesses ? { allowed_harnesses: opts.input.allowed_harnesses } : {}),
       description: opts.input.description,
       mcp_servers: opts.input.mcp_servers,
       skills: opts.input.skills,
