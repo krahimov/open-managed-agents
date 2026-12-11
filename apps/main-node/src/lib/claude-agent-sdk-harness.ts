@@ -14,8 +14,10 @@
  * OMA does not drive generateText here. Each turn:
  *   1. Extract the text of the latest user.message.
  *   2. query() with `resume` pointing at the SDK session from the previous
- *      turn (in-memory map; a main-node restart starts a fresh SDK context
- *      while OMA's own event history remains the durable transcript).
+ *      turn (in memory, and kept in the session's metadata under
+ *      `_oma_vendor_session` so an engine restart resumes it too). With no
+ *      session to resume, the first turn is seeded with a bounded digest of
+ *      OMA's event log, which stays the durable transcript.
  *   3. Translate streamed SDKMessages → SessionEvents via runtime.broadcast.
  *
  * Credential hygiene: the spawned env strips ANTHROPIC_API_KEY /
@@ -38,6 +40,11 @@
  *     agent this server's secrets, and for every session, always, under
  *     OMA_REQUIRE_ISOLATED_SANDBOX=1. In that mode a working session with
  *     no session sandbox is refused: there is no fallback to host tools.
+ *
+ * Approvals (sandbox mode, OMA_SDK_DEFERRED_APPROVALS=1): ask-gated tools are
+ * served too, but a call only records the request (deferred-approvals.ts)
+ * and the session machine runs it once the user allows it. Host mode cannot
+ * ask, so there a policy `ask` is a deny.
  *
  * A setup session under either of those conditions is isolated the same
  * way, except that its only tools are the in-process oma_setup and
@@ -84,7 +91,17 @@ import {
   type MaterializedMemory,
   type SdkMemoryPort,
 } from "./sdk-harness-memory.js";
-import { startMcpHttpBridge, type McpHttpBridge } from "./mcp-http-bridge.js";
+import { bridgeCallId, startMcpHttpBridge, type BridgeTool, type McpHttpBridge } from "./mcp-http-bridge.js";
+import {
+  APPROVAL_PENDING_REFUSAL,
+  APPROVAL_PLACEHOLDER,
+  DeferredApprovals,
+  approvalOutcomePrompt,
+  approvalOutcomes,
+  askGatedTools,
+  deferredApprovalsEnabled,
+} from "./deferred-approvals.js";
+import { buildTranscriptDigest } from "./transcript-digest.js";
 import { codexComputerTools } from "./codex-computer-tools.js";
 import { claudeSdkAllowed } from "./engine-allowlist.js";
 import { sandboxIsolationRequired } from "./sandbox-isolation.js";
@@ -101,8 +118,75 @@ export interface HarnessPatch {
   skills?: AgentConfig["skills"];
 }
 
-/** OMA session id → SDK session id, for `resume` continuity across turns. */
+/** OMA session id → SDK session id, for `resume` continuity across turns.
+ *  Also kept in the session's metadata (VENDOR_SESSION_KEY), so an engine
+ *  restart resumes the same Claude Code conversation. */
 const sdkSessions = new Map<string, string>();
+
+/** Session metadata key holding the vendor's session id (V3 design G9). */
+export const VENDOR_SESSION_KEY = "_oma_vendor_session";
+const VENDOR_HARNESS = "claude-agent-sdk";
+const VENDOR_SESSION_ID = /^[A-Za-z0-9_-]{8,128}$/;
+
+/** The Claude Code session id this harness stored for the session, if any.
+ *  Another engine's entry (a G6 switch) or a malformed one counts as none. */
+export function storedVendorSession(meta: Record<string, unknown> | null | undefined): string | undefined {
+  const v = meta?.[VENDOR_SESSION_KEY] as { harness?: unknown; session_id?: unknown } | null | undefined;
+  if (!v || typeof v !== "object" || v.harness !== VENDOR_HARNESS) return undefined;
+  return typeof v.session_id === "string" && VENDOR_SESSION_ID.test(v.session_id) ? v.session_id : undefined;
+}
+
+/** Test seam: forget every in-memory vendor session (an engine restart). */
+export function forgetVendorSessions(): void {
+  sdkSessions.clear();
+}
+
+/** Inlined skill bodies per turn (G1b); the index is always complete. */
+export const INLINE_SKILLS_MAX_CHARS = 16_000;
+const SKILL_INDEX_MAX = 50;
+
+/** `description:` from a SKILL.md front matter, if any. */
+function skillDescription(content: string): string {
+  const fm = /^---\r?\n([\s\S]*?)\r?\n---/.exec(content);
+  const line = fm?.[1].split(/\r?\n/).find((l) => /^description\s*:/.test(l));
+  const d = line ? line.replace(/^description\s*:\s*/, "").replace(/^["']|["']$/g, "").trim() : "";
+  return d.length > 200 ? `${d.slice(0, 200)}…` : d;
+}
+
+/**
+ * Attached skills as one prompt block (V3 design G1b): an index of every
+ * skill, and as many whole bodies as fit in `maxChars`, each in a block
+ * labelled with its source. Text only: nothing in a skill is run here.
+ */
+export function inlineSkillsBlock(
+  skills: ReadonlyArray<{ name: string; content: string }>,
+  maxChars = INLINE_SKILLS_MAX_CHARS,
+): string {
+  if (skills.length === 0) return "";
+  const index = skills.slice(0, SKILL_INDEX_MAX).map((s) => {
+    const d = skillDescription(s.content);
+    return `- ${s.name}${d ? `: ${d}` : ""}`;
+  });
+  if (skills.length > SKILL_INDEX_MAX) index.push(`- …and ${skills.length - SKILL_INDEX_MAX} more`);
+  const bodies: string[] = [];
+  const left: string[] = [];
+  let used = 0;
+  for (const s of skills) {
+    const block = `<skill name="${s.name.replace(/[<>"]/g, "")}" source="attached skill">\n${s.content}\n</skill>`;
+    if (used + block.length <= maxChars) {
+      bodies.push(block);
+      used += block.length;
+    } else {
+      left.push(s.name);
+    }
+  }
+  return [
+    "Skills attached to you (playbooks from your workspace's skill library; follow one when the task matches it):",
+    index.join("\n"),
+    ...bodies,
+    ...(left.length > 0 ? [`Not included this turn (too long): ${left.join(", ")}.`] : []),
+  ].join("\n\n");
+}
 
 /** OMA session id → last harness view broadcast from THAT session's
  *  update_harness calls. ctx.agent is the frozen session snapshot, so after
@@ -617,13 +701,23 @@ function curatedEnv(): Record<string, string> {
   return env;
 }
 
+/** The latest user message's text; "" for the machine's RESUME message. */
 function textOfUserMessage(ctx: HarnessContext): string {
   const blocks = ctx.userMessage?.content ?? [];
-  const text = blocks
+  return blocks
     .map((b) => (b.type === "text" ? b.text : ""))
     .filter(Boolean)
     .join("\n\n");
-  return text || "(empty message)";
+}
+
+/** The session's event log as the runtime loaded it for this turn. */
+function turnEvents(runtime: HarnessContext["runtime"]): SessionEvent[] {
+  const history = (runtime as { history?: { getEvents?: () => SessionEvent[] } }).history;
+  try {
+    return history?.getEvents?.() ?? [];
+  } catch {
+    return [];
+  }
 }
 
 function textOfToolResult(content: unknown): string {
@@ -1065,8 +1159,10 @@ export class ClaudeAgentSdkHarness {
   }
 
   /** `restart`: how many times this turn has already been started again to
-   *  shed tools Claude Code offered and the session does not serve. */
-  async run(ctx: HarnessContext, restart = 0): Promise<void> {
+   *  shed tools Claude Code offered and the session does not serve.
+   *  `opts.noResume`: start a new Claude Code conversation (the stored one
+   *  could not be resumed) and seed it from the session log. */
+  async run(ctx: HarnessContext, restart = 0, opts: { noResume?: boolean } = {}): Promise<void> {
     const runtime = ctx.runtime;
     // Typed optional on HarnessContext but always set by buildHarnessContext.
     const sessionId = ctx.session_id ?? "unknown-session";
@@ -1095,6 +1191,28 @@ export class ClaudeAgentSdkHarness {
       sessionId,
     );
     const isSetup = sessionMeta?.["oma_setup"] === true && !!this.#deps.updateAgent;
+    const tenantForMeta = ctx.tenant_id ?? "default";
+
+    // Vendor context (G9): this process's last Claude Code session for the
+    // OMA session, else the one stored in the session's metadata (an engine
+    // restart). With neither, the first turn is seeded from the event log.
+    const storedVendorId = opts.noResume ? undefined : storedVendorSession(sessionMeta);
+    const resumeId = opts.noResume ? undefined : (sdkSessions.get(sessionId) ?? storedVendorId);
+    const events = turnEvents(runtime);
+    const userText = textOfUserMessage(ctx);
+    // Pending approvals the model was told to wait on, and what came of them
+    // (G5): on the machine's RESUME turn, or when the user moved on instead.
+    const outcomes = approvalOutcomes(events);
+    const digest = resumeId
+      ? null
+      : buildTranscriptDigest(events, { excludeIds: [(ctx.userMessage as { id?: string } | undefined)?.id] });
+    const prompt = [
+      digest,
+      outcomes.length > 0 ? approvalOutcomePrompt(outcomes) : null,
+      userText || (outcomes.length > 0 ? "Continue the task with this information." : "(empty message)"),
+    ]
+      .filter(Boolean)
+      .join("\n\n");
 
     const fail = (message: string): never => {
       runtime.broadcast({ type: "session.error", error: message } as SessionEvent);
@@ -1163,6 +1281,28 @@ export class ClaudeAgentSdkHarness {
       }
     }
 
+    // Isolated working sessions (G1b, behind OMA_DEFAULT_LOAD_SKILLS=1): the
+    // attached skills go into the prompt as text, within a budget. Claude
+    // Code's own skill loader stays off (it can run shell lines in one).
+    let skillsBlock = "";
+    if (
+      sandboxed &&
+      process.env.OMA_DEFAULT_LOAD_SKILLS === "1" &&
+      this.#deps.resolveSkills &&
+      ctx.tenant_id &&
+      (ctx.agent.skills?.length ?? 0) > 0
+    ) {
+      try {
+        skillsBlock = inlineSkillsBlock(await this.#deps.resolveSkills(ctx.tenant_id, ctx.agent.skills));
+      } catch (err) {
+        runtime.broadcast({
+          type: "session.warning",
+          source: "skills",
+          message: `Attached skills could not be loaded: ${err instanceof Error ? err.message : String(err)}`,
+        } as SessionEvent);
+      }
+    }
+
     // request_access rides along in BOTH modes: in setup it's how the agent
     // hands the user the OAuth popups for the servers it just added to its
     // own harness; in working sessions it covers services hit mid-task.
@@ -1190,6 +1330,12 @@ export class ClaudeAgentSdkHarness {
       }
       return null;
     };
+    /** An ask-gated tool expects `ask`; only a deny refuses it. */
+    const policyDenies = (toolName: string): string | null => {
+      if (!hasPolicy) return null;
+      const decision = evaluatePolicy(policy, toolName);
+      return decision.effect === "deny" ? (decision.selector ?? "default") : null;
+    };
 
     let bridge: McpHttpBridge | null = null;
     // A tool call (bridged or in-process) runs only between a validated init
@@ -1200,6 +1346,13 @@ export class ClaudeAgentSdkHarness {
     /** Exactly the tool names Claude Code may report in sandbox mode, each
      *  with the platform's own name for it ("mcp__oma__bash" → "bash"). */
     const bridgedNames = new Map<string, string>();
+    /** The bridged names of ask-gated tools (G5), served only with
+     *  OMA_SDK_DEFERRED_APPROVALS=1; approved through the session machine. */
+    const askNames = new Map<string, string>();
+    const approvals = new DeferredApprovals({
+      broadcast: (e) => runtime.broadcast(e),
+      pending: runtime.pendingConfirmations,
+    });
     /** Exactly the in-process tool names an isolated setup session serves. */
     const setupGate: InProcessGate | undefined = isolated
       ? {
@@ -1212,7 +1365,10 @@ export class ClaudeAgentSdkHarness {
         label: "The claude-agent-sdk harness",
         signal: abort.signal,
       }).catch((err) => fail(err instanceof Error ? err.message : String(err)));
-      for (const t of tools) {
+      const asks = deferredApprovalsEnabled()
+        ? await askGatedTools(ctx.tools, ctx.agent.tools as unknown[] | undefined)
+        : [];
+      for (const t of [...tools, ...asks]) {
         // Claude Code would fold two such names into one, and a call could
         // then be recorded (and judged) as the other tool.
         const ccName = ccMcpName(`${SANDBOX_TOOL_PREFIX}${t.name}`);
@@ -1222,7 +1378,8 @@ export class ClaudeAgentSdkHarness {
         }
         bridgedNames.set(ccName, t.name);
       }
-      const gated = tools.map((t) => ({
+      for (const t of asks) askNames.set(ccMcpName(`${SANDBOX_TOOL_PREFIX}${t.name}`), t.name);
+      const gated: BridgeTool[] = tools.map((t) => ({
         ...t,
         handler: async (args: Record<string, unknown>) => {
           if (!acceptingCalls) {
@@ -1231,7 +1388,9 @@ export class ClaudeAgentSdkHarness {
           if (policyRefuses(t.name) !== null) {
             return { text: "Denied by access policy. This tool is not available in this session.", isError: true };
           }
-          const call = t.handler(args);
+          // An approval is pending: the model was told to end its turn.
+          if (approvals.asked.size > 0) return { text: APPROVAL_PENDING_REFUSAL, isError: true };
+          const call = t.handler(args, {});
           outstandingCalls.add(call);
           try {
             return await call;
@@ -1240,6 +1399,29 @@ export class ClaudeAgentSdkHarness {
           }
         },
       }));
+      // Ask-gated tools run nothing here: the call is recorded for the
+      // user's approval under the vendor's id (G20) and the model is told to
+      // end its turn; the machine runs it once approved.
+      for (const t of asks) {
+        gated.push({
+          name: t.name,
+          description: t.description,
+          inputSchema: {},
+          jsonSchema: t.jsonSchema,
+          handler: async (args, meta) => {
+            if (!acceptingCalls) {
+              return { text: "This tool is not available: the turn has not started or has ended.", isError: true };
+            }
+            if (policyDenies(t.name) !== null) {
+              return { text: "Denied by access policy. This tool is not available in this session.", isError: true };
+            }
+            const validated = await t.validate(args);
+            if (!validated.success) return { text: `Invalid arguments for ${t.name}: ${validated.error}`, isError: true };
+            approvals.fromBridge(t.name, args, bridgeCallId(meta));
+            return { text: APPROVAL_PLACEHOLDER };
+          },
+        });
+      }
       bridge = gated.length > 0 ? await startMcpHttpBridge(SANDBOX_TOOLS_SERVER, gated) : null;
       mcpServersForTurn = bridge
         ? { [SANDBOX_TOOLS_SERVER]: { type: "http", url: bridge.url, headers: bridge.headers, alwaysLoad: true } }
@@ -1283,16 +1465,23 @@ export class ClaudeAgentSdkHarness {
     // through until the SDK confirmation round-trip lands (plan Phase 4).
     // Toolset always_ask (see sdkToolsetGate): refused per call, since this
     // path has no confirmation round-trip.
-    // Sandbox mode has none of the tools this gate names: ctx.tools arrives
-    // with ask-gated tools already stripped (see codexComputerTools), and the
-    // policy is re-checked per call below.
+    // Sandbox mode has none of the tools this gate names: ask-gated tools
+    // (no execute in ctx.tools) are either not served or served as deferred
+    // approvals, and the policy is re-checked per call below.
     const toolsetGate = isolated
       ? { active: false, disallowedTools: [] as string[], asks: () => false }
       : sdkToolsetGate(ctx.agent);
     const gated = hasPolicy || toolsetGate.active;
+    // Host mode (G4): a built-in the policy asks for is removed like a denied
+    // one. permissionMode "default" runs the read-only ones (Read, Glob,
+    // Grep) without asking canUseTool, and this path cannot ask the user.
+    const policyBlockedBuiltins = hasPolicy && !isolated
+      ? OMA_BUILTINS_WITH_CC_EQUIVALENT.filter((oma) => evaluatePolicy(policy, oma).effect !== "allow")
+          .map((oma) => ccNameForOmaBuiltin(oma)!)
+      : [];
     const disallowedTools = isolated
       ? [...new Set([...CLAUDE_CODE_BUILTIN_TOOLS, ...learnedForeignTools, ...compileSdkDisallowedTools(policy)])]
-      : [...new Set([...compileSdkDisallowedTools(policy), ...toolsetGate.disallowedTools])];
+      : [...new Set([...compileSdkDisallowedTools(policy), ...policyBlockedBuiltins, ...toolsetGate.disallowedTools])];
     if (toolsetGate.disallowedTools.length > 0) {
       // canUseTool never runs for removed tools, so say it once per turn.
       runtime.broadcast({
@@ -1319,7 +1508,12 @@ export class ClaudeAgentSdkHarness {
       // A bridged tool has one name; an in-process one has two (see policyRefuses).
       const bridged = bridgedNames.get(toolName);
       const omaName = bridged ?? setupGate?.names.get(toolName) ?? ccToolNameToOma(toolName);
-      const refusedBy = bridged !== undefined ? policyRefuses(bridged) : policyRefuses(omaName, ccToolNameToOma(toolName));
+      const refusedBy =
+        bridged === undefined
+          ? policyRefuses(omaName, ccToolNameToOma(toolName))
+          : askNames.has(toolName)
+            ? policyDenies(bridged)
+            : policyRefuses(bridged);
       if (refusedBy !== null) {
         runtime.broadcast({
           type: "system.policy_decision",
@@ -1337,14 +1531,50 @@ export class ClaudeAgentSdkHarness {
     };
 
     let restartTurn = false;
+    /** The stored Claude Code session could not be resumed (G9). */
+    let resumeFailed = false;
+    /** Claude Code reported its init: the vendor session is live. */
+    let sawInit = false;
+    let persistedVendorId = storedVendorId;
+    /** Rate-limit states already reported this turn (G12). */
+    const rateLimitsSeen = new Set<string>();
+    const reportRateLimit = (msg: unknown) => {
+      const info = (msg as { rate_limit_info?: Record<string, unknown> }).rate_limit_info;
+      const status = info?.status;
+      if (!info || typeof status !== "string" || status === "allowed") return;
+      const key = `${status}:${String(info.rateLimitType)}:${String(info.resetsAt)}`;
+      if (rateLimitsSeen.has(key)) return;
+      rateLimitsSeen.add(key);
+      const resetsAt = typeof info.resetsAt === "number" ? info.resetsAt : undefined;
+      // Claude Code reports epoch seconds.
+      const resetIso = resetsAt !== undefined
+        ? new Date(resetsAt < 1e12 ? resetsAt * 1000 : resetsAt).toISOString()
+        : undefined;
+      runtime.broadcast({
+        type: "session.warning",
+        source: "rate_limit",
+        message:
+          status === "rejected"
+            ? `Claude subscription limit reached${resetIso ? `; it resets at ${resetIso}` : ""}.`
+            : `Claude subscription close to its limit${resetIso ? ` (resets at ${resetIso})` : ""}.`,
+        details: {
+          harness: VENDOR_HARNESS,
+          status,
+          ...(resetsAt !== undefined ? { resetsAt } : {}),
+          ...(typeof info.rateLimitType === "string" ? { rateLimitType: info.rateLimitType } : {}),
+          ...(typeof info.utilization === "number" ? { utilization: info.utilization } : {}),
+          ...(typeof info.overageStatus === "string" ? { overageStatus: info.overageStatus } : {}),
+        },
+      } as SessionEvent);
+    };
     try {
       const stream = (this.#deps.query ?? query)({
-        prompt: textOfUserMessage(ctx),
+        prompt,
         options: {
           cwd,
           env: childEnv,
           abortController: abort,
-          resume: sdkSessions.get(sessionId),
+          resume: resumeId,
           model,
           ...claudeSdkReasoningOptions(model, ctx.agent.reasoning_level),
           mcpServers: mcpServersForTurn,
@@ -1361,7 +1591,7 @@ export class ClaudeAgentSdkHarness {
             : sandboxed
               ? // Not the claude_code preset: it describes tools and a working
                 // directory this session does not have.
-                [ctx.systemPrompt, SANDBOX_TOOLS_NOTE].filter(Boolean).join("\n\n")
+                [ctx.systemPrompt, skillsBlock, SANDBOX_TOOLS_NOTE].filter(Boolean).join("\n\n")
               : {
                 type: "preset",
                 preset: "claude_code",
@@ -1422,6 +1652,23 @@ export class ClaudeAgentSdkHarness {
                       message: `Denied by access policy (rule: ${decision.selector ?? "default"}). This tool is not available in this session.`,
                     };
                   }
+                  // G4 safety floor: on the host this harness has no way to
+                  // ask the user, so `ask` is a deny, never a silent allow.
+                  if (decision.effect === "ask") {
+                    runtime.broadcast({
+                      type: "session.warning",
+                      source: "tool_permission",
+                      message:
+                        `Refused ${ccToolNameToOma(toolName)}: the access policy asks for approval ` +
+                        `(rule: ${decision.selector ?? "default"}), which this engine can't do on this host.`,
+                    } as SessionEvent);
+                    return {
+                      behavior: "deny" as const,
+                      message:
+                        "This action needs the user's approval, which this engine can't ask for yet. " +
+                        "It was not run; tell the user it needs approval.",
+                    };
+                  }
                   return { behavior: "allow" as const, updatedInput: input };
                 },
               }
@@ -1464,6 +1711,11 @@ export class ClaudeAgentSdkHarness {
       // tools we serve.
       let initValidated = !isolated;
       for await (const msg of stream) {
+        // Informational, and may come before the init (G12).
+        if ((msg as { type: string }).type === "rate_limit_event") {
+          reportRateLimit(msg);
+          continue;
+        }
         const isInit = msg.type === "system" && "subtype" in msg && msg.subtype === "init";
         if (!initValidated && !isInit) {
           // Other system notices may come first; anything else may not.
@@ -1516,7 +1768,18 @@ export class ClaudeAgentSdkHarness {
             initValidated = true;
             acceptingCalls = true;
           }
-          sdkSessions.set(sessionId, (msg as { session_id: string }).session_id);
+          sawInit = true;
+          const vendorId = (msg as { session_id: string }).session_id;
+          sdkSessions.set(sessionId, vendorId);
+          // Kept with the session (G9), so a restarted engine resumes it.
+          if (vendorId && vendorId !== persistedVendorId && this.#deps.patchSessionMetadata) {
+            persistedVendorId = vendorId;
+            await this.#deps
+              .patchSessionMetadata(tenantForMeta, sessionId, {
+                [VENDOR_SESSION_KEY]: { harness: VENDOR_HARNESS, session_id: vendorId },
+              })
+              .catch(() => {});
+          }
           continue;
         }
         if (msg.type === "assistant") {
@@ -1530,6 +1793,10 @@ export class ClaudeAgentSdkHarness {
                 ...(streamedId ? { message_id: streamedId } : {}),
                 content: [{ type: "text", text: block.text }],
               } as SessionEvent);
+            } else if (block.type === "tool_use" && askNames.has(block.name) && policyDenies(askNames.get(block.name)!) === null) {
+              // An ask-gated call (G5): recorded once for the user's approval;
+              // its placeholder result below is never logged.
+              approvals.fromStream(block.id, askNames.get(block.name)!, (block.input ?? {}) as Record<string, unknown>);
             } else if (block.type === "tool_use") {
               runtime.broadcast({
                 type: "agent.tool_use",
@@ -1555,6 +1822,7 @@ export class ClaudeAgentSdkHarness {
             for (const block of content) {
               if (block && typeof block === "object" && (block as { type?: string }).type === "tool_result") {
                 const tr = block as { tool_use_id: string; content?: unknown };
+                if (approvals.suppressResult(tr.tool_use_id)) continue;
                 runtime.broadcast({
                   type: "agent.tool_result",
                   tool_use_id: tr.tool_use_id,
@@ -1585,6 +1853,16 @@ export class ClaudeAgentSdkHarness {
       }
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
+      // A resumed Claude Code session that never started (deleted or unknown
+      // to this machine, G9): nothing ran, so start a new one seeded from the
+      // session log instead of failing every turn on the same stored id. A
+      // turn the isolation checks stopped (they abort first) is not retried.
+      const resumeNeverStarted =
+        !!resumeId &&
+        !sawInit &&
+        !(err instanceof ForeignToolsError) &&
+        !abort.signal.aborted &&
+        !runtime.abortSignal?.aborted;
       // Foreign tools at init, nothing run yet: remove them by name and start
       // the turn again instead of failing it (see learnedForeignTools). Only
       // when every one is a name not already being removed: one that is
@@ -1610,6 +1888,8 @@ export class ClaudeAgentSdkHarness {
             `removing by name and restarting the turn. Add to CLAUDE_CODE_BUILTIN_TOOLS.`,
         );
         restartTurn = true;
+      } else if (resumeNeverStarted) {
+        resumeFailed = true;
       } else {
         runtime.broadcast({ type: "session.error", error: message } as SessionEvent);
         throw err;
@@ -1639,7 +1919,19 @@ export class ClaudeAgentSdkHarness {
         runtime.broadcast({ type: "session.error", error: message } as SessionEvent);
         throw new Error(message);
       }
-      return this.run(ctx, restart + 1);
+      return this.run(ctx, restart + 1, opts);
+    }
+    if (resumeFailed) {
+      sdkSessions.delete(sessionId);
+      if (storedVendorId && this.#deps.patchSessionMetadata) {
+        await this.#deps.patchSessionMetadata(tenantForMeta, sessionId, { [VENDOR_SESSION_KEY]: null }).catch(() => {});
+      }
+      runtime.broadcast({
+        type: "session.warning",
+        source: "vendor_session",
+        message: "Claude Code's saved conversation could not be resumed; continuing from the session log.",
+      } as SessionEvent);
+      return this.run(ctx, restart, { noResume: true });
     }
 
     // The endLiveText closure lives inside the try; any stream that died

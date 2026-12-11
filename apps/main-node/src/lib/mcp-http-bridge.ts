@@ -32,7 +32,23 @@ export interface BridgeTool {
   inputSchema: Record<string, unknown>;
   /** Already converted JSON Schema, for platform-prepared AI SDK tools. */
   jsonSchema?: Record<string, unknown>;
-  handler: (args: Record<string, unknown>) => Promise<{ text?: string; content?: ContentBlock[]; isError?: boolean }>;
+  /** `meta` is the call's `request.params._meta` (an empty object when the
+   *  client sent none). Claude Code puts the stream's tool_use id there as
+   *  `claudecode/toolUseId` (see bridgeCallId). */
+  handler: (
+    args: Record<string, unknown>,
+    meta: Record<string, unknown>,
+  ) => Promise<{ text?: string; content?: ContentBlock[]; isError?: boolean }>;
+}
+
+/** The `_meta` key under which Claude Code sends a bridged call's tool_use id:
+ *  the same id as the `tool_use` block in its message stream. */
+export const CLAUDE_TOOL_USE_ID_META = "claudecode/toolUseId";
+
+/** The vendor's id for a bridged call, when the client sent one in `_meta`. */
+export function bridgeCallId(meta: Record<string, unknown> | undefined, key = CLAUDE_TOOL_USE_ID_META): string | undefined {
+  const v = meta?.[key];
+  return typeof v === "string" && v.length > 0 && v.length <= 200 ? v : undefined;
 }
 
 export interface McpHttpBridge {
@@ -64,7 +80,11 @@ export async function startMcpHttpBridge(
         const args = request.params.arguments ?? {};
         // JSON-schema tools validate with the original AI SDK schema in their handler.
         const parsed = t.jsonSchema ? args : z.object(t.inputSchema as z.ZodRawShape).parse(args);
-        const r = await t.handler(parsed);
+        const rawMeta = (request.params as { _meta?: unknown })._meta;
+        const meta = rawMeta && typeof rawMeta === "object" && !Array.isArray(rawMeta)
+          ? (rawMeta as Record<string, unknown>)
+          : {};
+        const r = await t.handler(parsed, meta);
         return { content: r.content ?? [{ type: "text" as const, text: r.text ?? "" }],
           ...(r.isError ? { isError: true } : {}) };
       } catch (err) {
