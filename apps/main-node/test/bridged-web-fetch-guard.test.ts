@@ -33,6 +33,8 @@ beforeAll(async () => {
       res.writeHead(302, { location: `http://10.0.0.9:${port}/secret` }).end();
     } else if (req.url === "/down") {
       res.writeHead(503, { "content-type": "text/html" }).end("<p>maintenance</p>");
+    } else if (req.url === "/private-repo") {
+      res.writeHead(401, { "content-type": "text/plain" }).end("sign in first");
     } else if (req.url === "/secret") {
       res.writeHead(200, { "content-type": "text/plain" }).end("HOST SECRET");
     } else {
@@ -101,6 +103,26 @@ describe("bridged web_fetch on a non-isolated sandbox, through the real guarded 
     expect(out).toContain("HTTP 503");
     expect(out).toContain("maintenance");
     expect(box.exec).toEqual([]);
+  });
+
+  it("a 401 is retried from a remote sandbox, whose proxy adds the session's credentials, and nowhere else", async () => {
+    const url = `http://public.test:${port}/private-repo`;
+    const remote = recordingSandbox(true);
+    const tools = await buildTools(agent, remote.sandbox, { toMarkdown: okMarkdown as never, webFetch: guarded });
+    const out = String(await (tools.web_fetch as any).execute({ url }, opts));
+    expect(remote.exec).toHaveLength(1);
+    expect(remote.exec[0]).toContain(url);
+    expect(remote.exec[0]).toContain("--max-redirs 0");
+    expect(out).toContain("via curl");
+
+    // This host's own "sandbox", and the bridged form: the 401 is the answer.
+    const local = recordingSandbox(false);
+    const localTools = await buildTools(agent, local.sandbox, { toMarkdown: okMarkdown as never, webFetch: guarded });
+    expect(String(await (localTools.web_fetch as any).execute({ url }, opts))).toContain("HTTP 401");
+    expect(local.exec).toEqual([]);
+    const bridged = await servedWebFetch(true);
+    expect(await bridged.run(url)).toContain("HTTP 401");
+    expect(bridged.box.exec).toEqual([]);
   });
 
   it("an unresolvable host is an error, not a curl fallback", async () => {

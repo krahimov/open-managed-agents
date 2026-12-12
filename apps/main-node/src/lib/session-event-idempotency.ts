@@ -11,8 +11,14 @@
  *    first request's `claimId`, so its events carry the same ids and the
  *    durable input queue drops whatever the first request already queued;
  *  - `done` with the response the first request got (a repeat gets it back);
- *  - released (deleted) when the first request appended nothing, so the
- *    client may retry under the same key.
+ *  - released (deleted) when the first request provably appended nothing, so
+ *    the client may retry under the same key;
+ *  - abandoned (still `pending`, open to takeover at once) when the append
+ *    failed without saying whether it was stored: the retry re-appends under
+ *    the same event ids.
+ * Every claim and every takeover gets its own `lease`. Only the current
+ * lease can settle the row, so a request that stalled past the takeover can
+ * neither free nor overwrite its successor's claim.
  * The body's SHA-256 is kept so a different body under the same key is
  * refused (422) instead of being answered with another request's response.
  *
@@ -22,6 +28,7 @@
  * BIGINT as a string, so every number read back goes through Number().
  */
 
+import { randomUUID } from "node:crypto";
 import type { SqlClient } from "@open-managed-agents/sql-client";
 import type {
   SessionEventIdempotencyBegin,
@@ -44,6 +51,7 @@ export interface NodeSessionEventIdempotencyDeps {
 }
 
 type Key = { tenantId: string; sessionId: string; key: string };
+type Lease = Key & { lease: string };
 
 export class NodeSessionEventIdempotency implements SessionEventIdempotencyStore {
   #lastPrune = 0;
@@ -70,6 +78,7 @@ export class NodeSessionEventIdempotency implements SessionEventIdempotencyStore
         response_status INTEGER,
         response_body TEXT,
         response_content_type TEXT,
+        lease TEXT NOT NULL,
         created_at ${int} NOT NULL,
         completed_at ${int},
         PRIMARY KEY (tenant_id, session_id, idem_key)
@@ -92,16 +101,17 @@ export class NodeSessionEventIdempotency implements SessionEventIdempotencyStore
       )
       .bind(input.tenantId, input.sessionId, input.key, cutoff)
       .run();
+    const lease = randomUUID();
     const claimed = await sql
       .prepare(
         `INSERT INTO session_event_idempotency
-           (tenant_id, session_id, idem_key, fingerprint, state, created_at)
-         VALUES (?, ?, ?, ?, 'pending', ?)
+           (tenant_id, session_id, idem_key, fingerprint, state, lease, created_at)
+         VALUES (?, ?, ?, ?, 'pending', ?, ?)
          ON CONFLICT (tenant_id, session_id, idem_key) DO NOTHING`,
       )
-      .bind(input.tenantId, input.sessionId, input.key, input.fingerprint, now)
+      .bind(input.tenantId, input.sessionId, input.key, input.fingerprint, lease, now)
       .run();
-    if ((claimed.meta.changes ?? 0) > 0) return { state: "new", claimId: String(now) };
+    if ((claimed.meta.changes ?? 0) > 0) return { state: "new", claimId: String(now), lease };
 
     const row = await sql
       .prepare(
@@ -124,18 +134,19 @@ export class NodeSessionEventIdempotency implements SessionEventIdempotencyStore
     if (row.fingerprint !== input.fingerprint) return { state: "mismatch" };
     if (row.state !== "done") {
       if (!input.takeover) return { state: "in_progress" };
-      // While pending, completed_at holds the time of the last takeover, so
-      // only one repeat wins and created_at (the claim id) never changes.
+      // While pending, completed_at holds the time of the last takeover (0:
+      // abandoned), so only one repeat wins and created_at (the claim id)
+      // never changes.
       const taken = await sql
         .prepare(
-          `UPDATE session_event_idempotency SET completed_at = ?
+          `UPDATE session_event_idempotency SET completed_at = ?, lease = ?
             WHERE tenant_id = ? AND session_id = ? AND idem_key = ? AND state = 'pending'
               AND COALESCE(completed_at, created_at) <= ?`,
         )
-        .bind(now, input.tenantId, input.sessionId, input.key, now - STALE_PENDING_MS)
+        .bind(now, lease, input.tenantId, input.sessionId, input.key, now - STALE_PENDING_MS)
         .run();
       return (taken.meta.changes ?? 0) > 0
-        ? { state: "new", claimId: String(Number(row.created_at)) }
+        ? { state: "new", claimId: String(Number(row.created_at)), lease }
         : { state: "in_progress" };
     }
     return {
@@ -146,24 +157,34 @@ export class NodeSessionEventIdempotency implements SessionEventIdempotencyStore
     };
   }
 
-  async finish(input: Key & { status: number; body: string; contentType: string | null }): Promise<void> {
+  async finish(input: Lease & { status: number; body: string; contentType: string | null }): Promise<void> {
     await this.deps.sql
       .prepare(
         `UPDATE session_event_idempotency
             SET state = 'done', response_status = ?, response_body = ?, response_content_type = ?, completed_at = ?
-          WHERE tenant_id = ? AND session_id = ? AND idem_key = ?`,
+          WHERE tenant_id = ? AND session_id = ? AND idem_key = ? AND state = 'pending' AND lease = ?`,
       )
-      .bind(input.status, input.body, input.contentType, this.#now(), input.tenantId, input.sessionId, input.key)
+      .bind(input.status, input.body, input.contentType, this.#now(), input.tenantId, input.sessionId, input.key, input.lease)
       .run();
   }
 
-  async release(input: Key): Promise<void> {
+  async abandon(input: Lease): Promise<void> {
+    await this.deps.sql
+      .prepare(
+        `UPDATE session_event_idempotency SET completed_at = 0
+          WHERE tenant_id = ? AND session_id = ? AND idem_key = ? AND state = 'pending' AND lease = ?`,
+      )
+      .bind(input.tenantId, input.sessionId, input.key, input.lease)
+      .run();
+  }
+
+  async release(input: Lease): Promise<void> {
     await this.deps.sql
       .prepare(
         `DELETE FROM session_event_idempotency
-          WHERE tenant_id = ? AND session_id = ? AND idem_key = ? AND state = 'pending'`,
+          WHERE tenant_id = ? AND session_id = ? AND idem_key = ? AND state = 'pending' AND lease = ?`,
       )
-      .bind(input.tenantId, input.sessionId, input.key)
+      .bind(input.tenantId, input.sessionId, input.key, input.lease)
       .run();
   }
 

@@ -1250,12 +1250,17 @@ export async function buildTools(
             const buf = await r.arrayBuffer();
             const ct = r.headers.get("content-type") || "text/html";
             const rawBody = () => truncateResult(new TextDecoder().decode(buf).slice(0, cap));
-            if (!r.ok) {
+            // A remote sandbox's own requests can carry the session's vault
+            // credentials (its outbound proxy adds them); this download never
+            // does. So a page that wants a sign-in (or hides behind a 404
+            // without one) is asked for once more from there.
+            const signInMayHelp = r.status === 401 || r.status === 403 || r.status === 404;
+            if (!r.ok && !(signInMayHelp && !sandboxFree && sandboxHasOwnNetwork)) {
               // The answer is the site's: fetching it again from the
               // sandbox would only repeat it (and skip the guard).
               return `Error: the site answered HTTP ${r.status} for ${url}\n\n${truncate(rawBody())}`;
             }
-            if (env.toMarkdown) {
+            if (r.ok && env.toMarkdown) {
               const name = (() => {
                 try {
                   const path = new URL(r.url || url).pathname;
@@ -1277,7 +1282,7 @@ export async function buildTools(
                 console.warn(`[web_fetch] toMarkdown threw for ${url}: ${(convErr as Error).message}`);
               }
             }
-            if (markdown === null) {
+            if (r.ok && markdown === null) {
               // The page is already here (through the guard): its raw text
               // is the fallback, not a second download.
               markdown = `${rawNote}\n\n${rawBody()}`;

@@ -171,8 +171,9 @@ export interface SessionLifecycleHooks {
 /** What an `Idempotency-Key` claim found (see SessionEventIdempotencyStore). */
 export type SessionEventIdempotencyBegin =
   /** `claimId` is the same for every request that works on this claim (the
-   *  first one, and one that took it over after a crash). */
-  | { state: "new"; claimId: string }
+   *  first one, and one that took it over after a crash). `lease` is this
+   *  request's own: only the current lease can settle the claim. */
+  | { state: "new"; claimId: string; lease: string }
   | { state: "replay"; status: number; body: string; contentType: string | null }
   | { state: "in_progress" }
   | { state: "mismatch" };
@@ -182,7 +183,9 @@ export type SessionEventIdempotencyBegin =
  * per (tenant, session, key), for the store's window (Node: 24 h).
  * `begin` claims the key (or reports what an earlier request left);
  * `finish` stores the response the claiming request returned; `release`
- * frees a claim whose request appended nothing.
+ * frees a claim whose request provably appended nothing; `abandon` keeps the
+ * claim (and its event ids) but lets the next repeat take it over at once.
+ * All three do nothing when another request has since taken the claim over.
  */
 export interface SessionEventIdempotencyStore {
   begin(input: {
@@ -197,11 +200,13 @@ export interface SessionEventIdempotencyStore {
     tenantId: string;
     sessionId: string;
     key: string;
+    lease: string;
     status: number;
     body: string;
     contentType: string | null;
   }): Promise<void>;
-  release(input: { tenantId: string; sessionId: string; key: string }): Promise<void>;
+  release(input: { tenantId: string; sessionId: string; key: string; lease: string }): Promise<void>;
+  abandon(input: { tenantId: string; sessionId: string; key: string; lease: string }): Promise<void>;
 }
 
 /** Events the runtime's input queue stores once per event id, so appending
@@ -1105,7 +1110,9 @@ export function buildSessionRoutes(deps: SessionRoutesDeps) {
 
     // Optional Idempotency-Key (only where the runtime keeps a record).
     const rawKey = deps.idempotency ? c.req.header("idempotency-key") : undefined;
-    let claim: { tenantId: string; sessionId: string; key: string } | null = null;
+    let claim: { tenantId: string; sessionId: string; key: string; lease: string } | null = null;
+    /** The queue stores each of these events once per id, so re-appending is safe. */
+    const reappendable = body.events.every((ev) => ID_DEDUPED_EVENT_TYPES.has(ev.type));
     if (rawKey !== undefined && deps.idempotency) {
       const key = rawKey.trim();
       if (!IDEMPOTENCY_KEY.test(key)) {
@@ -1117,7 +1124,7 @@ export function buildSessionRoutes(deps: SessionRoutesDeps) {
         sessionId: id,
         key,
         fingerprint,
-        takeover: body.events.every((ev) => ID_DEDUPED_EVENT_TYPES.has(ev.type)),
+        takeover: reappendable,
       });
       if (found.state === "replay") {
         return new Response(found.body === "" ? null : found.body, {
@@ -1134,7 +1141,7 @@ export function buildSessionRoutes(deps: SessionRoutesDeps) {
       if (found.state === "in_progress") {
         return c.json({ error: "A request with this Idempotency-Key is still being processed" }, 409);
       }
-      claim = { tenantId: t, sessionId: id, key };
+      claim = { tenantId: t, sessionId: id, key, lease: found.lease };
       // Ids fixed by the claim: a request that takes it over after a crash
       // re-appends the same ids, and the queue keeps the first.
       for (const [i, ev] of body.events.entries()) {
@@ -1146,10 +1153,29 @@ export function buildSessionRoutes(deps: SessionRoutesDeps) {
     }
     const store = deps.idempotency;
     /** The response, recorded against the key when anything was appended
-     *  (a repeat must not append again); otherwise the key is freed. */
+     *  (a repeat must not append again); the key is freed only when the
+     *  runtime refused the events. */
     let appended = 0;
+    /** An append failed without saying whether it was stored. The claim is
+     *  never freed (a fresh one would mint new event ids, so a second turn):
+     *  a retry takes it over under the same ids, or, where the runtime can't
+     *  drop a duplicate, gets this failure back. */
+    const settleUnknown = async (): Promise<void> => {
+      if (!claim || !store) return;
+      if (reappendable) return store.abandon(claim);
+      return store.finish({
+        ...claim,
+        status: 500,
+        body: JSON.stringify({ error: "The events may have been accepted, in full or in part" }),
+        contentType: "application/json",
+      });
+    };
     const settle = async (res: Response): Promise<Response> => {
       if (!claim || !store) return res;
+      if (res.status >= 500) {
+        await settleUnknown();
+        return res;
+      }
       if (appended === 0) {
         await store.release(claim);
         return res;
@@ -1162,19 +1188,7 @@ export function buildSessionRoutes(deps: SessionRoutesDeps) {
     try {
       return await settle(await appendUserEvents());
     } catch (err) {
-      if (claim && store) {
-        if (appended === 0) await store.release(claim).catch(() => undefined);
-        else {
-          await store
-            .finish({
-              ...claim,
-              status: 500,
-              body: JSON.stringify({ error: "The events were only partly accepted" }),
-              contentType: "application/json",
-            })
-            .catch(() => undefined);
-        }
-      }
+      await settleUnknown().catch(() => undefined);
       throw err;
     }
 

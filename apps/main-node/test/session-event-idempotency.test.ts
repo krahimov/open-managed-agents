@@ -18,6 +18,7 @@ import {
   NodeSessionEventIdempotency,
   STALE_PENDING_MS,
 } from "../src/lib/session-event-idempotency.js";
+import { NodeSessionWorkQueue } from "../src/lib/node-session-work-queue.js";
 
 const TENANT = "default";
 const msg = (text: string, extra: object = {}) => ({ events: [{ type: "user.message", content: [{ type: "text", text }], ...extra }] });
@@ -201,6 +202,61 @@ describe("POST /v1/sessions/:id/events — Idempotency-Key", () => {
     expect(states.map((s) => s.state).sort()).toEqual(["in_progress", "in_progress", "new"]);
   });
 
+  it("an append that fails after the queue stored the event is retried under the same id (one input, real queue)", async () => {
+    const { store, db } = await sqliteStore();
+    const sql = new BetterSqlite3SqlClient(db);
+    // enqueue inserts the row, then reads it back: that read fails once.
+    let failRead = true;
+    const flaky: SqlClient = new Proxy(sql, {
+      get(target, prop) {
+        if (prop === "prepare") {
+          return (q: string) => {
+            if (failRead && q.includes("SELECT id, pending_seq, created_at FROM session_work_items")) {
+              failRead = false;
+              throw new Error("connection lost");
+            }
+            return target.prepare(q);
+          };
+        }
+        const v = Reflect.get(target, prop) as unknown;
+        return typeof v === "function" ? (v as (...a: unknown[]) => unknown).bind(target) : v;
+      },
+    });
+    const queue = new NodeSessionWorkQueue({ sql: flaky, dialect: "sqlite", run: async () => {} });
+    await queue.ensureSchema();
+    const { post, s1 } = await makeApp({
+      store,
+      append: async (sessionId, event) => {
+        await queue.enqueue({ tenantId: TENANT, sessionId, agentId: "agent_1", event: event as never });
+        return { status: 202, body: '{"accepted":true}' };
+      },
+    });
+    expect((await post(s1, msg("go"), "k1")).status).toBe(500);
+    // No two-minute wait: the claim was abandoned, not left to go stale.
+    expect((await post(s1, msg("go"), "k1")).status).toBe(202);
+    expect(await queue.listPending(s1)).toHaveLength(1);
+    expect((await post(s1, msg("go"), "k1")).headers.get("idempotent-replayed")).toBe("true");
+    expect(await queue.listPending(s1)).toHaveLength(1);
+  });
+
+  it("an unknown append of an event the queue can't dedupe is never repeated: the failure is replayed", async () => {
+    const { store } = await sqliteStore();
+    let calls = 0;
+    const { post, s1 } = await makeApp({ store, append: async () => { calls++; throw new Error("connection lost"); } });
+    const stop = { events: [{ type: "user.interrupt" }] };
+    expect((await post(s1, stop, "k1")).status).toBe(500);
+    const again = await post(s1, stop, "k1");
+    expect(again.status).toBe(500);
+    expect(again.headers.get("idempotent-replayed")).toBe("true");
+    expect(calls).toBe(1);
+  });
+
+  it("a request that stalled past the takeover can't free or overwrite its successor's claim", async () => {
+    let now = 1_000_000;
+    const { store } = await sqliteStore(() => now);
+    await staleOwnerCannotSettle(store, "s", (ms) => { now += ms; });
+  });
+
   it("an empty or oversized key is a 400", async () => {
     const { store } = await sqliteStore();
     const { post, appended, s1 } = await makeApp({ store });
@@ -216,6 +272,28 @@ describe("POST /v1/sessions/:id/events — Idempotency-Key", () => {
     expect(appended).toHaveLength(2);
   });
 });
+
+/** A claims and stalls; B takes over; A's late release and finish must change nothing. */
+async function staleOwnerCannotSettle(store: NodeSessionEventIdempotency, sessionId: string, advance: (ms: number) => void) {
+  const k = { tenantId: TENANT, sessionId, key: "lease-key" };
+  const begin = () => store.begin({ ...k, fingerprint: "f", takeover: true });
+  const a = await begin();
+  advance(STALE_PENDING_MS);
+  const b = await begin();
+  if (a.state !== "new" || b.state !== "new") throw new Error(`${a.state}/${b.state}`);
+  expect(b.claimId).toBe(a.claimId);
+  expect(b.lease).not.toBe(a.lease);
+
+  await store.release({ ...k, lease: a.lease });
+  expect((await begin()).state).toBe("in_progress");
+  await store.abandon({ ...k, lease: a.lease });
+  expect((await begin()).state).toBe("in_progress");
+  await store.finish({ ...k, lease: a.lease, status: 500, body: "stale", contentType: null });
+  expect((await begin()).state).toBe("in_progress");
+  await store.finish({ ...k, lease: b.lease, status: 202, body: "", contentType: null });
+  await store.finish({ ...k, lease: a.lease, status: 500, body: "stale", contentType: null });
+  expect(await begin()).toEqual({ state: "replay", status: 202, body: "", contentType: null });
+}
 
 async function fingerprintOf(body: unknown): Promise<string> {
   const bytes = new TextEncoder().encode(JSON.stringify(body));
@@ -243,14 +321,38 @@ const pgEnabled = PG_URL.startsWith("postgres://") || PG_URL.startsWith("postgre
     await store.ensureSchema();
     await store.ensureSchema();
     const k = { tenantId: TENANT, sessionId: sid, key: "pg-key" };
-    expect(await store.begin({ ...k, fingerprint: "f1" })).toEqual({ state: "new" });
+    const claimed = async () => {
+      const r = await store.begin({ ...k, fingerprint: "f1" });
+      expect(r).toEqual({ state: "new", claimId: String(t), lease: expect.any(String) });
+      return r.state === "new" ? r.lease : "";
+    };
+    let lease = await claimed();
     expect(await store.begin({ ...k, fingerprint: "f1" })).toEqual({ state: "in_progress" });
-    await store.finish({ ...k, status: 202, body: "", contentType: null });
+    await store.finish({ ...k, lease, status: 202, body: "", contentType: null });
     expect(await store.begin({ ...k, fingerprint: "f1" })).toEqual({ state: "replay", status: 202, body: "", contentType: null });
     expect(await store.begin({ ...k, fingerprint: "f2" })).toEqual({ state: "mismatch" });
     t += IDEMPOTENCY_WINDOW_MS + 1;
-    expect(await store.begin({ ...k, fingerprint: "f1" })).toEqual({ state: "new" });
-    await store.release(k);
-    expect(await store.begin({ ...k, fingerprint: "f1" })).toEqual({ state: "new" });
+    lease = await claimed();
+    await store.release({ ...k, lease });
+    await claimed();
+  });
+
+  it("concurrent repeats: one claims, one takes a stale claim over", async () => {
+    let t = Date.now();
+    const store = new NodeSessionEventIdempotency({ sql, dialect: "postgres", now: () => t });
+    const go = () => Promise.all(Array.from({ length: 8 }, () =>
+      store.begin({ tenantId: TENANT, sessionId: sid, key: "pg-race", fingerprint: "f", takeover: true })));
+    const first = (await go()).filter((r) => r.state === "new");
+    expect(first).toHaveLength(1);
+    t += STALE_PENDING_MS;
+    const second = (await go()).filter((r) => r.state === "new");
+    expect(second).toHaveLength(1);
+    expect((second[0] as { claimId: string }).claimId).toBe((first[0] as { claimId: string }).claimId);
+  });
+
+  it("a stale owner can't settle", async () => {
+    let t = Date.now();
+    const store = new NodeSessionEventIdempotency({ sql, dialect: "postgres", now: () => t });
+    await staleOwnerCannotSettle(store, sid, (ms) => { t += ms; });
   });
 });
