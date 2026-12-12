@@ -86,6 +86,18 @@ export class NodeSessionEventIdempotency implements SessionEventIdempotencyStore
       CREATE INDEX IF NOT EXISTS idx_session_event_idempotency_created
         ON session_event_idempotency(created_at);
     `);
+    // Tables from before leases. A row without one can't be settled by the
+    // request that made it (its process is gone); a pending one is taken over.
+    if (this.deps.dialect === "postgres") {
+      await this.deps.sql.exec(
+        `ALTER TABLE session_event_idempotency ADD COLUMN IF NOT EXISTS lease TEXT NOT NULL DEFAULT ''`,
+      );
+      return;
+    }
+    const cols = await this.deps.sql.prepare(`PRAGMA table_info(session_event_idempotency)`).all<{ name: string }>();
+    if (!(cols.results ?? []).some((c) => c.name === "lease")) {
+      await this.deps.sql.exec(`ALTER TABLE session_event_idempotency ADD COLUMN lease TEXT NOT NULL DEFAULT ''`);
+    }
   }
 
   async begin(input: Key & { fingerprint: string; takeover?: boolean }): Promise<SessionEventIdempotencyBegin> {

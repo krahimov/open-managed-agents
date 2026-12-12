@@ -257,6 +257,12 @@ describe("POST /v1/sessions/:id/events — Idempotency-Key", () => {
     await staleOwnerCannotSettle(store, "s", (ms) => { now += ms; });
   });
 
+  it("a table from before leases is upgraded, keeps its records, and a pending one is taken over", async () => {
+    const db = new Database(":memory:");
+    db.exec(LEGACY_TABLE);
+    await upgradesLegacyTable(new BetterSqlite3SqlClient(db), "sqlite", "s");
+  });
+
   it("an empty or oversized key is a 400", async () => {
     const { store } = await sqliteStore();
     const { post, appended, s1 } = await makeApp({ store });
@@ -272,6 +278,37 @@ describe("POST /v1/sessions/:id/events — Idempotency-Key", () => {
     expect(appended).toHaveLength(2);
   });
 });
+
+/** The table as first shipped on this branch (ee8352c08), without `lease`. */
+const LEGACY_TABLE = `
+  CREATE TABLE session_event_idempotency (
+    tenant_id TEXT NOT NULL, session_id TEXT NOT NULL, idem_key TEXT NOT NULL,
+    fingerprint TEXT NOT NULL, state TEXT NOT NULL,
+    response_status INTEGER, response_body TEXT, response_content_type TEXT,
+    created_at BIGINT NOT NULL, completed_at BIGINT,
+    PRIMARY KEY (tenant_id, session_id, idem_key)
+  );`;
+async function upgradesLegacyTable(sql: SqlClient, dialect: "sqlite" | "postgres", sessionId: string) {
+  let now = 2_000_000_000_000;
+  for (const [key, state] of [["done-key", "done"], ["pending-key", "pending"]]) {
+    await sql
+      .prepare(`INSERT INTO session_event_idempotency (tenant_id, session_id, idem_key, fingerprint, state, response_status, response_body, created_at) VALUES (?, ?, ?, 'f', ?, 202, '', ?)`)
+      .bind(TENANT, sessionId, key, state, now)
+      .run();
+  }
+  const store = new NodeSessionEventIdempotency({ sql, dialect, now: () => now });
+  await store.ensureSchema();
+  await store.ensureSchema();
+  const begin = (key: string) => store.begin({ tenantId: TENANT, sessionId, key, fingerprint: "f", takeover: true });
+  expect((await begin("fresh-key")).state).toBe("new");
+  expect((await begin("done-key")).state).toBe("replay");
+  expect((await begin("pending-key")).state).toBe("in_progress");
+  now += STALE_PENDING_MS;
+  const taken = await begin("pending-key");
+  if (taken.state !== "new") throw new Error(taken.state);
+  await store.finish({ tenantId: TENANT, sessionId, key: "pending-key", lease: taken.lease, status: 202, body: "", contentType: null });
+  expect((await begin("pending-key")).state).toBe("replay");
+}
 
 /** A claims and stalls; B takes over; A's late release and finish must change nothing. */
 async function staleOwnerCannotSettle(store: NodeSessionEventIdempotency, sessionId: string, advance: (ms: number) => void) {
@@ -348,6 +385,12 @@ const pgEnabled = PG_URL.startsWith("postgres://") || PG_URL.startsWith("postgre
     const second = (await go()).filter((r) => r.state === "new");
     expect(second).toHaveLength(1);
     expect((second[0] as { claimId: string }).claimId).toBe((first[0] as { claimId: string }).claimId);
+  });
+
+  it("a table from before leases is upgraded", async () => {
+    await sql.exec(`DROP TABLE IF EXISTS session_event_idempotency`);
+    await sql.exec(LEGACY_TABLE);
+    await upgradesLegacyTable(sql, "postgres", sid);
   });
 
   it("a stale owner can't settle", async () => {
