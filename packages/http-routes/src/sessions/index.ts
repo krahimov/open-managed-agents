@@ -19,6 +19,7 @@ import {
   generateFileId,
   generateEventId,
   guessSessionOutputMime,
+  isSafeSessionOutputPath,
   REASONING_LEVELS,
   isReasoningLevel,
   withVaultMcpServers,
@@ -167,6 +168,59 @@ export interface SessionLifecycleHooks {
   }) => Promise<unknown>;
 }
 
+/** What an `Idempotency-Key` claim found (see SessionEventIdempotencyStore). */
+export type SessionEventIdempotencyBegin =
+  /** `claimId` is the same for every request that works on this claim (the
+   *  first one, and one that took it over after a crash). `lease` is this
+   *  request's own: only the current lease can settle the claim. */
+  | { state: "new"; claimId: string; lease: string }
+  | { state: "replay"; status: number; body: string; contentType: string | null }
+  | { state: "in_progress" }
+  | { state: "mismatch" };
+
+/**
+ * Persisted record of `Idempotency-Key` on POST /v1/sessions/:id/events,
+ * per (tenant, session, key), for the store's window (Node: 24 h).
+ * `begin` claims the key (or reports what an earlier request left);
+ * `finish` stores the response the claiming request returned; `release`
+ * frees a claim whose request provably appended nothing; `abandon` keeps the
+ * claim (and its event ids) but lets the next repeat take it over at once.
+ * All three do nothing when another request has since taken the claim over.
+ */
+export interface SessionEventIdempotencyStore {
+  begin(input: {
+    tenantId: string;
+    sessionId: string;
+    key: string;
+    fingerprint: string;
+    /** A repeat may take over a claim its request abandoned (process died). */
+    takeover?: boolean;
+  }): Promise<SessionEventIdempotencyBegin>;
+  finish(input: {
+    tenantId: string;
+    sessionId: string;
+    key: string;
+    lease: string;
+    status: number;
+    body: string;
+    contentType: string | null;
+  }): Promise<void>;
+  release(input: { tenantId: string; sessionId: string; key: string; lease: string }): Promise<void>;
+  abandon(input: { tenantId: string; sessionId: string; key: string; lease: string }): Promise<void>;
+}
+
+/** Events the runtime's input queue stores once per event id, so appending
+ *  them again under the same id is a no-op. */
+const ID_DEDUPED_EVENT_TYPES = new Set(["user.message", "user.tool_confirmation", "user.custom_tool_result"]);
+
+/** An Idempotency-Key: 1–255 printable ASCII characters. */
+const IDEMPOTENCY_KEY = /^[\x20-\x7E]{1,255}$/;
+
+async function sha256Hex(text: string): Promise<string> {
+  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(text));
+  return Array.from(new Uint8Array(digest)).map((b) => b.toString(16).padStart(2, "0")).join("");
+}
+
 export interface SessionRoutesDeps {
   services: RouteServicesArg;
   /** Per-request SessionRouter — CF resolves per-tenant; Node returns
@@ -196,6 +250,28 @@ export interface SessionRoutesDeps {
    *  optional — Node leaves them undefined and the package degrades
    *  gracefully (no-op). */
   lifecycle?: SessionLifecycleHooks;
+  /**
+   * Per-session engine override (`metadata.harness`, with `metadata.model`).
+   * Returns an error message (→ 400) or null. Runs on create when the
+   * metadata names a harness, and on update when the merged metadata does
+   * (the update also has to find the session idle). Absent: the runtime
+   * has no per-session engine, and `metadata.harness` stays plain metadata.
+   */
+  checkSessionEngineOverride?: (input: {
+    tenantId: string;
+    /** The agent config the session runs (its snapshot on update). */
+    agent: AgentConfig;
+    /** The session's metadata as it will be stored. */
+    metadata: Record<string, unknown>;
+  }) => Promise<string | null>;
+  /**
+   * Optional `Idempotency-Key` support on POST /:id/events. Absent: the
+   * header is ignored (no runtime change). Present: a repeat of a key for
+   * the same session returns the first response (`Idempotent-Replayed:
+   * true`) and appends nothing; a different body under it is a 422; a
+   * repeat while the first is still running is a 409.
+   */
+  idempotency?: SessionEventIdempotencyStore;
 }
 
 function resolveRouter(
@@ -222,6 +298,8 @@ function snapshotToSessionAgent(
   const {
     aux_model: _a,
     harness: _h,
+    sdk_tools: _st,
+    allowed_harnesses: _ah,
     runtime_binding: _rb,
     appendable_prompts: _ap,
     callable_agents,
@@ -361,7 +439,48 @@ export function invalidSessionModelOverride(
   if (m !== undefined && m !== null && (typeof m !== "string" || !m.trim())) {
     return "metadata.model must be a non-empty model card model_id";
   }
+  const h = metadata.harness;
+  if (h !== undefined && h !== null && (typeof h !== "string" || !/^[a-z0-9][a-z0-9_.-]{0,63}$/.test(h))) {
+    return "metadata.harness must be a harness name";
+  }
   return null;
+}
+
+/** A per-session engine override in a metadata blob (`metadata.harness`). */
+function harnessOverrideOf(metadata: Record<string, unknown> | null | undefined): string | null {
+  const h = metadata?.harness;
+  return typeof h === "string" && h ? h : null;
+}
+
+/**
+ * Engine-owned metadata keys (`_oma_*`, e.g. the claude-agent-sdk harness's
+ * `_oma_vendor_session`): only the engine writes them. Dropped from what an
+ * API caller sends, so a copied or hand-set value can't point a session at
+ * another session's vendor conversation.
+ */
+function withoutEngineKeys(
+  metadata: Record<string, unknown> | undefined,
+): Record<string, unknown> | undefined {
+  if (!metadata || typeof metadata !== "object" || Array.isArray(metadata)) return metadata;
+  if (!Object.keys(metadata).some((k) => k.startsWith("_oma_"))) return metadata;
+  return Object.fromEntries(Object.entries(metadata).filter(([k]) => !k.startsWith("_oma_")));
+}
+
+/** Engine-owned keys cleared when a session changes engine: the old
+ *  vendor conversation never saw the turns the other engine ran. */
+const ENGINE_SWITCH_CLEARS = { _oma_vendor_session: null } as const;
+
+/** Session metadata after a merge write (per-key delete on null). */
+function mergedMetadata(
+  current: Record<string, unknown> | null | undefined,
+  patch: Record<string, unknown>,
+): Record<string, unknown> {
+  const out: Record<string, unknown> = { ...(current ?? {}) };
+  for (const [k, v] of Object.entries(patch)) {
+    if (v === null) delete out[k];
+    else out[k] = v;
+  }
+  return out;
 }
 
 function toApiSession(row: {
@@ -451,6 +570,7 @@ export function buildSessionRoutes(deps: SessionRoutesDeps) {
     const wrappedEnv =
       typeof body.environment === "string" ? body.environment : body.environment?.id;
     if (!agentId) return c.json({ error: "agent is required" }, 400);
+    body.metadata = withoutEngineKeys(body.metadata);
     const overrideError = invalidSessionModelOverride(body.metadata);
     if (overrideError) return c.json({ error: overrideError }, 400);
 
@@ -474,6 +594,15 @@ export function buildSessionRoutes(deps: SessionRoutesDeps) {
 
     const agentRow = await services.agents.get({ tenantId: t, agentId });
     if (!agentRow) return c.json({ error: "Agent not found" }, 404);
+
+    if (deps.checkSessionEngineOverride && body.metadata && harnessOverrideOf(body.metadata)) {
+      const engineError = await deps.checkSessionEngineOverride({
+        tenantId: t,
+        agent: agentRow,
+        metadata: mergedMetadata(null, body.metadata),
+      });
+      if (engineError) return c.json({ error: engineError }, 400);
+    }
 
     const agentIsLocalRuntime = !!agentRow.runtime_binding;
 
@@ -808,26 +937,120 @@ export function buildSessionRoutes(deps: SessionRoutesDeps) {
     }
   });
 
-  app.post("/:id", async (c) => {
+  const updateSession = async (c: Context<Vars>) => {
     const services = resolveServices(deps.services, c);
     const body = await c.req.json<{
       title?: string;
       metadata?: Record<string, unknown>;
+      /** Move an idle session to another environment (see below). */
+      environment_id?: string;
     }>();
+    body.metadata = withoutEngineKeys(body.metadata);
     const overrideError = invalidSessionModelOverride(body.metadata);
     if (overrideError) return c.json({ error: overrideError }, 400);
+    const t = c.var.tenant_id;
+    const id = c.req.param("id")!;
+
+    // Engine switch (`metadata.harness`): only while idle, effective from
+    // the next turn; checked like a create against the session's own
+    // agent snapshot. A model change under an engine override is checked
+    // against that engine too.
+    if (
+      deps.checkSessionEngineOverride &&
+      body.metadata &&
+      typeof body.metadata === "object" &&
+      ("harness" in body.metadata || "model" in body.metadata)
+    ) {
+      const sess = await services.sessions.get({ tenantId: t, sessionId: id });
+      if (!sess) return c.json({ error: "Session not found" }, 404);
+      const row = sess as unknown as {
+        agent_id: string;
+        agent_snapshot?: AgentConfig | null;
+        metadata?: Record<string, unknown> | null;
+        status?: string;
+        archived_at?: string | null;
+        terminated_at?: string | null;
+      };
+      const next = mergedMetadata(row.metadata, body.metadata);
+      const harnessChanged = harnessOverrideOf(row.metadata) !== harnessOverrideOf(next);
+      if (harnessChanged) {
+        // The vendor conversation saved for the old engine is stale from
+        // here on; the next SDK turn starts a new one seeded from the log.
+        if (row.metadata && "_oma_vendor_session" in row.metadata) {
+          body.metadata = { ...body.metadata, ...ENGINE_SWITCH_CLEARS };
+        }
+        if (row.archived_at || row.terminated_at || row.status === "terminated") {
+          return c.json({ error: "Session is closed and cannot change engine" }, 409);
+        }
+        if (row.status === "running" || row.status === "rescheduling") {
+          return c.json(
+            { error: "Session is busy. Switch its engine once it is idle.", code: "session_busy" },
+            409,
+          );
+        }
+      }
+      if (harnessOverrideOf(next) && (harnessChanged || "model" in body.metadata)) {
+        const agent =
+          row.agent_snapshot ?? (await services.agents.get({ tenantId: t, agentId: row.agent_id }));
+        if (!agent) return c.json({ error: "Agent not found" }, 404);
+        const engineError = await deps.checkSessionEngineOverride({ tenantId: t, agent, metadata: next });
+        if (engineError) return c.json({ error: engineError }, 400);
+      }
+    }
+
+    // Moving a session: the next turn runs in the new environment's sandbox
+    // (e.g. an existing chat adopting the agent's new computer). Only while
+    // idle, so no turn loses its sandbox mid-flight; the event history and
+    // streams are untouched.
+    let move: { environmentId: string; environmentSnapshot: EnvironmentConfig } | null = null;
+    if (body.environment_id !== undefined) {
+      if (typeof body.environment_id !== "string" || !body.environment_id.trim()) {
+        return c.json({ error: "environment_id must be a non-empty string" }, 400);
+      }
+      const sess = await services.sessions.get({ tenantId: t, sessionId: id });
+      if (!sess) return c.json({ error: "Session not found" }, 404);
+      const row = sess as unknown as {
+        environment_id?: string | null;
+        status?: string;
+        archived_at?: string | null;
+        terminated_at?: string | null;
+      };
+      if (row.environment_id !== body.environment_id) {
+        if (row.archived_at || row.terminated_at || row.status === "terminated") {
+          return c.json({ error: "Session is closed and cannot change environment" }, 409);
+        }
+        if (row.status === "running" || row.status === "rescheduling") {
+          return c.json(
+            { error: "Session is busy. Move it to another environment once it is idle.", code: "session_busy" },
+            409,
+          );
+        }
+        const snapshot = deps.loadEnvironment
+          ? await deps.loadEnvironment({ tenantId: t, environmentId: body.environment_id })
+          : null;
+        if (!snapshot) return c.json({ error: "Environment not found" }, 404);
+        move = { environmentId: body.environment_id, environmentSnapshot: snapshot };
+      }
+    }
     try {
       const updated = await services.sessions.update({
-        tenantId: c.var.tenant_id,
-        sessionId: c.req.param("id"),
+        tenantId: t,
+        sessionId: id,
         title: body.title,
         metadata: body.metadata,
+        ...(move ?? {}),
       });
+      if (move) {
+        const router = resolveRouter(deps.router, c);
+        await router.releaseSandbox?.(id).catch(() => undefined);
+      }
       return c.json(toApiSession(updated as never));
     } catch (err) {
       return mapSessionError(c, err);
     }
-  });
+  };
+  app.post("/:id", updateSession);
+  app.patch("/:id", updateSession);
 
   app.delete("/:id", async (c) => {
     const services = resolveServices(deps.services, c);
@@ -885,39 +1108,126 @@ export function buildSessionRoutes(deps: SessionRoutesDeps) {
       }
     }
 
-    for (const ev of body.events) {
-      let outgoing: SessionEvent = ev;
-      if (
-        (ev.type === "user.message" || ev.type === "user.custom_tool_result") &&
-        deps.lifecycle?.resolveFileIds
-      ) {
-        const e = ev as { content?: ContentBlock[] };
-        if (Array.isArray(e.content)) {
-          try {
-            const { blocks, mountFileIds } = await deps.lifecycle.resolveFileIds({
-              tenantId: t,
-              blocks: e.content,
-            });
-            outgoing = {
-              ...ev,
-              content: blocks,
-              ...(mountFileIds.length > 0 ? { _mount_file_ids: mountFileIds } : {}),
-            } as SessionEvent;
-          } catch (err) {
-            const msg = err instanceof Error ? err.message : String(err);
-            return c.json({ error: `file_id resolution failed: ${msg}` }, 400);
-          }
-        }
+    // Optional Idempotency-Key (only where the runtime keeps a record).
+    const rawKey = deps.idempotency ? c.req.header("idempotency-key") : undefined;
+    let claim: { tenantId: string; sessionId: string; key: string; lease: string } | null = null;
+    /** The queue stores each of these events once per id, so re-appending is safe. */
+    const reappendable = body.events.every((ev) => ID_DEDUPED_EVENT_TYPES.has(ev.type));
+    if (rawKey !== undefined && deps.idempotency) {
+      const key = rawKey.trim();
+      if (!IDEMPOTENCY_KEY.test(key)) {
+        return c.json({ error: "Idempotency-Key must be 1-255 printable ASCII characters" }, 400);
       }
-      const result = await router.appendEvent(id, outgoing);
-      if (result.status >= 400) {
-        return new Response(result.body, {
-          status: result.status,
-          headers: { "content-type": "application/json" },
+      const fingerprint = await sha256Hex(await c.req.text());
+      const found = await deps.idempotency.begin({
+        tenantId: t,
+        sessionId: id,
+        key,
+        fingerprint,
+        takeover: reappendable,
+      });
+      if (found.state === "replay") {
+        return new Response(found.body === "" ? null : found.body, {
+          status: found.status,
+          headers: {
+            ...(found.contentType ? { "content-type": found.contentType } : {}),
+            "idempotent-replayed": "true",
+          },
         });
       }
+      if (found.state === "mismatch") {
+        return c.json({ error: "This Idempotency-Key was already used with a different request body" }, 422);
+      }
+      if (found.state === "in_progress") {
+        return c.json({ error: "A request with this Idempotency-Key is still being processed" }, 409);
+      }
+      claim = { tenantId: t, sessionId: id, key, lease: found.lease };
+      // Ids fixed by the claim: a request that takes it over after a crash
+      // re-appends the same ids, and the queue keeps the first.
+      for (const [i, ev] of body.events.entries()) {
+        const e = ev as { type: string; id?: string };
+        if (!e.id && ID_DEDUPED_EVENT_TYPES.has(e.type)) {
+          e.id = `sevt_idem_${(await sha256Hex(`${id}\n${key}\n${found.claimId}\n${i}`)).slice(0, 32)}`;
+        }
+      }
     }
-    return c.body(null, 202);
+    const store = deps.idempotency;
+    /** The response, recorded against the key when anything was appended
+     *  (a repeat must not append again); the key is freed only when the
+     *  runtime refused the events. */
+    let appended = 0;
+    /** An append failed without saying whether it was stored. The claim is
+     *  never freed (a fresh one would mint new event ids, so a second turn):
+     *  a retry takes it over under the same ids, or, where the runtime can't
+     *  drop a duplicate, gets this failure back. */
+    const settleUnknown = async (): Promise<void> => {
+      if (!claim || !store) return;
+      if (reappendable) return store.abandon(claim);
+      return store.finish({
+        ...claim,
+        status: 500,
+        body: JSON.stringify({ error: "The events may have been accepted, in full or in part" }),
+        contentType: "application/json",
+      });
+    };
+    const settle = async (res: Response): Promise<Response> => {
+      if (!claim || !store) return res;
+      if (res.status >= 500) {
+        await settleUnknown();
+        return res;
+      }
+      if (appended === 0) {
+        await store.release(claim);
+        return res;
+      }
+      const text = res.body ? await res.clone().text() : "";
+      await store.finish({ ...claim, status: res.status, body: text, contentType: res.headers.get("content-type") });
+      return res;
+    };
+
+    try {
+      return await settle(await appendUserEvents());
+    } catch (err) {
+      await settleUnknown().catch(() => undefined);
+      throw err;
+    }
+
+    async function appendUserEvents(): Promise<Response> {
+      for (const ev of body.events) {
+        let outgoing: SessionEvent = ev;
+        if (
+          (ev.type === "user.message" || ev.type === "user.custom_tool_result") &&
+          deps.lifecycle?.resolveFileIds
+        ) {
+          const e = ev as { content?: ContentBlock[] };
+          if (Array.isArray(e.content)) {
+            try {
+              const { blocks, mountFileIds } = await deps.lifecycle.resolveFileIds({
+                tenantId: t,
+                blocks: e.content,
+              });
+              outgoing = {
+                ...ev,
+                content: blocks,
+                ...(mountFileIds.length > 0 ? { _mount_file_ids: mountFileIds } : {}),
+              } as SessionEvent;
+            } catch (err) {
+              const msg = err instanceof Error ? err.message : String(err);
+              return c.json({ error: `file_id resolution failed: ${msg}` }, 400);
+            }
+          }
+        }
+        const result = await router.appendEvent(id, outgoing);
+        if (result.status >= 400) {
+          return new Response(result.body, {
+            status: result.status,
+            headers: { "content-type": "application/json" },
+          });
+        }
+        appended++;
+      }
+      return c.body(null, 202);
+    }
   });
 
   // ── Messages convenience (one-shot user.message + stream) ─────────────
@@ -1478,8 +1788,10 @@ export function buildSessionRoutes(deps: SessionRoutesDeps) {
     if (!deps.outputs) return c.json({ error: "outputs not configured" }, 404);
     const services = resolveServices(deps.services, c);
     const id = c.req.param("id");
+    // A path relative to the outputs folder; sub-folders arrive percent-encoded
+    // ("charts%2Fq3.png" → "charts/q3.png") so the route stays one segment.
     const filename = c.req.param("filename");
-    if (filename.includes("..") || filename.includes("/") || filename.includes("\\")) {
+    if (!isSafeSessionOutputPath(filename)) {
       return c.json({ error: "Invalid filename" }, 400);
     }
     const sess = await services.sessions.get({
@@ -1493,7 +1805,7 @@ export function buildSessionRoutes(deps: SessionRoutesDeps) {
       headers: {
         "Content-Type": obj.contentType,
         "Content-Length": String(obj.size),
-        "Content-Disposition": `attachment; filename="${filename}"`,
+        "Content-Disposition": `attachment; filename="${(filename.split("/").pop() ?? filename).replace(/["\r\n]/g, "_")}"`,
       },
     });
   });

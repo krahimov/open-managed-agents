@@ -206,16 +206,42 @@ describe("persistent agent machines", () => {
     expect(sb.state).toBe("stopped");
   });
 
-  it("attaches a turn before its first tool and never creates a box merely to clear activity", async () => {
+  it("never creates or starts the computer for a turn; its first tool call attaches it as busy", async () => {
     const { provider, manager, store, fake } = fixture();
     const p = provider("sess-a");
+    const a = new DaytonaSandbox({ sessionId: "sess-a", box: p, daytonaModule: fakeDaytonaModule(fake), logger: { log() {}, warn() {} } });
     await p.setTurnActive(false);
-    expect(fake.createCalls).toHaveLength(0);
     await p.setTurnActive(true);
+    // A reply that uses no tool: no box, no machine row, nothing to wait for.
+    expect(fake.createCalls).toHaveLength(0);
+    expect(await manager.get("tenant-a", "agent-a")).toBeNull();
+    await a.writeFile("/workspace/first.txt", "tool call");
     expect(fake.createCalls).toHaveLength(1);
     const row = (await manager.get("tenant-a", "agent-a"))!;
     expect((await store.liveAttachments(row.id, Date.now()))[0].turnActive).toBe(true);
     await expect(manager.stop("tenant-a", "agent-a")).rejects.toBeInstanceOf(MachineBusyError);
+    await p.setTurnActive(false);
+    expect((await store.liveAttachments(row.id, Date.now()))[0].turnActive).toBe(false);
+    expect((await manager.stop("tenant-a", "agent-a"))?.state).toBe("stopped");
+  });
+
+  it("does not start a stopped computer, or wait for another session's lease, to begin a turn", async () => {
+    const { provider, manager, store, fake } = fixture();
+    const first = provider("sess-a");
+    const { sb } = await first.acquire();
+    await manager.stop("tenant-a", "agent-a");
+    expect(fake.sandboxes.get(sb.id)!.state).toBe("stopped");
+    const row = (await manager.get("tenant-a", "agent-a"))!;
+    // Another session holds the lifecycle lease (e.g. while it recreates the box).
+    let release!: () => void;
+    const held = manager.withLock(row.id, () => new Promise<void>((r) => { release = r; }));
+    await first.setTurnActive(true);
+    expect(fake.sandboxes.get(sb.id)!.state).toBe("stopped");
+    expect((await store.liveAttachments(row.id, Date.now()))[0].turnActive).toBe(true);
+    release();
+    await held;
+    await first.setTurnActive(false);
+    expect(fake.createCalls).toHaveLength(1);
   });
 
   it("keeps orphan remote processes running beyond the idle deadline", async () => {

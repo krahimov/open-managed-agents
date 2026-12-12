@@ -1,4 +1,4 @@
-import { generateAgentId } from "@open-managed-agents/shared";
+import { assertValidMcpServerSessionContext, generateAgentId } from "@open-managed-agents/shared";
 import { paginateVia } from "@open-managed-agents/shared";
 import type { AgentConfig, ToolConfig } from "@open-managed-agents/shared";
 import {
@@ -31,6 +31,8 @@ export interface NewAgentInput {
   system?: string;
   tools?: ToolConfig[];
   harness?: string;
+  sdk_tools?: AgentConfig["sdk_tools"];
+  allowed_harnesses?: AgentConfig["allowed_harnesses"];
   description?: string;
   mcp_servers?: AgentConfig["mcp_servers"];
   skills?: AgentConfig["skills"];
@@ -55,6 +57,8 @@ export interface UpdateAgentInput {
   system?: string | null;
   tools?: ToolConfig[];
   harness?: string;
+  sdk_tools?: AgentConfig["sdk_tools"] | null;
+  allowed_harnesses?: AgentConfig["allowed_harnesses"] | null;
   description?: string | null;
   mcp_servers?: AgentConfig["mcp_servers"] | null;
   skills?: AgentConfig["skills"] | null;
@@ -82,6 +86,8 @@ const UPDATABLE_FIELDS = [
   "system",
   "tools",
   "harness",
+  "sdk_tools",
+  "allowed_harnesses",
   "description",
   "mcp_servers",
   "skills",
@@ -141,6 +147,9 @@ export class AgentService {
     tenantId: string;
     input: NewAgentInput;
   }): Promise<AgentRow> {
+    // Every writer passes through here, not only the HTTP route that already
+    // validates (setup sessions' update_harness calls update directly).
+    assertValidMcpServerSessionContext(opts.input.mcp_servers);
     const id = this.ids.agentId();
     const nowMs = this.clock.nowMs();
     const nowIso = msToIso(nowMs);
@@ -152,6 +161,8 @@ export class AgentService {
       system: opts.input.system ?? "",
       tools: opts.input.tools ?? DEFAULT_TOOLS,
       harness: opts.input.harness,
+      ...(opts.input.sdk_tools ? { sdk_tools: opts.input.sdk_tools } : {}),
+      ...(opts.input.allowed_harnesses ? { allowed_harnesses: opts.input.allowed_harnesses } : {}),
       description: opts.input.description,
       mcp_servers: opts.input.mcp_servers,
       skills: opts.input.skills,
@@ -193,6 +204,10 @@ export class AgentService {
     /** When set, refuse if the current version doesn't match. Mirrors POST /v1/agents/:id ?version=. */
     expectedVersion?: number;
   }): Promise<AgentRow> {
+    // forward_session_context is URL-server-only — enforced here so a setup
+    // session's update_harness (which skips the route) can't store it on a
+    // stdio or URL-less entry. Throws InvalidMcpServerSessionContextError.
+    assertValidMcpServerSessionContext(opts.input.mcp_servers);
     for (let attempt = 0; attempt < 3; attempt++) {
       const existing = await this.requireAgent(opts);
 

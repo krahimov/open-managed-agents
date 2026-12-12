@@ -23,12 +23,15 @@ import {
   MAX_MEMORY_STORE_RESOURCES_PER_SESSION,
   MAX_RESOURCES_PER_SESSION,
   SessionArchivedError,
+  SessionConfigConflictError,
   SessionMemoryStoreMaxExceededError,
+  SessionService,
   SessionNotFoundError,
   SessionResourceMaxExceededError,
   SessionResourceNotFoundError,
 } from "../../packages/sessions-store/src/index";
 import {
+  InMemorySessionRepo,
   ManualClock,
   createInMemorySessionService,
 } from "../../packages/sessions-store/src/test-fakes";
@@ -230,6 +233,24 @@ describe("SessionService — update", () => {
     expect(updated.metadata).toEqual({ stays: true });
   });
 
+  it("replaces vault_ids only when given", async () => {
+    const { service } = createInMemorySessionService();
+    const { session } = await service.create({
+      tenantId: TENANT,
+      agentId: AGENT,
+      environmentId: ENV_ID,
+      vaultIds: ["vlt_a"],
+    });
+    const titled = await service.update({ tenantId: TENANT, sessionId: session.id, title: "t" });
+    expect(titled.vault_ids).toEqual(["vlt_a"]);
+    const updated = await service.update({
+      tenantId: TENANT,
+      sessionId: session.id,
+      vaultIds: ["vlt_a", "vlt_b"],
+    });
+    expect(updated.vault_ids).toEqual(["vlt_a", "vlt_b"]);
+  });
+
   it("throws SessionNotFoundError for missing id", async () => {
     const { service } = createInMemorySessionService();
     await expect(
@@ -253,6 +274,72 @@ describe("SessionService — update", () => {
     });
     expect(updated.status).toBe("running");
     expect(updated.updated_at).not.toBeNull();
+  });
+});
+
+describe("SessionService — mergeOpenConfig", () => {
+  const snap = { id: AGENT, mcp_servers: [], metadata: {} } as unknown as AgentConfig;
+  const addVault = (v: string) => (row: { vault_ids: string[] | null }) =>
+    row.vault_ids?.includes(v) ? null : { vaultIds: [...(row.vault_ids ?? []), v] };
+
+  it("merges against the current row and reports updated / unchanged", async () => {
+    const { service } = createInMemorySessionService();
+    const { session } = await service.create({
+      tenantId: TENANT, agentId: AGENT, environmentId: ENV_ID, vaultIds: ["vlt_a"], agentSnapshot: snap,
+    });
+    const first = await service.mergeOpenConfig({ tenantId: TENANT, sessionId: session.id, merge: addVault("vlt_b") });
+    expect(first.outcome).toBe("updated");
+    const again = await service.mergeOpenConfig({ tenantId: TENANT, sessionId: session.id, merge: addVault("vlt_b") });
+    expect(again.outcome).toBe("unchanged");
+    expect((await service.get({ tenantId: TENANT, sessionId: session.id }))!.vault_ids).toEqual(["vlt_a", "vlt_b"]);
+  });
+
+  it("leaves archived / terminated / missing sessions alone", async () => {
+    const { service } = createInMemorySessionService();
+    const mk = async () =>
+      (await service.create({ tenantId: TENANT, agentId: AGENT, environmentId: ENV_ID, vaultIds: [], agentSnapshot: snap })).session;
+    const archived = await mk();
+    await service.archive({ tenantId: TENANT, sessionId: archived.id });
+    const terminated = await mk();
+    await service.updateStatus({ tenantId: TENANT, sessionId: terminated.id, status: "terminated" });
+    for (const s of [archived, terminated]) {
+      const r = await service.mergeOpenConfig({ tenantId: TENANT, sessionId: s.id, merge: addVault("vlt_b") });
+      expect(r.outcome).toBe("closed");
+      expect((await service.get({ tenantId: TENANT, sessionId: s.id }))!.vault_ids).toEqual([]);
+    }
+    expect((await service.mergeOpenConfig({ tenantId: TENANT, sessionId: "nope", merge: addVault("x") })).outcome)
+      .toBe("not_found");
+  });
+
+  it("retries on a compare-and-swap conflict, then gives up with SessionConfigConflictError", async () => {
+    const repo = new InMemorySessionRepo();
+    let conflicts = 2;
+    const tryMerge = repo.tryMergeOpenConfig.bind(repo);
+    repo.tryMergeOpenConfig = async (...args) => (conflicts-- > 0 ? { outcome: "conflict" } : tryMerge(...args));
+    const service = new SessionService({ repo });
+    const { session } = await service.create({
+      tenantId: TENANT, agentId: AGENT, environmentId: ENV_ID, vaultIds: [], agentSnapshot: snap,
+    });
+    expect((await service.mergeOpenConfig({ tenantId: TENANT, sessionId: session.id, merge: addVault("v") })).outcome)
+      .toBe("updated");
+
+    conflicts = Infinity;
+    await expect(
+      service.mergeOpenConfig({ tenantId: TENANT, sessionId: session.id, merge: addVault("w"), maxAttempts: 3 }),
+    ).rejects.toBeInstanceOf(SessionConfigConflictError);
+  });
+
+  it("listPage excludeTerminated filters terminated sessions in the query", async () => {
+    const { service } = createInMemorySessionService();
+    const mk = async () =>
+      (await service.create({ tenantId: TENANT, agentId: AGENT, environmentId: ENV_ID })).session;
+    const open = await mk();
+    const done = await mk();
+    await service.updateStatus({ tenantId: TENANT, sessionId: done.id, status: "terminated" });
+    const page = await service.listPage({ tenantId: TENANT, agentId: AGENT, excludeTerminated: true });
+    expect(page.items.map((r) => r.id)).toEqual([open.id]);
+    const all = await service.listPage({ tenantId: TENANT, agentId: AGENT });
+    expect(all.items).toHaveLength(2);
   });
 });
 

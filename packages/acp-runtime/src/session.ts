@@ -1,28 +1,42 @@
 /**
- * AcpSession — owns one ACP child + its ClientSideConnection.
+ * AcpSession — owns one ACP child + its client connection.
  *
  * Translates between the ACP SDK's request/response + notification model
  * and the higher-level AsyncIterable-of-events shape that callers want.
  *
- * SDK shape (from @agentclientprotocol/sdk):
- *   - `agent.prompt(req)` is request/response; resolves when the turn ends.
- *   - Streaming events (sessionUpdate, etc.) arrive on the *Client* callbacks
- *     we pass into ClientSideConnection.
+ * SDK shape (@agentclientprotocol/sdk 2.x, ACP v1 wire):
+ *   - `client().onNotification(...)/onRequest(...).connect(stream)` gives a
+ *     ClientConnection whose `agent` context sends requests to the agent.
+ *   - `session/prompt` is request/response; it resolves when the turn ends,
+ *     with the turn's `stopReason`.
+ *   - Streaming events (`session/update`) and agent→client requests
+ *     (`session/request_permission`) arrive on the handlers we register.
  *
  * Our shape: `prompt(text)` returns AsyncIterable<unknown>. We collect
- * sessionUpdate notifications on a queue while `agent.prompt()` runs, then
- * end the iterator when prompt resolves. This is a thin transformation, not
- * a re-implementation — the SDK still owns JSON-RPC framing, request IDs,
- * cancellation propagation, etc.
+ * `session/update` params on a queue while the prompt runs, then end the
+ * iterator when the prompt resolves. Each yielded value is either the raw
+ * `SessionNotification` params (`{ sessionId, update }`) or a synthetic
+ * event with a `type`:
+ *   { type: "requestPermission", params, decision }  — a permission request and our answer
+ *   { type: "promptComplete", response, stopReason } — the turn ended
+ *   { type: "promptError", error }                   — the prompt request failed
+ *
+ * Updates the agent sends while `session/load` replays an old conversation
+ * are history, not a new turn: they are dropped, never queued into the next
+ * prompt's stream.
  */
 
-import {
-  ClientSideConnection,
-  ndJsonStream,
-  type Agent,
-  type Client,
-} from "@agentclientprotocol/sdk";
-import type { AcpSession, ChildHandle, SessionOptions } from "./types.js";
+import { client, ndJsonStream, type ClientConnection } from "@agentclientprotocol/sdk";
+import type {
+  AcpSession,
+  AcpStopReason,
+  AcpUsage,
+  ChildHandle,
+  PermissionDecision,
+  PermissionRequest,
+  PromptBlock,
+  SessionOptions,
+} from "./types.js";
 
 interface ConstructDeps {
   /** Whatever the spawner produced — owned by this session, killed on dispose. */
@@ -33,6 +47,44 @@ interface ConstructDeps {
   id: string;
 }
 
+/** The protocol's answer to a permission request. */
+type PermissionResponse =
+  | { outcome: { outcome: "cancelled" } }
+  | { outcome: { outcome: "selected"; optionId: string } };
+
+const STDERR_TAIL_BYTES = 8 * 1024;
+/** After a turn timeout's cancel, how long the agent has to end the turn. */
+const CANCEL_GRACE_MS = 5_000;
+const STOP_REASONS = new Set<AcpStopReason>(["end_turn", "max_tokens", "max_turn_requests", "refusal", "cancelled"]);
+
+/**
+ * Map a host decision onto the options the agent offered. Exported for
+ * hosts and tests. Anything that cannot be honoured exactly refuses:
+ * `reject_once` when offered, else `cancelled`.
+ */
+export function permissionResponse(
+  request: Pick<PermissionRequest, "options">,
+  decision: PermissionDecision,
+): PermissionResponse {
+  const options = Array.isArray(request.options) ? request.options : [];
+  const byKind = (kind: string) => options.find((o) => o && o.kind === kind)?.optionId;
+  const refuse = (): PermissionResponse => {
+    const reject = byKind("reject_once");
+    return reject ? { outcome: { outcome: "selected", optionId: reject } } : { outcome: { outcome: "cancelled" } };
+  };
+  if (decision === "cancelled") return { outcome: { outcome: "cancelled" } };
+  if (decision === "reject_once") return refuse();
+  if (decision === "allow_once") {
+    const allow = byKind("allow_once");
+    return allow ? { outcome: { outcome: "selected", optionId: allow } } : refuse();
+  }
+  if (decision && typeof decision === "object" && typeof decision.optionId === "string") {
+    const offered = options.some((o) => o && o.optionId === decision.optionId);
+    return offered ? { outcome: { outcome: "selected", optionId: decision.optionId } } : refuse();
+  }
+  return refuse();
+}
+
 export class AcpSessionImpl implements AcpSession {
   readonly id: string;
   readonly options: SessionOptions;
@@ -41,197 +93,281 @@ export class AcpSessionImpl implements AcpSession {
   get acpSessionId(): string {
     return this.#sessionId ?? "";
   }
+  get resumed(): boolean {
+    return this.#resumed;
+  }
+  get loadSupported(): boolean {
+    return this.#agentCapabilities.loadSession === true;
+  }
+  get agentCapabilities(): Record<string, unknown> {
+    return this.#agentCapabilities;
+  }
+  get lastStopReason(): AcpStopReason | undefined {
+    return this.#lastStopReason;
+  }
+  get lastUsage(): AcpUsage | undefined {
+    return this.#lastUsage;
+  }
 
   #child: ChildHandle;
-  #agent!: Agent;                  // initialized in init()
-  #sessionId!: string;              // ACP-side session id (different from this.id)
+  #conn!: ClientConnection;
+  #sessionId!: string; // ACP-side session id (different from this.id)
   #disposed = false;
+  #exited = false;
+  #resumed = false;
+  /** While true, `session/update` notifications are replayed history. */
+  #loading = false;
+  #promptInFlight = false;
+  #agentCapabilities: Record<string, unknown> = {};
+  #lastStopReason: AcpStopReason | undefined;
+  #lastUsage: AcpUsage | undefined;
+  #stderr = "";
   /**
    * Notifications from the agent that arrived while a prompt was in flight.
-   * The Client handler we pass into ClientSideConnection pushes here; the
-   * AsyncIterable returned by prompt() pulls.
+   * The handlers we register push here; the AsyncIterable returned by
+   * prompt() pulls.
    */
   #pendingEvents: unknown[] = [];
-  #waiters: Array<(v: IteratorResult<unknown>) => void> = [];
+  #waiters: Array<() => void> = [];
 
   constructor(deps: ConstructDeps) {
     this.id = deps.id;
     this.options = deps.options;
     this.#child = deps.child;
+    void this.#child.exited.then(() => {
+      this.#exited = true;
+      // A child that dies mid-turn must not leave the prompt iterator waiting.
+      this.#wake();
+    });
+    void this.#drainStderr();
   }
 
   /**
-   * Initialize the SDK connection, run protocol handshake, and create an
-   * ACP session. Must be awaited before prompt() is callable. Caller
-   * (AcpRuntime.start) does this and only returns the session once init
+   * Initialize the SDK connection, run protocol handshake, and create (or
+   * load) an ACP session. Must be awaited before prompt() is callable.
+   * AcpRuntime.start does this and only returns the session once init
    * completes successfully.
    */
   async init(): Promise<void> {
     const stream = ndJsonStream(this.#child.stdin, this.#child.stdout);
 
-    // The Client we hand to the SDK is what receives notifications from the
-    // agent (sessionUpdate, requestPermission, terminalCreate, etc.). We
-    // implement only what the runtime needs to surface; everything else
-    // is best-effort no-op so the SDK doesn't reject the message.
-    const conn = new ClientSideConnection(
-      (_agent: Agent): Client => ({
-        sessionUpdate: async (params: unknown) => {
-          this.#pushEvent(params);
-        },
-        // Permissions / terminals / file ops: surface as events too.
-        // Higher layers (clash bridge, openma session) decide handling.
-        requestPermission: async (params: unknown) => {
-          this.#pushEvent({ type: "requestPermission", params });
-          // Default policy: deny. Hosts can intercept by overriding.
-          return { outcome: { type: "cancelled" as const } } as never;
-        },
-      } as unknown as Client),
-      stream,
-    );
-    this.#agent = conn;
+    // We advertise no client capabilities: no fs/* and no terminal/*. An
+    // agent that calls them anyway gets "method not found" from the SDK.
+    const app = client({ name: "oma-acp-runtime" })
+      .onNotification("session/update", ({ params }) => {
+        const update = (params as { update?: { sessionUpdate?: string; used?: unknown; size?: unknown; cost?: unknown } })
+          .update;
+        if (update?.sessionUpdate === "usage_update" && typeof update.used === "number" && typeof update.size === "number") {
+          this.#lastUsage = {
+            used: update.used,
+            size: update.size,
+            ...(update.cost && typeof update.cost === "object" ? { cost: update.cost as AcpUsage["cost"] } : {}),
+          };
+        }
+        if (this.#loading || !this.#promptInFlight) return;
+        this.#pushEvent(params);
+      })
+      .onRequest("session/request_permission", async ({ params }) => {
+        const request = params as unknown as PermissionRequest;
+        let decision: PermissionDecision = "reject_once";
+        if (this.options.onPermissionRequest) {
+          try {
+            decision = await this.options.onPermissionRequest(request);
+          } catch {
+            decision = "reject_once";
+          }
+        }
+        const response = permissionResponse(request, decision);
+        if (this.#promptInFlight) this.#pushEvent({ type: "requestPermission", params: request, decision: response });
+        return response as never;
+      });
+    this.#conn = app.connect(stream);
+    void this.#conn.closed.then(() => this.#wake());
 
-    const initResult = await this.#agent.initialize({
+    const agent = this.#conn.agent;
+    const initResult = (await agent.request("initialize", {
       protocolVersion: 1,
       clientCapabilities: {},
-    } as never);
+      clientInfo: { name: "oma", version: "1" },
+    } as never)) as { agentCapabilities?: Record<string, unknown>; authMethods?: Array<{ id?: string }> };
+    this.#agentCapabilities = initResult?.agentCapabilities ?? {};
 
-    // Try to resume an existing ACP session if asked. Agents that advertise
-    // loadSession in agentCapabilities will respond; older / leaner agents
-    // won't. We fall back to a fresh `session/new` instead of failing —
-    // losing transcript history is preferable to crashing the chat.
+    const authMethodId = this.options.authMethodId;
+    if (authMethodId && (initResult?.authMethods ?? []).some((m) => m?.id === authMethodId)) {
+      await agent.request("authenticate", { methodId: authMethodId } as never);
+    }
+
+    const cwd = this.options.agent.cwd ?? process.cwd();
+    const mcpServers = this.options.mcpServers ?? [];
+
+    // Resume an existing ACP session when asked and the agent can. A failed
+    // load falls through to a fresh `session/new`: losing the agent's own
+    // history is preferable to failing the chat, and `resumed` stays false
+    // so the caller can re-seed the conversation.
     const wantsResume = this.options.resumeAcpSessionId;
-    const supportsLoad = (initResult as { agentCapabilities?: { loadSession?: boolean } })
-      ?.agentCapabilities?.loadSession === true;
-
-    if (wantsResume && supportsLoad) {
+    if (wantsResume && this.loadSupported) {
+      this.#loading = true;
       try {
-        await (this.#agent as unknown as { loadSession?: (p: unknown) => Promise<unknown> }).loadSession?.({
-          sessionId: wantsResume,
-          cwd: this.options.agent.cwd ?? process.cwd(),
-          mcpServers: this.options.mcpServers ?? [],
-        });
+        await agent.request("session/load", { sessionId: wantsResume, cwd, mcpServers } as never);
         this.#sessionId = wantsResume;
+        this.#resumed = true;
         return;
-      } catch (e) {
-        // Resume failed (e.g. on-disk transcript was deleted) — fall
-        // through to creating a fresh session.
-        // eslint-disable-next-line no-console
-        console.error(`[acp] session/load(${wantsResume}) failed, falling back to new:`, e);
+      } catch {
+        // Unknown or deleted session: start a new one below.
+      } finally {
+        this.#loading = false;
       }
     }
 
-    const newSession = await this.#agent.newSession({
-      cwd: this.options.agent.cwd ?? process.cwd(),
-      mcpServers: this.options.mcpServers ?? [],
-    } as never);
-    this.#sessionId = (newSession as { sessionId: string }).sessionId;
+    const newSession = (await agent.request("session/new", { cwd, mcpServers } as never)) as { sessionId: string };
+    this.#sessionId = newSession.sessionId;
   }
 
-  prompt(text: string, opts?: { abortSignal?: AbortSignal }): AsyncIterable<unknown> {
+  prompt(text: string | PromptBlock[], opts?: { abortSignal?: AbortSignal }): AsyncIterable<unknown> {
     if (this.#disposed) {
       throw new Error(`AcpSession ${this.id} is disposed`);
+    }
+    if (this.#promptInFlight) {
+      throw new Error(`AcpSession ${this.id} already has a prompt in flight`);
     }
     return this.#promptIter(text, opts);
   }
 
-  async *#promptIter(text: string, opts?: { abortSignal?: AbortSignal }): AsyncIterable<unknown> {
-    // Wire the abort signal through to ACP's cancel(). The SDK doesn't
-    // do this for us — `prompt()` will hang until the agent finishes
-    // unless we explicitly cancel.
-    const onAbort = () => {
-      this.#agent.cancel({ sessionId: this.#sessionId } as never).catch(() => { /* best effort */ });
-    };
+  async cancel(): Promise<void> {
+    if (this.#disposed || !this.#sessionId) return;
+    await this.#conn.agent.notify("session/cancel", { sessionId: this.#sessionId } as never).catch(() => {
+      /* best effort: the child may already be gone */
+    });
+  }
+
+  async *#promptIter(text: string | PromptBlock[], opts?: { abortSignal?: AbortSignal }): AsyncIterable<unknown> {
+    this.#promptInFlight = true;
+    this.#pendingEvents = [];
+    // Wire the abort signal through to ACP's cancel(). `session/prompt` only
+    // ends when the agent says so; the agent answers a cancel with
+    // stopReason "cancelled".
+    const onAbort = () => void this.cancel();
+    if (opts?.abortSignal?.aborted) onAbort();
     opts?.abortSignal?.addEventListener("abort", onAbort, { once: true });
 
-    // Per-turn timeout. Compose with caller's signal so either cancels both.
-    const turnAbort = new AbortController();
+    // Per-turn timeout: cancel the turn, then give the agent a moment to
+    // answer before failing it ourselves.
+    let expired = false;
+    let graceTimer: ReturnType<typeof setTimeout> | null = null;
     const turnTimer = this.options.perTurnTimeoutMs
-      ? setTimeout(() => turnAbort.abort(), this.options.perTurnTimeoutMs)
+      ? setTimeout(() => {
+          onAbort();
+          graceTimer = setTimeout(() => {
+            expired = true;
+            this.#wake();
+          }, CANCEL_GRACE_MS);
+        }, this.options.perTurnTimeoutMs)
       : null;
-    if (opts?.abortSignal) {
-      opts.abortSignal.addEventListener("abort", () => turnAbort.abort(), { once: true });
-    }
-    turnAbort.signal.addEventListener("abort", onAbort, { once: true });
 
-    // Fire the prompt request; events will pile into #pendingEvents while
-    // it's in flight. We yield them as they arrive, end when prompt resolves.
-    const promptDone = this.#agent
-      .prompt({
-        sessionId: this.#sessionId,
-        prompt: [{ type: "text", text } as never],
-      } as never)
-      .finally(() => {
-        if (turnTimer) clearTimeout(turnTimer);
-        opts?.abortSignal?.removeEventListener("abort", onAbort);
-      });
-
-    // Sentinel: the prompt completion is itself the last event. We mark
-    // the queue as ended via #endStream() once it resolves.
+    const prompt = typeof text === "string" ? [{ type: "text", text }] : text;
     let ended = false;
-    const endPromise = promptDone.then(
-      (response) => {
+    const endPromise = this.#conn.agent
+      .request("session/prompt", { sessionId: this.#sessionId, prompt } as never)
+      .then(
+        (response) => {
+          const stopReason = (response as { stopReason?: string } | undefined)?.stopReason;
+          this.#lastStopReason = STOP_REASONS.has(stopReason as AcpStopReason) ? (stopReason as AcpStopReason) : undefined;
+          this.#pushEvent({ type: "promptComplete", response, stopReason: this.#lastStopReason });
+        },
+        (err) => {
+          this.#pushEvent({ type: "promptError", error: err instanceof Error ? err.message : String(err) });
+        },
+      )
+      .finally(() => {
         ended = true;
-        this.#pushEvent({ type: "promptComplete", response });
-        this.#endStream();
-      },
-      (err) => {
-        ended = true;
-        this.#pushEvent({ type: "promptError", error: String(err) });
-        this.#endStream();
-      },
-    );
-
-    while (true) {
-      if (this.#pendingEvents.length > 0) {
-        const ev = this.#pendingEvents.shift();
-        yield ev;
-        continue;
-      }
-      if (ended) break;
-      // Wait for either next event or stream-end.
-      await new Promise<void>((resolve) => {
-        this.#waiters.push(() => resolve());
+        this.#wake();
       });
-    }
 
-    // Make sure we surface any error from the prompt promise itself.
-    await endPromise;
+    try {
+      while (true) {
+        if (this.#pendingEvents.length > 0) {
+          yield this.#pendingEvents.shift();
+          continue;
+        }
+        if (ended) break;
+        if (!this.isAlive()) {
+          yield {
+            type: "promptError",
+            error: `ACP agent exited during the turn${this.#stderr ? `: ${this.#stderr.trim().slice(-500)}` : ""}`,
+          };
+          break;
+        }
+        if (expired) {
+          yield { type: "promptError", error: "ACP turn timed out" };
+          break;
+        }
+        await new Promise<void>((resolve) => this.#waiters.push(resolve));
+      }
+    } finally {
+      if (turnTimer) clearTimeout(turnTimer);
+      if (graceTimer) clearTimeout(graceTimer);
+      opts?.abortSignal?.removeEventListener("abort", onAbort);
+      this.#promptInFlight = false;
+      // Never leave a rejected request unhandled when the consumer stopped early.
+      void endPromise.catch(() => {});
+    }
   }
 
   async provideToolResult(toolCallId: string, result: unknown): Promise<void> {
-    // ACP's tool flow goes through the Client side — the agent issues
-    // requestPermission / terminal calls / etc. and we respond. Tool
-    // *execution* results flow back through whatever mechanism the
-    // agent invented; ACP doesn't have a single "tool result" RPC.
-    // For now this is a stub — wire concrete behaviour when openma
-    // (the only caller that needs it) lands its tool integration.
+    // ACP has no single "tool result" RPC: agents run their own tools, or
+    // reach host tools over MCP servers passed in `session/new`.
     void toolCallId;
     void result;
-    throw new Error("provideToolResult not yet implemented — see ACP tool/permission flow");
+    throw new Error("provideToolResult is not part of ACP; serve host tools over an MCP server instead");
   }
 
   isAlive(): boolean {
-    return !this.#disposed;
+    // The connection closes when the child's stdout ends, which can be
+    // observed before the process's exit event.
+    return !this.#disposed && !this.#exited && !(this.#conn?.signal.aborted ?? false);
+  }
+
+  stderrTail(): string {
+    return this.#stderr;
   }
 
   async dispose(): Promise<void> {
     if (this.#disposed) return;
     this.#disposed = true;
-    this.#endStream();
-    await this.#child.kill("SIGTERM").catch(() => { /* already gone */ });
+    this.#wake();
+    try {
+      this.#conn?.close();
+    } catch {
+      /* already closed */
+    }
+    await this.#child.kill("SIGTERM").catch(() => {
+      /* already gone */
+    });
   }
 
-  /** Producer side of the event queue; called from Client callbacks. */
+  async #drainStderr(): Promise<void> {
+    // Always read stderr: a child whose stderr pipe fills up blocks.
+    try {
+      const reader = this.#child.stderr.getReader();
+      const decoder = new TextDecoder();
+      while (true) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        this.#stderr = (this.#stderr + decoder.decode(value, { stream: true })).slice(-STDERR_TAIL_BYTES);
+      }
+    } catch {
+      /* stream closed */
+    }
+  }
+
+  /** Producer side of the event queue; called from the handlers. */
   #pushEvent(ev: unknown): void {
     this.#pendingEvents.push(ev);
-    const w = this.#waiters.shift();
-    w?.({ value: undefined, done: false });
+    this.#wake();
   }
 
-  /** Wakes up all waiters so the iterator can observe `ended === true`. */
-  #endStream(): void {
-    while (this.#waiters.length > 0) {
-      this.#waiters.shift()!({ value: undefined, done: true });
-    }
+  /** Wakes every waiter so the iterator re-checks its state. */
+  #wake(): void {
+    while (this.#waiters.length > 0) this.#waiters.shift()!();
   }
 }

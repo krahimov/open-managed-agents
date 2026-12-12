@@ -93,7 +93,12 @@ export interface SessionMachineDeps {
 
   /** Look up the agent config. CF reads from a snapshot or the agents
    *  store; Node reads from agentsService. */
-  loadAgent(agentId: string): Promise<AgentConfig | null>;
+  loadAgent(
+    agentId: string,
+    /** The event that starts this turn (absent on paths with no input
+     *  event). Lets the host tell scheduled turns (wakeups) from chat. */
+    turn?: { event?: { id?: string; type?: string; metadata?: unknown } },
+  ): Promise<AgentConfig | null>;
 
   /** Bind a memory store into the sandbox. Phase 2 keeps the loop in
    *  the shell to avoid pulling memory-store types into this package;
@@ -146,7 +151,8 @@ export interface SessionMachineDeps {
     abortSignal: AbortSignal;
     appendAndPublish(event: SessionEvent): Promise<SessionEvent>;
     publish(event: SessionEvent): void;
-    runHarnessTurn(msg: UserMessageEvent): Promise<void>;
+    /** Resolves `{ waiting: true }` when the revision turn stopped on the client. */
+    runHarnessTurn(msg: UserMessageEvent): Promise<{ waiting: boolean }>;
   }): Promise<void>;
 
   /** Publish a synthetic event to the hub (e.g. session.error,
@@ -403,7 +409,7 @@ export class SessionStateMachine {
 
     if (opts.recoverOrphans) await this.onWake(log, { deferIdempotent: resuming });
 
-    const agent = await this.deps.loadAgent(agentId);
+    const agent = await this.deps.loadAgent(agentId, { event: event as { id?: string; type?: string; metadata?: unknown } });
     if (!agent) throw new Error(`agent ${agentId} not found`);
 
     const turnId = nanoid();
@@ -507,6 +513,9 @@ export class SessionStateMachine {
         // turn and drive revision turns until a terminal verdict. Only on
         // end_turn — a turn waiting on the client isn't done yet.
         if (stopReason.type === "end_turn" && this.deps.runOutcome) {
+          // Pending client actions of the last revision turn (a gated tool
+          // call there ends this turn as requires_action, not end_turn).
+          let revisionPending: string[] | null = [];
           await this.deps.runOutcome({
             agent,
             eventLog: log,
@@ -514,11 +523,13 @@ export class SessionStateMachine {
             appendAndPublish: (ev) => this.appendAndPublish(log, ev),
             publish: (ev) => this.deps.publish(ev),
             runHarnessTurn: async (msg) => {
-              await this.runHarnessOnce(agent, tools, msg, controller.signal, log);
+              revisionPending = await this.runHarnessOnce(agent, tools, msg, controller.signal, log);
+              const sr = computeStopReason(await this.readEvents(log, turnFromSeq), revisionPending);
+              return { waiting: sr.type !== "end_turn" };
             },
           });
           if (controller.signal.aborted) throw controller.signal.reason ?? new Error("aborted");
-          stopReason = computeStopReason(await this.readEvents(log, turnFromSeq), []);
+          stopReason = computeStopReason(await this.readEvents(log, turnFromSeq), revisionPending);
         }
       }
     } catch (err) {

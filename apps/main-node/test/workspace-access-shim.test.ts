@@ -144,6 +144,14 @@ describe("GET /v1/server_features", () => {
       // No host engine is on unless the operator opted in.
       engines: [],
       engine_agents: {},
+      // Engine capabilities; the harness-side ones stay false until shipped.
+      capabilities: {
+        sdk_tools_bridged: false,
+        session_harness_override: true,
+        deferred_approvals: false,
+        session_refresh: true,
+        ambient_session_metadata: true,
+      },
     });
   });
 

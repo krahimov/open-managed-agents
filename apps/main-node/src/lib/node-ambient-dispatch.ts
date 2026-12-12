@@ -36,6 +36,7 @@ import {
   type VaultMcpCredentialGroups,
 } from "@open-managed-agents/shared";
 import { getLogger } from "@open-managed-agents/observability";
+import { ambientSessionMetadata } from "./session-model-override";
 
 const log = getLogger("ambient-dispatch");
 
@@ -259,7 +260,8 @@ export class NodeAmbientDispatcher {
       ...(vaultIds.length > 0 ? { vaultIds } : {}),
       agentSnapshot: agentBase as never,
       environmentSnapshot: environmentSnapshot as never,
-      metadata: { ambient },
+      // G23: the rule may pin its sessions' engine (session_metadata).
+      metadata: { ambient, ...ambientSessionMetadata(rule.trigger.config) },
     });
     try {
       // Before the wake message: the store has to be bound when the runtime

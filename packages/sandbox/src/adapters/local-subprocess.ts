@@ -12,8 +12,12 @@
 // `cat /mnt/memory/foo` then resolves the same dir as harness tools.
 // Outside a container the host's `/mnt` is usually not writable as the
 // `node` user — we fall back to the workdir-relative `.mnt/...` path
-// rewriter so dev workflows still work; bash hardcoding `/mnt/memory/...`
-// will see ENOENT in that mode (documented in self-host.md).
+// rewriter so dev workflows still work. Shell commands get the same
+// mapping where the shell would open them as paths (rewriteSandboxPaths in
+// shell-path-rewrite.ts: path words and code literals, never single-quoted
+// text, quoted heredocs or URLs). The real dirs are always exported as
+// $OMA_WORKSPACE_DIR / $OMA_OUTPUTS_DIR / $OMA_MEMORY_DIR, and commands run
+// with cwd = the workspace dir.
 //
 // SECURITY: this adapter has zero process isolation. An agent that runs
 // `rm -rf /` will hit the host. ONLY use for trusted local development.
@@ -41,10 +45,13 @@ import {
   statSync,
   symlinkSync,
 } from "node:fs";
-import { dirname, isAbsolute, join, resolve } from "node:path";
+import { dirname, isAbsolute, join, posix, resolve, sep } from "node:path";
 import type { ProcessHandle, SandboxExecOptions, SandboxExecutor, SandboxFactory } from "../ports";
 import { getLogger } from "@open-managed-agents/observability";
 import { withSessionProxyContext } from "./outbound-proxy";
+import { rewriteSandboxPaths } from "./shell-path-rewrite";
+
+export { rewriteSandboxPaths } from "./shell-path-rewrite";
 
 const moduleLogger = getLogger("local-sandbox");
 
@@ -139,10 +146,12 @@ export class LocalSubprocessSandbox implements SandboxExecutor {
     const signal = opts?.signal;
     if (signal?.aborted) return "[aborted: command not started]";
 
+    const shellCommand = this.rewriteCommand(command);
+
     return new Promise<string>((resolveExec) => {
       // Own process group (detached) so a timeout / abort kills the whole
       // tree — `sleep 30; touch x` must not finish after its shell dies.
-      const child = spawn("/bin/sh", ["-c", command], {
+      const child = spawn("/bin/sh", ["-c", shellCommand], {
         cwd: this.workdir,
         env,
         stdio: ["ignore", "pipe", "pipe"],
@@ -195,7 +204,7 @@ export class LocalSubprocessSandbox implements SandboxExecutor {
 
   async startProcess(command: string): Promise<ProcessHandle | null> {
     const env = this.buildEnv();
-    const child = spawn("/bin/sh", ["-c", command], {
+    const child = spawn("/bin/sh", ["-c", this.rewriteCommand(command)], {
       cwd: this.workdir,
       env,
       stdio: ["ignore", "pipe", "pipe"],
@@ -457,12 +466,23 @@ export class LocalSubprocessSandbox implements SandboxExecutor {
    * `.mnt/...` mirror so harness tools still land on the right files.
    */
   private resolvePath(p: string): string {
+    const full = resolve(this.resolvePathUnchecked(p));
+    // A sandbox path never leaves its root: `..` that climbs out of the
+    // session workdir (or a real /mnt mount) is refused, not followed onto
+    // the host (e.g. a tool's save_path of "/workspace/../../etc/x").
+    const inside = (root: string) => full === root || full.startsWith(root.endsWith(sep) ? root : root + sep);
+    const roots = [resolve(this.workdir), "/mnt/memory", "/mnt/session/outputs"];
+    if (!roots.some(inside)) throw new Error(`Path ${JSON.stringify(p)} is outside the sandbox.`);
+    return full;
+  }
+
+  private resolvePathUnchecked(p: string): string {
     let normalised = p;
     // Memory mount: /mnt/memory/<storeName>/<rest> → <workdir>/.mnt/memory/...
     if (normalised.startsWith("/mnt/memory/") || normalised === "/mnt/memory") {
       // When the real /mnt/memory symlink exists, prefer it — bash and
       // tools see the same path.
-      if (this.rootMountExists("/mnt/memory")) return normalised;
+      if (this.rootMountExists("/mnt/memory")) return posix.normalize(normalised);
       normalised = normalised === "/mnt/memory"
         ? ".mnt/memory"
         : ".mnt/memory/" + normalised.slice("/mnt/memory/".length);
@@ -470,7 +490,7 @@ export class LocalSubprocessSandbox implements SandboxExecutor {
       normalised.startsWith("/mnt/session/outputs/") ||
       normalised === "/mnt/session/outputs"
     ) {
-      if (this.rootMountExists("/mnt/session/outputs")) return normalised;
+      if (this.rootMountExists("/mnt/session/outputs")) return posix.normalize(normalised);
       normalised = normalised === "/mnt/session/outputs"
         ? ".mnt/session/outputs"
         : ".mnt/session/outputs/" + normalised.slice("/mnt/session/outputs/".length);
@@ -479,6 +499,43 @@ export class LocalSubprocessSandbox implements SandboxExecutor {
     else if (normalised.startsWith("/")) normalised = normalised.slice(1);
     if (isAbsolute(normalised)) return normalised; // explicit absolute escape — caller's responsibility
     return join(this.workdir, normalised);
+  }
+
+  /**
+   * Shell commands get the same virtual-path mapping resolvePath gives the
+   * file tools: `/workspace`, `/mnt/session/outputs` and `/mnt/memory` are
+   * rewritten to this session's real host directories where the shell would
+   * open them as paths (see shell-path-rewrite.ts for what is left literal:
+   * single-quoted text, quoted heredocs, URLs, prose). Without it, bash on
+   * a host where `/mnt` is read-only (macOS, most dev boxes) failed with
+   * `mkdir: /mnt: Read-only file system` while the write tool succeeded on
+   * the very same path — agents then told users the outputs/memory dirs
+   * were broken. A root mount that really exists (container case) is left
+   * alone, exactly as resolvePath does.
+   */
+  private rewriteCommand(command: string): string {
+    if (!command.includes("/workspace") && !command.includes("/mnt/")) return command;
+    const outputs = this.rootMountExists("/mnt/session/outputs")
+      ? null
+      : join(this.workdir, ".mnt", "session", "outputs");
+    const memory = this.rootMountExists("/mnt/memory")
+      ? null
+      : join(this.workdir, ".mnt", "memory");
+    const rewritten = rewriteSandboxPaths(command, {
+      workspace: this.workdir,
+      outputs,
+      memory,
+    });
+    if (rewritten === command) return command;
+    // `echo x > /mnt/session/outputs/r.md` needs the directory to exist
+    // even when no outputs mount was set up for this session.
+    for (const dir of [outputs, memory]) {
+      if (!dir || !rewritten.includes(dir)) continue;
+      try {
+        mkdirSync(dir, { recursive: true });
+      } catch { /* an existing mount symlink — fine */ }
+    }
+    return rewritten;
   }
 
   /** True if a path exists on the host filesystem (symlink-followed). */
@@ -538,7 +595,14 @@ export class LocalSubprocessSandbox implements SandboxExecutor {
   private buildEnv(): NodeJS.ProcessEnv {
     return buildSandboxProcessEnv({
       hostEnv: process.env,
-      sandboxEnv: this.envVars,
+      // Real host dirs behind the virtual paths, for scripts that build
+      // paths themselves. Mount-set values (setEnvVars) win.
+      sandboxEnv: {
+        OMA_WORKSPACE_DIR: this.workdir,
+        OMA_OUTPUTS_DIR: join(this.workdir, ".mnt", "session", "outputs"),
+        OMA_MEMORY_DIR: join(this.workdir, ".mnt", "memory"),
+        ...this.envVars,
+      },
       workdir: this.workdir,
       passthrough: this.envPassthrough,
     });

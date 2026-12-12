@@ -45,7 +45,12 @@ import type {
   SessionEvent,
   UserMessageEvent,
 } from "@open-managed-agents/shared";
-import { applySessionModelOverride } from "./lib/session-model-override.js";
+import {
+  applySessionModelOverride,
+  isScheduledTurn,
+  isSdkHarness,
+  readSessionModelOverride,
+} from "./lib/session-model-override.js";
 import { mountResources } from "@open-managed-agents/agent/runtime/resource-mounter";
 import type { LanguageModel } from "ai";
 import { getLogger } from "@open-managed-agents/observability";
@@ -100,6 +105,11 @@ export interface SessionRegistryDeps {
    *  per-session `metadata.model` override; when absent every override is
    *  honored. */
   isKnownModel?(tenantId: string, modelId: string): Promise<boolean>;
+
+  /** Turn-start hook run before the agent config is loaded: reconciles a
+   *  Composio-scoped agent's session (drops a shared vault the scope
+   *  unlinked). Throwing refuses the turn. See reconcileComposioScope. */
+  reconcileSessionScope?(tenantId: string, sessionId: string, agentId: string): Promise<void>;
 
   /** Build harness tools. Returns the tools dict the harness expects. */
   buildTools(
@@ -677,10 +687,6 @@ export class SessionRegistry {
         };
       }
 
-      // Per-machine cache for the session's frozen agent snapshot —
-      // loadAgent runs every turn; the snapshot never changes.
-      let agentSnapshot: AgentConfig | null | undefined;
-
       // Per-session model / reasoning override (`session.metadata.model`
       // + `session.metadata.reasoning_level`, written by the console
       // composer picker) beats the agent's configured values for THIS
@@ -691,6 +697,7 @@ export class SessionRegistry {
       // harness all see the effective values with no extra plumbing.
       const applySessionReasoningOverride = async (
         agent: AgentConfig | null,
+        turn?: { event?: { id?: string; metadata?: unknown } },
       ): Promise<AgentConfig | null> => {
         if (!agent) return agent;
         try {
@@ -699,11 +706,21 @@ export class SessionRegistry {
             .bind(tenantId, sessionId)
             .first<{ metadata: string | Record<string, unknown> | null }>();
           const raw = row?.metadata;
-          const meta = (raw == null
+          let meta = (raw == null
             ? null
             : typeof raw === "string"
               ? JSON.parse(raw)
               : raw) as Record<string, unknown> | null;
+          // A scheduled turn (the bot's own `schedule` wakeup) never runs on
+          // a session's subscription engine: scheduled work stays on the
+          // agent's own engine (the operator's rule for subscriptions), and
+          // such turns skip any admission cap the client keeps. The saved
+          // Claude Code conversation stays: its next turn sees this one was
+          // run without it and reseeds from the log (missedTurns).
+          if (meta && isScheduledTurn(turn?.event) && isSdkHarness(readSessionModelOverride(meta).harness)) {
+            const { harness: _h, model: _m, ...rest } = meta;
+            meta = rest;
+          }
           return await applySessionModelOverride(
             agent,
             meta,
@@ -722,7 +739,10 @@ export class SessionRegistry {
         tenantId,
         adapter,
         sandbox,
-        loadAgent: async (agentId) => {
+        loadAgent: async (agentId, turn) => {
+          // A Composio-scoped agent's session must not keep the shared
+          // vault (tenant-wide router): fix it, or refuse the turn.
+          await this.deps.reconcileSessionScope?.(tenantId, sessionId, agentId);
           // Setup sessions edit the LIVE agent (update_harness writes the
           // row) and can be resumed later from the agent page after manual
           // edits — so they must see the current config, not the snapshot
@@ -730,13 +750,7 @@ export class SessionRegistry {
           // the setup agent re-applies old values over the user's edits.
           if (sessionRuntime.isSetup) {
             const live = await this.deps.agentsService.get({ tenantId, agentId });
-            if (live) return applySessionReasoningOverride(live);
-          }
-          if (
-            sessionRuntime.agentSnapshot &&
-            (!sessionRuntime.agentSnapshot.id || sessionRuntime.agentSnapshot.id === agentId)
-          ) {
-            return applySessionReasoningOverride(sessionRuntime.agentSnapshot);
+            if (live) return applySessionReasoningOverride(live, turn);
           }
           // Prefer the session's frozen agent snapshot (CF SessionDO
           // parity). The snapshot carries per-session enrichments the live
@@ -746,28 +760,19 @@ export class SessionRegistry {
           // and console-injected per-session mcp_servers. Snapshot use is
           // safe again now that model-card lookups thread tenantId
           // explicitly instead of reading it off the agent object.
-          if (agentSnapshot === undefined) {
-            const row = await this.deps.sql
-              .prepare(
-                `SELECT agent_snapshot FROM sessions WHERE tenant_id = ? AND id = ?`,
-              )
-              .bind(tenantId, sessionId)
-              .first<{ agent_snapshot: string | Record<string, unknown> | null }>();
-            const raw = row?.agent_snapshot ?? null;
-            try {
-              agentSnapshot =
-                raw == null
-                  ? null
-                  : ((typeof raw === "string" ? JSON.parse(raw) : raw) as AgentConfig);
-            } catch {
-              agentSnapshot = null;
-            }
-          }
-          if (agentSnapshot && agentSnapshot.id === agentId) {
-            return applySessionReasoningOverride(agentSnapshot);
+          //
+          // Read it fresh every turn (one PK lookup), never from a copy
+          // taken when this machine was built: the snapshot can be refreshed
+          // in place — a Composio graft attaches newly connected apps to the
+          // agent's OPEN sessions (refreshSessionsAfterGraft) — and a cached
+          // copy hid those tools from a long-lived chat until a restart,
+          // while new sessions already had them.
+          const agentSnapshot = await this.loadAgentSnapshot(sessionId, tenantId);
+          if (agentSnapshot && (!agentSnapshot.id || agentSnapshot.id === agentId)) {
+            return applySessionReasoningOverride(agentSnapshot, turn);
           }
           const row = await this.deps.agentsService.get({ tenantId, agentId });
-          return applySessionReasoningOverride(row ?? null);
+          return applySessionReasoningOverride(row ?? null, turn);
         },
         // Memory + outputs mounting happens in the orchestrator above.
         // SessionStateMachine still accepts the hooks for CF parity but
@@ -810,6 +815,17 @@ export class SessionRegistry {
       }
       throw err;
     }
+  }
+
+  private async loadAgentSnapshot(sessionId: string, tenantId: string): Promise<AgentConfig | null> {
+    const row = await this.deps.sql
+      .prepare(`SELECT agent_snapshot FROM sessions WHERE tenant_id = ? AND id = ?`)
+      .bind(tenantId, sessionId)
+      .first<{ agent_snapshot: string | Record<string, unknown> | null }>();
+    const raw = row?.agent_snapshot ?? null;
+    // Postgres JSON columns can come back already parsed.
+    if (raw !== null && typeof raw === "object") return raw as unknown as AgentConfig;
+    return parseAgentSnapshot(raw);
   }
 
   private async loadSessionRuntimeContext(

@@ -11,6 +11,7 @@ import type {
 } from "@open-managed-agents/shared";
 import {
   SessionArchivedError,
+  SessionConfigConflictError,
   SessionMemoryStoreMaxExceededError,
   SessionNotFoundError,
   SessionResourceMaxExceededError,
@@ -21,6 +22,8 @@ import type {
   IdGenerator,
   Logger,
   NewSessionResourceInput,
+  SessionConfigMerge,
+  SessionConfigMergeResult,
   SessionListOptions,
   SessionRepo,
   SessionUpdateFields,
@@ -164,18 +167,55 @@ export class SessionService {
     metadata?: Record<string, unknown>;
     status?: SessionStatus;
     agentSnapshot?: AgentConfig;
+    /** Moves the session to another environment (pass its snapshot too). */
+    environmentId?: string;
     environmentSnapshot?: EnvironmentConfig;
+    /** Replaces the session's vault list (credentials its MCP servers use). */
+    vaultIds?: string[];
   }): Promise<SessionRow> {
     const existing = await this.requireSession(opts);
     const update: SessionUpdateFields = { updatedAt: this.clock.nowMs() };
     if (opts.title !== undefined) update.title = opts.title;
     if (opts.status !== undefined) update.status = opts.status;
     if (opts.agentSnapshot !== undefined) update.agentSnapshot = opts.agentSnapshot;
+    if (opts.environmentId !== undefined) update.environmentId = opts.environmentId;
     if (opts.environmentSnapshot !== undefined) update.environmentSnapshot = opts.environmentSnapshot;
+    if (opts.vaultIds !== undefined) update.vaultIds = opts.vaultIds;
     if (opts.metadata !== undefined) {
       update.metadata = mergeMetadata(existing.metadata, opts.metadata);
     }
     return this.repo.update(opts.tenantId, opts.sessionId, update);
+  }
+
+  /**
+   * Merge into an OPEN session's agent snapshot / vault list without losing
+   * a concurrent writer's change: `merge` runs against the current row and
+   * the write is a compare-and-swap, retried (merge re-run on the fresh row)
+   * when another writer got in between. A session that is archived or
+   * terminated — including one closed between read and write — is left
+   * alone (`closed`). Throws SessionConfigConflictError after `maxAttempts`.
+   *
+   * A failed swap always means another writer's swap SUCCEEDED, so N
+   * concurrent mergers all finish within N attempts; the cap only has to sit
+   * above realistic contention (it exists to bound a pathological writer).
+   */
+  async mergeOpenConfig(opts: {
+    tenantId: string;
+    sessionId: string;
+    merge: SessionConfigMerge;
+    maxAttempts?: number;
+  }): Promise<SessionConfigMergeResult> {
+    const maxAttempts = Math.max(1, opts.maxAttempts ?? 32);
+    for (let attempt = 0; attempt < maxAttempts; attempt++) {
+      const result = await this.repo.tryMergeOpenConfig(
+        opts.tenantId,
+        opts.sessionId,
+        opts.merge,
+        this.clock.nowMs(),
+      );
+      if (result.outcome !== "conflict") return result;
+    }
+    throw new SessionConfigConflictError(maxAttempts);
   }
 
   /** Just status — convenience for the SessionDO write-back path. */
@@ -265,6 +305,8 @@ export class SessionService {
     cursor?: string;
     status?: SessionStatus;
     q?: string;
+    /** Leave out terminated sessions (status or terminated_at). */
+    excludeTerminated?: boolean;
   }): Promise<{ items: SessionRow[]; nextCursor?: string }> {
     return paginateVia({
       cursor: opts.cursor,
@@ -277,6 +319,7 @@ export class SessionService {
           after,
           status: opts.status,
           q: opts.q,
+          excludeTerminated: opts.excludeTerminated,
         }),
       extractCursor: (r) => ({
         createdAt: new Date(r.created_at).getTime(),

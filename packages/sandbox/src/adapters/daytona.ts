@@ -188,6 +188,10 @@ export class DaytonaSandbox implements SandboxExecutor {
   /** Generation the memory/outputs mounts were last materialised on; null
    *  while nothing is mounted. */
   private mountedGeneration: number | null = null;
+  /** Agent scope: mounts recorded but not yet created on the computer. They
+   *  are materialised by the first operation that touches the box, so a
+   *  turn that never uses the computer never creates or starts it. */
+  private mountsDeferred = false;
   /** True while ensureSandbox() runs on behalf of withSandboxRecovery. */
   private recovering = false;
   private recoverFromSandboxId: string | null = null;
@@ -555,7 +559,25 @@ export class DaytonaSandbox implements SandboxExecutor {
     storeId: string;
     readOnly: boolean;
   }): Promise<void> {
-    this.memoryBucketConfig("mountMemoryStore");
+    // An agent's own computer is persistent and belongs to that agent alone,
+    // so without an S3/R2 bucket its memory stores simply live on its disk
+    // (kept across sessions, gone with the computer). A per-session box is
+    // thrown away, so there the bucket stays required.
+    if (this.box.scope !== "agent" || this.opts.memoryBucket) this.memoryBucketConfig("mountMemoryStore");
+    else if (!this.warnedLocalMemory) {
+      this.warnedLocalMemory = true;
+      this.logger.warn(`no S3/R2 bucket configured: memory store ${opts.storeName} is kept on the agent computer's own disk`);
+    }
+    if (this.box.scope === "agent") {
+      // An agent's computer is created (a minute or more for a new one) or
+      // started on first use. Setting up the mount here, at session setup,
+      // made every reply wait for the computer even when it never touched
+      // it, so the mount is only recorded and the first file or shell
+      // operation creates it (see materializeMounts).
+      this.mountedMemoryStores.set(opts.storeId, { ...opts, mountPoint: `/mnt/memory/${opts.storeName}` });
+      this.mountsDeferred = true;
+      return;
+    }
     await this.withSandboxRecovery("mountMemoryStore", async (sb) => {
       const mountPoint = `/mnt/memory/${opts.storeName}`;
       await this.runSetup(
@@ -579,6 +601,13 @@ export class DaytonaSandbox implements SandboxExecutor {
   }): Promise<void> {
     if (opts.sessionId !== this.opts.sessionId) throw new Error("outputs mount belongs to another session");
     if (this.box.scope === "session") this.memoryBucketConfig("mountSessionOutputs");
+    if (this.box.scope === "agent") {
+      // Recorded now, created on the computer by its first use (see
+      // mountMemoryStore).
+      this.mountedOutputs = { ...opts, mountPoint: this.sessionOutputsPath() };
+      this.mountsDeferred = true;
+      return;
+    }
     await this.withSandboxRecovery("mountSessionOutputs", async (sb) => {
       const mountPoint = this.sessionOutputsPath();
       await this.runSetup(
@@ -597,6 +626,7 @@ export class DaytonaSandbox implements SandboxExecutor {
   // ── helpers ──────────────────────────────────────────────────────────────
 
   private pendingCaUpload: { hostPath: string } | null = null;
+  private warnedLocalMemory = false;
 
   /** Daytona 404s a deleted/archived box with messages like
    *  "not found: sandbox <uuid> not found (it has been deleted)". Keep the
@@ -627,13 +657,8 @@ export class DaytonaSandbox implements SandboxExecutor {
     return this.box.lockShared(async () => {
     const sb = await this.ensureSandbox();
     const promiseAtStart = this.sandboxPromise;
-    // Agent scope: the provider may have swapped the box underneath us
-    // (another session triggered a recreate). Mounts recorded on an older
-    // generation have to be materialised again before touching the box.
-    if (this.mountedGeneration !== null && this.mountedGeneration !== this.currentGeneration) {
-      await this.replayMounts(sb);
-    }
     try {
+      await this.materializeMounts(sb);
       return await fn(sb);
     } catch (err) {
       if (!this.isSandboxGone(err)) throw err;
@@ -690,7 +715,33 @@ export class DaytonaSandbox implements SandboxExecutor {
     }
   }
 
-  private async replayMounts(sb: DaytonaSandboxInstance): Promise<void> {
+  /**
+   * Before an operation touches the box: create mounts that were deferred
+   * (agent scope, recorded at session setup) and re-create mounts recorded
+   * on an older generation (the provider swapped the box underneath us,
+   * e.g. another session triggered a recreate). A failed deferred mount
+   * fails this operation and is retried by the next one.
+   */
+  private async materializeMounts(sb: DaytonaSandboxInstance): Promise<void> {
+    const deferred = this.mountsDeferred;
+    const stale = this.mountedGeneration !== null && this.mountedGeneration !== this.currentGeneration;
+    if (!deferred && !stale) return;
+    try {
+      await this.replayMounts(sb, { strict: deferred });
+    } catch (err) {
+      if (deferred) this.mountsDeferred = true;
+      throw err;
+    }
+    if (deferred) {
+      for (const m of this.mountedMemoryStores.values()) {
+        this.logger.log(`mounted memory store ${m.storeName} at ${m.mountPoint} ${m.readOnly ? "(ro)" : ""}`);
+      }
+      if (this.mountedOutputs) this.logger.log(`mounted session outputs at ${this.mountedOutputs.mountPoint}`);
+    }
+  }
+
+  private async replayMounts(sb: DaytonaSandboxInstance, opts: { strict?: boolean } = {}): Promise<void> {
+    this.mountsDeferred = false;
     this.mountedGeneration = this.currentGeneration;
     for (const mount of this.mountedMemoryStores.values()) {
       await this.runSetup(
@@ -710,6 +761,9 @@ export class DaytonaSandbox implements SandboxExecutor {
     }
     if (this.mountedMemoryStores.size > 0 || this.mountedOutputs) {
       await this.syncMountedResourcesFromS3(sb).catch((err) => {
+        // A first-time mount surfaces its failure (as setting it up at
+        // session start did); a re-sync after recovery stays best-effort.
+        if (opts.strict) throw err;
         this.logger.warn(
           `mount re-sync after sandbox recovery failed: ${(err as Error).message}`,
         );
@@ -837,7 +891,9 @@ export class DaytonaSandbox implements SandboxExecutor {
       `mkdir -p ${shellEscape(mount.mountPoint)} && chmod -R u+w ${shellEscape(mount.mountPoint)} 2>/dev/null || true`,
       `prepare memory mount ${mount.storeName}`,
     );
-    await this.syncS3PrefixToDirectory(sb, `${mount.storeId}/`, mount.mountPoint);
+    // Without a bucket (agent computers only, see mountMemoryStore) the
+    // store's files are already on this disk.
+    if (this.opts.memoryBucket) await this.syncS3PrefixToDirectory(sb, `${mount.storeId}/`, mount.mountPoint);
     if (mount.readOnly) {
       await this.runSetup(
         sb,

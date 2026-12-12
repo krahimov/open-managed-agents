@@ -50,9 +50,35 @@ export interface SessionUpdateFields {
    */
   metadata?: Record<string, unknown> | null;
   agentSnapshot?: AgentConfig | null;
+  /** Moves the session to another environment; set together with
+   *  `environmentSnapshot` (the runtime builds its sandbox from the snapshot). */
+  environmentId?: string;
   environmentSnapshot?: EnvironmentConfig | null;
+  /** Full replacement of the session's vault list (null clears). */
+  vaultIds?: string[] | null;
   updatedAt: number;
 }
+
+/** What a {@link SessionConfigMerge} may change on a session. */
+export interface SessionConfigPatch {
+  agentSnapshot?: AgentConfig;
+  vaultIds?: string[];
+}
+
+/**
+ * Computes the next agent snapshot / vault list from the session's CURRENT
+ * row (re-run on every compare-and-swap attempt). Must be pure and
+ * synchronous. Return null when there is nothing to change.
+ */
+export type SessionConfigMerge = (row: SessionRow) => SessionConfigPatch | null;
+
+export type SessionConfigMergeResult =
+  | { outcome: "updated"; session: SessionRow }
+  /** The merge returned null against the current row. */
+  | { outcome: "unchanged"; session: SessionRow }
+  /** Archived or terminated (by status or terminated_at) — left alone. */
+  | { outcome: "closed" }
+  | { outcome: "not_found" };
 
 export interface SessionListOptions {
   /** Optional agent filter — uses indexed (tenant_id, agent_id) path. */
@@ -109,6 +135,9 @@ export interface SessionRepo {
       /** Case-insensitive substring filter against session title. Trimmed
        *  blank → unfiltered. Used by the SessionsList search box. */
       q?: string;
+      /** Only sessions that are not terminated (status != terminated and no
+       *  terminated_at). Combine with includeArchived=false for "open". */
+      excludeTerminated?: boolean;
     },
   ): Promise<{ items: SessionRow[]; hasMore: boolean }>;
 
@@ -126,6 +155,22 @@ export interface SessionRepo {
     sessionId: string,
     update: SessionUpdateFields,
   ): Promise<SessionRow>;
+
+  /**
+   * ONE compare-and-swap attempt at merging into an OPEN session's agent
+   * snapshot / vault list: read the row, run `merge` on it, then write only
+   * if agent_snapshot and vault_ids still hold exactly what was read AND the
+   * session is still open (not archived, not terminated). `conflict` means
+   * another writer got there first — the caller re-runs (see
+   * SessionService.mergeOpenConfig). Portable across D1 / SQLite / PG
+   * because it needs no interactive transaction.
+   */
+  tryMergeOpenConfig(
+    tenantId: string,
+    sessionId: string,
+    merge: SessionConfigMerge,
+    updatedAt: number,
+  ): Promise<SessionConfigMergeResult | { outcome: "conflict" }>;
 
   archive(tenantId: string, sessionId: string, archivedAt: number): Promise<SessionRow>;
 

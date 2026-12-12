@@ -37,8 +37,9 @@ export function sandboxProviderFromEnvironment(
   base: EnvMap,
   environment?: EnvironmentConfig | null,
 ): string {
-  return (buildSandboxEnvForEnvironment(base, environment).SANDBOX_PROVIDER ?? "subprocess")
-    .toLowerCase();
+  // Unset or blank falls back to subprocess, as the boot check assumes.
+  return (buildSandboxEnvForEnvironment(base, environment).SANDBOX_PROVIDER ?? "")
+    .trim().toLowerCase() || "subprocess";
 }
 
 export function environmentMountsSessionOutputs(

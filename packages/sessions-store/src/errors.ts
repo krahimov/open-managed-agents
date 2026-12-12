@@ -37,3 +37,11 @@ export class SessionArchivedError extends Error {
     super(message);
   }
 }
+
+/** A compare-and-swap config merge kept losing to concurrent writers. */
+export class SessionConfigConflictError extends Error {
+  readonly code = "session_config_conflict";
+  constructor(public readonly attempts: number) {
+    super(`Session config changed concurrently ${attempts} times; merge not applied`);
+  }
+}

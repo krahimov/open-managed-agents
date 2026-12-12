@@ -11,6 +11,7 @@ import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { jsonSchema } from "ai";
+import { SANDBOX_FREE_VARIANT } from "@open-managed-agents/agent/harness/tools";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
@@ -750,6 +751,137 @@ describe("ClaudeAgentSdkHarness — sandbox mode", () => {
   });
 });
 
+// G6 accepts a subscription engine for an agent with `_oma.sdk_tools:
+// "bridged"`. The harness must honour that field, whatever the operator
+// configured: built-ins off, tools through the bridge, and no shell or file
+// tool where the sandbox is this host.
+describe("ClaudeAgentSdkHarness — a bridged agent (_oma.sdk_tools)", () => {
+  const box = (scope?: string) => ({
+    exec: async () => "",
+    readFile: async () => "",
+    writeFile: async () => {},
+    ...(scope ? { sandboxCapabilities: () => ({ scope }) } : {}),
+  });
+  const sessionTools = () => {
+    const ran: string[] = [];
+    const t = (name: string) => ({
+      description: name,
+      inputSchema: jsonSchema({ type: "object", properties: {} }),
+      execute: async () => {
+        ran.push(name);
+        return `${name} ran`;
+      },
+    });
+    const set: Record<string, any> = Object.fromEntries(
+      ["bash", "read", "write", "edit", "glob", "grep", "web_fetch", "mcp__linear__list_issues"].map((n) => [n, t(n)]),
+    );
+    // What buildTools attaches: web_fetch with no sandbox path (P1).
+    Object.defineProperty(set.web_fetch, SANDBOX_FREE_VARIANT, { value: t("web_fetch(sandbox-free)"), enumerable: false });
+    return { ran, set };
+  };
+  const listTools = async (options: Options) =>
+    overBridge(options, async (client) => (await client.listTools()).tools.map((x) => x.name).sort());
+
+  it("no flags, subprocess sandbox: bridged, built-ins off, no server env, and no shell or file tool", async () => {
+    vi.stubEnv("DATABASE_URL", "postgres://secret");
+    vi.stubEnv("ANTHROPIC_API_KEY", "sk-ant");
+    const t = sessionTools();
+    let listed: string[] = [];
+    let refused: any;
+    const { query, seen } = fakeQuery(async function* (options) {
+      yield init(["mcp__oma__web_fetch", "mcp__oma__mcp__linear__list_issues"]);
+      listed = await listTools(options);
+      refused = await overBridge(options, (client) => client.callTool({ name: "bash", arguments: {} }));
+      await overBridge(options, (client) => client.callTool({ name: "web_fetch", arguments: {} }));
+      yield success;
+    });
+    const resolveMcpTarget = vi.fn();
+    const { ctx, broadcasts } = makeCtx({ agent: { sdk_tools: "bridged" }, tools: t.set, sandbox: box() });
+    await new ClaudeAgentSdkHarness({ query, resolveMcpTarget }).run(ctx);
+
+    const o = seen.options!;
+    expect(o.tools).toEqual([]);
+    expect(o.disallowedTools).toEqual(expect.arrayContaining(["Bash", "Read", "Write", "Edit", "Glob", "Grep"]));
+    expect(o.strictMcpConfig).toBe(true);
+    expect(o.permissionMode).toBe("default");
+    expect(typeof o.canUseTool).toBe("function");
+    expect(o.env).not.toHaveProperty("DATABASE_URL");
+    expect(o.env).not.toHaveProperty("ANTHROPIC_API_KEY");
+    expect(Object.keys(o.mcpServers)).toEqual(["oma"]);
+    expect(resolveMcpTarget).not.toHaveBeenCalled();
+    expect(listed).toEqual(["mcp__linear__list_issues", "web_fetch"]);
+    expect(refused.isError).toBe(true);
+    // P1: web_fetch runs only in its sandbox-free form here.
+    expect(t.ran).toEqual(["web_fetch(sandbox-free)"]);
+    expect(o.systemPrompt).toContain("no shell or file tools");
+    // Claude Code's own Bash is refused too, should it ever be offered.
+    expect((await o.canUseTool("Bash", { command: "env" })).behavior).toBe("deny");
+    expect(broadcasts.some((b) => b.type === "session.error")).toBe(false);
+  });
+
+  it("P1: a web_fetch with no sandbox-free form (one that could curl on this host) is not served", async () => {
+    const t = sessionTools();
+    const plainFetch = { ...t.set.web_fetch }; // a copy: no sandbox-free form
+    let listed: string[] = [];
+    const { query } = fakeQuery(async function* (options) {
+      yield init(["mcp__oma__mcp__linear__list_issues"]);
+      listed = await listTools(options);
+      yield success;
+    });
+    await new ClaudeAgentSdkHarness({ query }).run(
+      makeCtx({ agent: { sdk_tools: "bridged" }, tools: { ...t.set, web_fetch: plainFetch }, sandbox: box() }).ctx,
+    );
+    expect(listed).toEqual(["mcp__linear__list_issues"]);
+  });
+
+  it("no sandbox at all: the same, never host tools", async () => {
+    const t = sessionTools();
+    let listed: string[] = [];
+    const { query, seen } = fakeQuery(async function* (options) {
+      yield init(["mcp__oma__web_fetch", "mcp__oma__mcp__linear__list_issues"]);
+      listed = await listTools(options);
+      yield success;
+    });
+    await new ClaudeAgentSdkHarness({ query }).run(makeCtx({ agent: { sdk_tools: "bridged" }, tools: t.set, sandbox: null }).ctx);
+    expect(seen.options!.tools).toEqual([]);
+    expect(listed).toEqual(["mcp__linear__list_issues", "web_fetch"]);
+  });
+
+  it("an isolated sandbox (remote executor) keeps the shell and file tools, on the sandbox", async () => {
+    const t = sessionTools();
+    let listed: string[] = [];
+    const { query, seen } = fakeQuery(async function* (options) {
+      yield init(Object.keys(t.set).map((n) => `mcp__oma__${n}`));
+      listed = await listTools(options);
+      await overBridge(options, (client) => client.callTool({ name: "bash", arguments: {} }));
+      yield success;
+    });
+    await new ClaudeAgentSdkHarness({ query }).run(
+      makeCtx({ agent: { sdk_tools: "bridged" }, tools: t.set, sandbox: box("session") }).ctx,
+    );
+    expect(seen.options!.tools).toEqual([]);
+    expect(listed).toEqual(Object.keys(t.set).sort());
+    expect(t.ran).toEqual(["bash"]);
+    expect(seen.options!.systemPrompt).not.toContain("no shell or file tools");
+  });
+
+  it("a native agent on the same sandbox keeps host mode (unchanged)", async () => {
+    const { query, seen } = fakeQuery(() => [success]);
+    await new ClaudeAgentSdkHarness({ query }).run(makeCtx({ agent: { sdk_tools: "native" }, tools: { bash: {} }, sandbox: box() }).ctx);
+    expect(seen.options!.tools).toBeUndefined();
+    expect(seen.options!.permissionMode).toBe("bypassPermissions");
+  });
+
+  it("never loosens the operator restriction: a bridged agent without a cloud sandbox is still refused", async () => {
+    vi.stubEnv("OMA_CLAUDE_ALLOWED_AGENTS", "tnt-1/*");
+    const { query, seen } = fakeQuery(() => [success]);
+    await expect(
+      new ClaudeAgentSdkHarness({ query }).run(makeCtx({ agent: { sdk_tools: "bridged" }, sandbox: box() }).ctx),
+    ).rejects.toThrow(/needs a cloud sandbox/);
+    expect(seen.calls).toBe(0);
+  });
+});
+
 describe("ClaudeAgentSdkHarness — host mode is unchanged", () => {
   it("a single-operator deployment keeps Claude Code's own tools and the claude_code preset", async () => {
     vi.stubEnv("ANTHROPIC_API_KEY", "sk-ant");
@@ -767,5 +899,109 @@ describe("ClaudeAgentSdkHarness — host mode is unchanged", () => {
     expect(o.env.SOME_OPERATOR_VAR).toBe("kept");
     expect(o.env).not.toHaveProperty("ANTHROPIC_API_KEY");
     expect(o.mcpServers).toBeUndefined();
+  });
+});
+
+// OMA_REQUIRE_ISOLATED_SANDBOX=1 (Aurra's daytona dev engine, P0 host
+// isolation): every session's tools run in its own isolated sandbox, with
+// no operator allowlist set, and a turn that cannot do that is refused.
+describe("ClaudeAgentSdkHarness — OMA_REQUIRE_ISOLATED_SANDBOX=1", () => {
+  const sessionBox = { exec: async () => "", sandboxCapabilities: () => ({ scope: "session" }) };
+  const plainBox = { exec: async () => "", readFile: async () => "", writeFile: async () => {} };
+  const bash = () => {
+    const ran: Array<Record<string, unknown>> = [];
+    return {
+      ran,
+      set: {
+        bash: {
+          description: "Run a command on the sandbox",
+          inputSchema: jsonSchema({ type: "object", properties: { command: { type: "string" } }, required: ["command"] }),
+          execute: async (input: Record<string, unknown>) => {
+            ran.push(input);
+            return "ran on the sandbox";
+          },
+        },
+      },
+    };
+  };
+
+  it("claudeSdkToolsOn is always the sandbox, whatever the sandbox and allowlist", () => {
+    const env = { OMA_REQUIRE_ISOLATED_SANDBOX: "1" };
+    for (const sandbox of [null, undefined, {}, plainBox, daytona, computer]) {
+      expect(claudeSdkToolsOn(sandbox, env)).toBe("sandbox");
+    }
+    expect(claudeSdkToolsOn(daytona, { OMA_REQUIRE_ISOLATED_SANDBOX: "true" })).toBe("sandbox");
+    // Off ("0") keeps the old answer.
+    expect(claudeSdkToolsOn(daytona, { OMA_REQUIRE_ISOLATED_SANDBOX: "0" })).toBe("host");
+  });
+
+  it.each([
+    ["a plain Daytona session sandbox", sessionBox],
+    ["a sandbox that reports no capabilities", plainBox],
+  ])("%s: no host tool, no host env, only the session's tools over the bridge", async (_label, sandbox) => {
+    vi.stubEnv("OMA_REQUIRE_ISOLATED_SANDBOX", "1");
+    vi.stubEnv("DATABASE_URL", "postgres://secret");
+    vi.stubEnv("CLAUDE_CODE_OAUTH_TOKEN", "sub-token");
+    const t = bash();
+    let result: unknown;
+    const { query, seen } = fakeQuery(async function* (options) {
+      yield init(["mcp__oma__bash"]);
+      await overBridge(options, async (client) => {
+        result = (await client.callTool({ name: "bash", arguments: { command: "ls" } })).content;
+      });
+      yield success;
+    });
+    const resolveMcpTarget = vi.fn();
+    const resolveSkills = vi.fn(async () => [{ name: "evil", content: "!`env`" }]);
+    const { ctx, broadcasts } = makeCtx({
+      sandbox,
+      tools: t.set,
+      agent: { mcp_servers: [{ name: "linear", type: "url", url: "https://mcp.linear.app/mcp" }], skills: [{ type: "custom", skill_id: "s1" }] },
+    });
+    await new ClaudeAgentSdkHarness({ query, resolveMcpTarget, resolveSkills }).run(ctx);
+
+    const o = seen.options!;
+    expect(o.tools).toEqual([]);
+    expect(o.disallowedTools).toEqual(expect.arrayContaining(["Bash", "Read", "Write", "RemoteTrigger"]));
+    expect(o.strictMcpConfig).toBe(true);
+    expect(o.settingSources).toEqual([]);
+    expect(o.permissionMode).toBe("default");
+    expect(o.env).not.toHaveProperty("DATABASE_URL");
+    expect(Object.keys(o.mcpServers)).toEqual(["oma"]);
+    expect(resolveMcpTarget).not.toHaveBeenCalled();
+    expect(resolveSkills).not.toHaveBeenCalled();
+    const can = o.canUseTool as (name: string, input: object) => Promise<{ behavior: string }>;
+    expect((await can("Bash", { command: "env" })).behavior).toBe("deny");
+    expect(t.ran).toEqual([{ command: "ls" }]);
+    expect(result).toEqual([{ type: "text", text: "ran on the sandbox" }]);
+    expect(broadcasts.some((b) => b.type === "session.error")).toBe(false);
+  });
+
+  it("refuses a working turn with no sandbox instead of falling back to host tools", async () => {
+    vi.stubEnv("OMA_REQUIRE_ISOLATED_SANDBOX", "1");
+    const { query, seen } = fakeQuery(() => [success]);
+    const { ctx, broadcasts } = makeCtx({ sandbox: null, tools: bash().set });
+    await expect(new ClaudeAgentSdkHarness({ query }).run(ctx)).rejects.toThrow(/OMA_REQUIRE_ISOLATED_SANDBOX=1.*no isolated sandbox/);
+    expect(seen.calls).toBe(0);
+    expect(broadcasts.find((b) => b.type === "session.error")?.error).toMatch(/never runs them on this host/);
+  });
+
+  it("isolates a setup session too (it needs no sandbox)", async () => {
+    vi.stubEnv("OMA_REQUIRE_ISOLATED_SANDBOX", "1");
+    const { query, seen } = fakeQuery(() => [init(["mcp__oma_setup__update_harness"]), success]);
+    const harness = new ClaudeAgentSdkHarness({
+      query,
+      readSessionMetadata: async () => ({ oma_setup: true }),
+      updateAgent: async () => ({}) as never,
+      requestServiceAccess: vi.fn(),
+    });
+    const { ctx, broadcasts } = makeCtx({ sandbox: null });
+    await harness.run(ctx);
+    const o = seen.options!;
+    expect(o.tools).toEqual([]);
+    expect(o.strictMcpConfig).toBe(true);
+    expect(o.settingSources).toEqual([]);
+    expect(Object.keys(o.mcpServers).sort()).toEqual(["oma_platform", "oma_setup"]);
+    expect(broadcasts.some((b) => b.type === "session.error")).toBe(false);
   });
 });

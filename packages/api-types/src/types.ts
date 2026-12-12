@@ -73,6 +73,10 @@ export interface AgentMemoryConfig {
 export type VaultMcpServersMode = "declared" | "all";
 export const VAULT_MCP_SERVERS_MODES: readonly VaultMcpServersMode[] = ["declared", "all"];
 
+/** `AgentConfig.sdk_tools` values. */
+export const SDK_TOOLS_MODES = ["native", "bridged"] as const;
+export type SdkToolsMode = (typeof SDK_TOOLS_MODES)[number];
+
 export interface AgentConfig {
   id: string;
   name: string;
@@ -86,6 +90,12 @@ export interface AgentConfig {
      *  in that case the URL is derived from the spawned process's localhost port. */
     url?: string;
     authorization_token?: string;
+    /** URL servers only, opt-in: send the calling session's identity
+     *  upstream as `X-OMA-Session-Id`, `X-OMA-Agent-Id` and
+     *  `X-OMA-Tenant-Id` on every MCP request, so a first-party server can
+     *  key state per session without the model passing ids. Off by default;
+     *  the values are identifiers, never credentials. */
+    forward_session_context?: boolean;
     /** Spawn this MCP server in the sandbox container. The process binds to
      *  127.0.0.1:port using its built-in SSE transport, and OMA routes the
      *  existing HTTP-based MCP tool wiring at it. Lets us host stdio-only
@@ -109,6 +119,24 @@ export interface AgentConfig {
    */
   aux_model?: string | { id: string; speed?: "standard" | "fast" };
   harness?: string;
+  /**
+   * How a subscription engine (claude-agent-sdk, codex-sdk) gets its tools.
+   * OMA-only, rides the `_oma` wire envelope. Unset = "native".
+   *   native  — the vendor CLI's own tools, where the engine allows them.
+   *   bridged — vendor built-ins off; every tool is an engine tool (policy-
+   *             checked, run in the session's sandbox) served through the
+   *             loopback MCP bridge.
+   * A session may switch to an SDK engine (`session.metadata.harness`) only
+   * when the agent is "bridged" or lists the engine in `allowed_harnesses`.
+   */
+  sdk_tools?: SdkToolsMode;
+  /**
+   * Engines a session of this agent may switch to through
+   * `session.metadata.harness`. OMA-only (`_oma`). Unset: the agent's own
+   * harness, the non-SDK harnesses, and the SDK engines when `sdk_tools`
+   * is "bridged".
+   */
+  allowed_harnesses?: string[];
   /**
    * How hard the model should reason on this agent's turns
    * (low|medium|high|xhigh|max; legacy "instant" still accepted). Unset =
@@ -260,8 +288,8 @@ export interface EnvironmentConfig {
       /** Named Daytona snapshot to boot the machine from instead of
        *  `image`. When set, `image`/resources are not sent to Daytona. */
       snapshot?: string;
-      /** Reserved for SDK harness integration. Agent computers currently
-       *  require the default harness; SDK harnesses are rejected. */
+      /** Reserved; nothing reads it. SDK harnesses run their tools on the
+       *  agent computer through the loopback bridge (see `sdk_tools`). */
       sdk_mode?: "tools" | "tools_only" | "off";
     };
     /** Default memory stores mounted whenever a session uses this

@@ -15,6 +15,8 @@ import type {
   Logger,
   NewSessionInput,
   NewSessionResourceInput,
+  SessionConfigMerge,
+  SessionConfigMergeResult,
   SessionListOptions,
   SessionRepo,
   SessionUpdateFields,
@@ -116,6 +118,7 @@ export class InMemorySessionRepo implements SessionRepo {
       after?: import("@open-managed-agents/shared").PageCursor;
       status?: SessionStatus;
       q?: string;
+      excludeTerminated?: boolean;
     },
   ): Promise<{ items: SessionRow[]; hasMore: boolean }> {
     let rows = Array.from(this.sessions.values()).filter(
@@ -124,6 +127,9 @@ export class InMemorySessionRepo implements SessionRepo {
     if (opts.agentId) rows = rows.filter((s) => s.agent_id === opts.agentId);
     if (!opts.includeArchived) rows = rows.filter((s) => s.archived_at === null);
     if (opts.status) rows = rows.filter((s) => s.status === opts.status);
+    if (opts.excludeTerminated) {
+      rows = rows.filter((s) => s.terminated_at === null && s.status !== "terminated");
+    }
     if (opts.q) {
       const qLower = opts.q.toLowerCase();
       rows = rows.filter((s) => s.title.toLowerCase().includes(qLower));
@@ -189,9 +195,34 @@ export class InMemorySessionRepo implements SessionRepo {
     if (update.status !== undefined) row.status = update.status;
     if (update.metadata !== undefined) row.metadata = update.metadata;
     if (update.agentSnapshot !== undefined) row.agent_snapshot = update.agentSnapshot;
+    if (update.environmentId !== undefined) row.environment_id = update.environmentId;
     if (update.environmentSnapshot !== undefined) row.environment_snapshot = update.environmentSnapshot;
+    if (update.vaultIds !== undefined) row.vault_ids = update.vaultIds;
     row.updated_at = update.updatedAt;
     return toSessionRow(row);
+  }
+
+  async tryMergeOpenConfig(
+    tenantId: string,
+    sessionId: string,
+    merge: SessionConfigMerge,
+    updatedAt: number,
+  ): Promise<SessionConfigMergeResult | { outcome: "conflict" }> {
+    // Read, merge and write with no await in between: atomic in JS, so the
+    // fake never reports a conflict.
+    const row = this.sessions.get(sessionId);
+    if (!row || row.tenant_id !== tenantId) return { outcome: "not_found" };
+    if (row.archived_at !== null || row.terminated_at !== null || row.status === "terminated") {
+      return { outcome: "closed" };
+    }
+    const patch = merge(toSessionRow(row));
+    if (patch?.agentSnapshot === undefined && patch?.vaultIds === undefined) {
+      return { outcome: "unchanged", session: toSessionRow(row) };
+    }
+    if (patch.agentSnapshot !== undefined) row.agent_snapshot = JSON.parse(JSON.stringify(patch.agentSnapshot)) as AgentConfig;
+    if (patch.vaultIds !== undefined) row.vault_ids = [...patch.vaultIds];
+    row.updated_at = updatedAt;
+    return { outcome: "updated", session: toSessionRow(row) };
   }
 
   async archive(

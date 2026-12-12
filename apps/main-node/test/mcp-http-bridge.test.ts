@@ -3,7 +3,7 @@
 
 import { describe, it, expect, afterEach } from "vitest";
 import { z } from "zod";
-import { startMcpHttpBridge, type McpHttpBridge } from "../src/lib/mcp-http-bridge.js";
+import { bridgeCallId, startMcpHttpBridge, type McpHttpBridge } from "../src/lib/mcp-http-bridge.js";
 
 let bridge: McpHttpBridge | null = null;
 afterEach(async () => {
@@ -112,5 +112,29 @@ describe("startMcpHttpBridge", () => {
     const result = call.json?.result as { isError?: boolean; content?: Array<{ text: string }> };
     expect(result?.isError).toBe(true);
     expect(result?.content?.[0]?.text).toContain("kaboom");
+  });
+
+  it("passes the call's _meta to the handler (Claude Code's toolUseId), and {} without one", async () => {
+    const metas: Array<Record<string, unknown>> = [];
+    bridge = await startMcpHttpBridge("oma", [
+      {
+        name: "noop",
+        description: "",
+        inputSchema: {},
+        handler: async (_args, meta) => {
+          metas.push(meta);
+          return { text: bridgeCallId(meta) ?? "none" };
+        },
+      },
+    ]);
+    const withMeta = await rpc(bridge, {
+      jsonrpc: "2.0", id: 5, method: "tools/call",
+      params: { name: "noop", arguments: {}, _meta: { "claudecode/toolUseId": "toolu_X" } },
+    });
+    const without = await rpc(bridge, { jsonrpc: "2.0", id: 6, method: "tools/call", params: { name: "noop", arguments: {} } });
+    expect((withMeta.json?.result as { content: Array<{ text: string }> }).content[0].text).toBe("toolu_X");
+    expect((without.json?.result as { content: Array<{ text: string }> }).content[0].text).toBe("none");
+    expect(metas[1]).toEqual({});
+    expect(bridgeCallId({ "claudecode/toolUseId": 7 })).toBeUndefined();
   });
 });

@@ -5,10 +5,27 @@
 // S3-compatible bucket, so the API has to read the matching bucket prefix.
 
 import { createReadStream } from "node:fs";
-import { stat as fsStat, readdir as fsReaddir, rm as fsRm } from "node:fs/promises";
-import { join, resolve as resolvePath } from "node:path";
+import { stat as fsStat, readdir as fsReaddir, realpath as fsRealpath, rm as fsRm } from "node:fs/promises";
+import { join, resolve as resolvePath, sep } from "node:path";
 import { Readable } from "node:stream";
-import { guessSessionOutputMime } from "@open-managed-agents/shared";
+import {
+  guessSessionOutputMime,
+  isSafeSessionOutputPath,
+  SESSION_OUTPUT_MAX_DEPTH,
+} from "@open-managed-agents/shared";
+
+/** Listing cap: an outputs folder is for deliverables, not a build tree. */
+export const SESSION_OUTPUT_MAX_FILES = 2000;
+
+/** The real path of `path` when it stays inside `realRoot` (symlinks resolved), else null. */
+async function realInside(realRoot: string, path: string): Promise<string | null> {
+  try {
+    const real = await fsRealpath(path);
+    return real.startsWith(realRoot + sep) ? real : null;
+  } catch {
+    return null;
+  }
+}
 
 export interface S3OutputsAdapterOptions {
   endpoint: string;
@@ -22,39 +39,68 @@ export interface S3OutputsAdapterOptions {
 
 export function nodeOutputsAdapter(outputsRoot: string) {
   return {
+    /** Every file under the session's outputs folder, sub-folders included ("charts/q3.png").
+     *  Symlinked directories are not followed (no loops, no escaping the folder). */
     async list(tenantId: string, sessionId: string) {
       const dir = resolvePath(outputsRoot, tenantId, sessionId);
-      let entries: string[];
-      try {
-        entries = await fsReaddir(dir);
-      } catch (err) {
-        if ((err as NodeJS.ErrnoException).code === "ENOENT") return [];
-        throw err;
-      }
       const out: Array<{
         filename: string;
         size_bytes: number;
         uploaded_at: string;
         media_type: string;
       }> = [];
-      for (const filename of entries) {
+      let realRootP: Promise<string> | null = null;
+      const realRoot = () => (realRootP ??= fsRealpath(dir));
+      const walk = async (rel: string, depth: number): Promise<void> => {
+        let entries: Array<{ name: string; isDirectory(): boolean; isSymbolicLink(): boolean }>;
         try {
-          const st = await fsStat(join(dir, filename));
-          if (!st.isFile()) continue;
-          out.push({
-            filename,
-            size_bytes: st.size,
-            uploaded_at: new Date(st.mtimeMs).toISOString(),
-            media_type: guessSessionOutputMime(filename),
-          });
-        } catch {
-          /* skip unreadable entries */
+          entries = await fsReaddir(rel ? join(dir, rel) : dir, { withFileTypes: true });
+        } catch (err) {
+          if ((err as NodeJS.ErrnoException).code === "ENOENT") return;
+          if (rel) return; // an unreadable sub-folder: skip it
+          throw err;
         }
-      }
+        entries.sort((a, b) => a.name.localeCompare(b.name));
+        for (const entry of entries) {
+          if (out.length >= SESSION_OUTPUT_MAX_FILES) return;
+          const filename = rel ? `${rel}/${entry.name}` : entry.name;
+          if (!isSafeSessionOutputPath(filename)) continue;
+          if (entry.isDirectory()) {
+            if (depth + 1 < SESSION_OUTPUT_MAX_DEPTH) await walk(filename, depth + 1);
+            continue;
+          }
+          try {
+            // Directories via symlink are skipped (Dirent.isDirectory() is false for the link);
+            // a symlinked file lists only when it resolves inside the folder, as read() requires.
+            if (entry.isSymbolicLink() && !(await realInside(await realRoot(), join(dir, filename)))) continue;
+            const st = await fsStat(join(dir, filename));
+            if (!st.isFile()) continue;
+            out.push({
+              filename,
+              size_bytes: st.size,
+              uploaded_at: new Date(st.mtimeMs).toISOString(),
+              media_type: guessSessionOutputMime(filename),
+            });
+          } catch {
+            /* skip unreadable entries */
+          }
+        }
+      };
+      await walk("", 0);
       return out;
     },
     async read(tenantId: string, sessionId: string, filename: string) {
-      const full = join(resolvePath(outputsRoot, tenantId, sessionId), filename);
+      if (!isSafeSessionOutputPath(filename)) return null;
+      const root = resolvePath(outputsRoot, tenantId, sessionId);
+      let realRoot: string;
+      try {
+        realRoot = await fsRealpath(root);
+      } catch {
+        return null;
+      }
+      // Resolve symlinks: a link (file or folder) pointing outside the session folder is refused.
+      const full = await realInside(realRoot, resolvePath(root, filename));
+      if (!full) return null;
       let st;
       try {
         st = await fsStat(full);
@@ -142,7 +188,8 @@ export function nodeS3OutputsAdapter(opts: S3OutputsAdapterOptions) {
         for (const obj of page.Contents ?? []) {
           if (!obj.Key || obj.Key.endsWith("/")) continue;
           const filename = obj.Key.slice(prefix.length);
-          if (!filename || filename.includes("/")) continue;
+          if (!isSafeSessionOutputPath(filename)) continue;
+          if (out.length >= SESSION_OUTPUT_MAX_FILES) break;
           out.push({
             filename,
             size_bytes: obj.Size ?? 0,
@@ -155,7 +202,7 @@ export function nodeS3OutputsAdapter(opts: S3OutputsAdapterOptions) {
       return out;
     },
     async read(_tenantId: string, _sessionId: string, filename: string) {
-      if (!isFlatOutputFilename(filename)) return null;
+      if (!isSafeSessionOutputPath(filename)) return null;
       const { client, GetObjectCommand } = await ensureClient();
       const key = `${keyPrefix(_tenantId, _sessionId)}${filename}`;
       try {
@@ -230,14 +277,6 @@ interface GetObjectOutput {
   Body?: {
     transformToByteArray(): Promise<Uint8Array>;
   };
-}
-
-function isFlatOutputFilename(filename: string): boolean {
-  return filename.length > 0 &&
-    !filename.includes("/") &&
-    !filename.includes("\\") &&
-    filename !== "." &&
-    filename !== "..";
 }
 
 function isNotFound(err: unknown): boolean {

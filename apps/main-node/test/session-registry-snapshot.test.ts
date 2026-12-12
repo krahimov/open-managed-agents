@@ -128,6 +128,75 @@ describe("SessionRegistry", () => {
       cleanup();
     }
   });
+
+  it("a snapshot refreshed in place (composio graft) reaches the NEXT turn of an already-built machine", async () => {
+    const { sql, db, cleanup } = await bootstrapTestDb();
+    try {
+      await sql
+        .prepare(`INSERT INTO "tenant" (id, name, "createdAt", "updatedAt") VALUES (?, ?, ?, ?)`)
+        .bind(TENANT, "Registry Snapshot", Date.now(), Date.now())
+        .run();
+      const agents = createSqliteAgentService({ db });
+      const sessions = createSqliteSessionService({ db });
+      const memory = createSqliteMemoryStoreService({ db });
+      await ensureEventLogSchema(sql);
+      const agent = await agents.create({
+        tenantId: TENANT,
+        input: { name: "Chat", model: "claude-haiku-4-5-20251001", tools: [{ type: "agent_toolset_20260401" }] },
+      });
+      const snapshot: AgentConfig = { ...agent, system: "per-session enrichment" };
+      const { session } = await sessions.create({
+        tenantId: TENANT,
+        agentId: agent.id,
+        environmentId: "env-local-runtime",
+        title: "long-lived chat",
+        vaultIds: [],
+        agentSnapshot: snapshot,
+      });
+      const seen: AgentConfig[] = [];
+      const registry = new SessionRegistry({
+        sql,
+        hub: { attach: () => () => {}, publish: () => {}, closeSession: () => {} },
+        agentsService: agents,
+        memoryService: memory,
+        sandboxOrchestrator: noopOrchestrator,
+        newEventLog: (sessionId) =>
+          new SqlEventLog(sql, sessionId, (event: SessionEvent) => {
+            (event as { id?: string }).id ??= generateEventId();
+            (event as { processed_at?: string }).processed_at ??= new Date().toISOString();
+          }),
+        buildSandbox: async () => noopSandbox,
+        sandboxWorkdirRoot: "/tmp/oma-registry-test",
+        buildModel: async () => ({}) as never,
+        buildTools: async (turnAgent) => {
+          seen.push(turnAgent);
+          return {};
+        },
+        buildHarness: () => ({ run: async () => {} }),
+        buildHarnessContext: async (input) => input,
+      });
+      const turn = async () =>
+        (await registry.getOrCreate(session.id, TENANT)).machine.runHarnessTurn(agent.id, {
+          type: "user.message",
+          content: [{ type: "text", text: "go" }],
+        } as UserMessageEvent);
+
+      await turn();
+      expect(seen[0]?.mcp_servers ?? []).toEqual([]);
+
+      const composio = { name: "composio", type: "url" as const, url: "https://app.composio.dev/tool_router/v3/session/mcp" };
+      await sessions.update({
+        tenantId: TENANT,
+        sessionId: session.id,
+        agentSnapshot: { ...snapshot, mcp_servers: [composio] },
+      });
+      await turn();
+      expect(seen[1]?.mcp_servers).toEqual([composio]);
+      expect(seen[1]?.system).toBe("per-session enrichment");
+    } finally {
+      cleanup();
+    }
+  });
 });
 
 const noopCapabilities: SandboxCapabilities = {

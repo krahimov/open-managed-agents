@@ -96,7 +96,7 @@ export interface KnownAgentEntry {
          * `./dist-package/cursor-agent`). The downloader symlinks
          * basename(cmd) into ~/.local/bin/.
          */
-        archives: Partial<Record<string, { url: string; cmd: string }>>;
+        archives: Partial<Record<string, { url: string; cmd: string; sha256?: string }>>;
         /** Manual download page; used when the user's platform isn't in
          *  `archives`, or as a fallback hint in the audit. */
         downloadUrl?: string;
@@ -126,11 +126,11 @@ export const OMA_OVERLAY_AGENTS: KnownAgentEntry[] = [
     installHint: "npm install -g @agentclientprotocol/claude-agent-acp",
     homepage: "https://github.com/agentclientprotocol/claude-agent-acp",
   },
-  // codex-acp: ACP wrapper around the user's `codex` binary. Zed
-  // Industries' Rust binary; distributed as GitHub release tarballs +
-  // an npm mirror. We leave `install` unset here so mergeOverlay picks
-  // up the per-platform archives from the live registry — keeps overlay
-  // a single source of truth (no version-pinned URLs to bit-rot).
+  // codex-acp: ACP wrapper around the user's `codex` binary. Moved from
+  // zed-industries to the agentclientprotocol org (2026) and now ships as
+  // an npm package. We leave `install` unset here so mergeOverlay picks up
+  // the registry's current distribution — keeps the overlay free of
+  // version-pinned URLs.
   {
     id: "codex-acp",
     label: "Codex CLI",
@@ -138,10 +138,13 @@ export const OMA_OVERLAY_AGENTS: KnownAgentEntry[] = [
     aliases: ["codex-cli", "codex-acp-bridge"],
     featured: true,
     wraps: "codex",
-    installHint: "download from https://github.com/zed-industries/codex-acp/releases and place on PATH",
-    homepage: "https://github.com/zed-industries/codex-acp",
+    installHint: "npm install -g @agentclientprotocol/codex-acp",
+    homepage: "https://github.com/agentclientprotocol/codex-acp",
   },
   // gemini: official id is `gemini`. Pre-registry OMA had `gemini-cli`.
+  // Current Gemini CLI takes `--acp`; releases before it was renamed take
+  // `--experimental-acp` (0.25 on the dev Mac, 2026-12). Hosts that must
+  // work with both read `gemini --help` (see main-node acp-harness.ts).
   {
     id: "gemini",
     label: "Gemini CLI",
@@ -149,6 +152,18 @@ export const OMA_OVERLAY_AGENTS: KnownAgentEntry[] = [
     aliases: ["gemini-cli"],
     installHint: "npm install -g @google/gemini-cli",
     homepage: "https://github.com/google-gemini/gemini-cli",
+  },
+  // antigravity-acp: Google Antigravity's ACP server. In the official
+  // registry as a per-platform binary (with sha256 per archive). OMA keeps
+  // it local-only and user-started until Google's written terms allow more
+  // (Aurra V3 design D10/G16): nothing spawns it automatically.
+  {
+    id: "antigravity-acp",
+    label: "Google Antigravity",
+    spec: { command: "agy", args: ["acp"] },
+    aliases: ["antigravity", "agy"],
+    installHint: "install Google Antigravity, then sign in once with `agy acp --login`",
+    homepage: "https://antigravity.google/docs/ide/extensions",
   },
   // opencode: official id matches ours, no alias needed. Listed here
   // anyway so the Console (overlay-only) still sees it without needing

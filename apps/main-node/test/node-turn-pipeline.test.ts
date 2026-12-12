@@ -312,4 +312,123 @@ describe("Node turn pipeline", () => {
     expect(events.filter((e) => e.type === "agent.message").map(text)).toEqual(["attempt 1", "attempt 2"]);
     expect(events.at(-1)).toMatchObject({ type: "session.status_idle", stop_reason: { type: "end_turn" } });
   });
+
+  it("the judge sees the turn's MCP and file tool calls from the Node event log", async () => {
+    const prompts: string[] = [];
+    const usage = { inputTokens: { total: 1, noCache: 1, cacheRead: 0, cacheWrite: 0 }, outputTokens: { total: 1, text: 1, reasoning: 0 } };
+    const judge = new MockLanguageModelV3({
+      doGenerate: async (options) => {
+        prompts.push(JSON.stringify(options.prompt));
+        return {
+          content: [{ type: "text", text: JSON.stringify({ result: "satisfied", explanation: "evidence shows it" }) }],
+          finishReason: { unified: "stop", raw: "stop" },
+          usage,
+          warnings: [],
+        };
+      },
+    });
+    const runner = createNodeOutcomeRunner({
+      resolveJudgeModel: async () => ({ model: judge, modelId: "judge" }),
+      loadRubricFile: async () => null,
+      runExec: async () => ({ exit_code: 0, output: "" }),
+    });
+    const p = await setup(
+      async (rt) => {
+        rt.broadcast({ type: "agent.tool_use", id: "toolu_w", name: "write", input: { file_path: "/mnt/session/outputs/report.md", content: "# Report" } } as unknown as SessionEvent);
+        rt.broadcast({ type: "agent.tool_result", tool_use_id: "toolu_w", content: "written" } as unknown as SessionEvent);
+        rt.broadcast({ type: "agent.mcp_tool_use", id: "toolu_c", mcp_server_name: "aurra", name: "mcp__aurra__complete_task", input: { summary: "Report saved" } } as unknown as SessionEvent);
+        rt.broadcast({ type: "agent.mcp_tool_result", mcp_tool_use_id: "toolu_c", content: "Marked done." } as unknown as SessionEvent);
+        rt.broadcast({ type: "agent.message", content: [{ type: "text", text: "Done." }] } as SessionEvent);
+      },
+      { runOutcome: (input) => runner({ ...input, tenantId: "t", sessionId: SID }) },
+    );
+    await p.router.appendEvent(SID, {
+      type: "user.define_outcome",
+      description: "write a report",
+      rubric: "report.md is saved and the task is completed via complete_task",
+    } as unknown as SessionEvent);
+    await p.router.appendEvent(SID, userMsg("write it"));
+    await p.drained();
+
+    expect(prompts).toHaveLength(1);
+    const prompt = prompts[0]!;
+    expect(prompt).toContain("## Evidence (recorded by the platform)");
+    expect(prompt).toContain("1. write");
+    expect(prompt).toContain("2. mcp__aurra__complete_task");
+    expect(prompt).toContain("→ ok: Marked done.");
+    expect(prompt).toContain("- /mnt/session/outputs/report.md");
+    const events = await p.log();
+    expect(events.filter((e) => e.type === "span.outcome_evaluation_end").map((e) => e.result)).toEqual(["satisfied"]);
+  });
+
+  it("a revision turn that hits a gated tool waits for the client, then grading resumes", async () => {
+    const verdicts = [
+      { result: "needs_revision", explanation: "too short" },
+      { result: "satisfied", explanation: "long enough now" },
+    ];
+    let judged = 0;
+    const usage = { inputTokens: { total: 1, noCache: 1, cacheRead: 0, cacheWrite: 0 }, outputTokens: { total: 1, text: 1, reasoning: 0 } };
+    const judge = new MockLanguageModelV3({
+      doGenerate: async () => {
+        judged += 1;
+        return {
+          content: [{ type: "text", text: JSON.stringify(verdicts.shift()) }],
+          finishReason: { unified: "stop", raw: "stop" },
+          usage,
+          warnings: [],
+        };
+      },
+    });
+    const runner = createNodeOutcomeRunner({
+      resolveJudgeModel: async () => ({ model: judge, modelId: "judge" }),
+      loadRubricFile: async () => null,
+      runExec: async () => ({ exit_code: 0, output: "" }),
+    });
+    const p = await setup(
+      async (rt, turn) => {
+        if (turn === 2) {
+          // Revision turn: the bot runs a gated shell command.
+          rt.broadcast({
+            type: "agent.tool_use",
+            id: "toolu_rev",
+            name: "bash",
+            input: { command: "cat poem.md" },
+            evaluated_permission: "ask",
+          } as unknown as SessionEvent);
+          rt.pendingConfirmations.push("toolu_rev");
+          return;
+        }
+        rt.broadcast({ type: "agent.message", content: [{ type: "text", text: `attempt ${turn}` }] } as SessionEvent);
+      },
+      { runOutcome: (input) => runner({ ...input, tenantId: "t", sessionId: SID }) },
+    );
+    await p.router.appendEvent(SID, {
+      type: "user.define_outcome",
+      description: "write a poem",
+      rubric: "at least 6 lines",
+    } as unknown as SessionEvent);
+    await p.router.appendEvent(SID, userMsg("write it"));
+    await until(async () => (await p.log()).some((e) => e.type === "session.status_idle"));
+
+    let events = await p.log();
+    // Graded once; the revision turn stops on the approval instead of being
+    // graded half-done or fed another feedback message.
+    expect(judged).toBe(1);
+    expect(events.filter((e) => e.type === "span.outcome_evaluation_end").map((e) => e.result)).toEqual(["needs_revision"]);
+    expect(events.filter((e) => e.type === "session.error")).toHaveLength(0);
+    expect(events.at(-1)).toMatchObject({
+      type: "session.status_idle",
+      stop_reason: { type: "requires_action", action_type: "tool_confirmation", event_ids: ["toolu_rev"] },
+    });
+
+    await p.router.appendEvent(SID, { type: "user.tool_confirmation", tool_use_id: "toolu_rev", result: "allow" } as unknown as SessionEvent);
+    await until(async () => (await p.log()).filter((e) => e.type === "session.status_idle").length === 2);
+    events = await p.log();
+    expect(events.filter((e) => e.type === "span.outcome_evaluation_end").map((e) => [e.result, e.iteration])).toEqual([
+      ["needs_revision", 0],
+      ["satisfied", 1],
+    ]);
+    expect(events.filter((e) => e.type === "session.error")).toHaveLength(0);
+    expect(events.at(-1)).toMatchObject({ type: "session.status_idle", stop_reason: { type: "end_turn" } });
+  });
 });

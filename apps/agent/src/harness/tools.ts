@@ -44,6 +44,15 @@ export const OPT_IN_TOOLS = ["browser"];
  *  These are CONFIG names: "browser" names the browser group, not a tool. */
 export const ALL_TOOLS = [...DEFAULT_TOOLS, ...OPT_IN_TOOLS];
 
+/**
+ * Set on the web_fetch tool (not enumerable): the same tool in a form that
+ * never touches the sandbox (no curl fallback, no offload file) and
+ * downloads only through the guarded fetch. An SDK harness serves this form
+ * to a bridged session whose sandbox is not isolated from the host (main-node
+ * bridged-tools.ts). Symbol.for: one identity across module copies.
+ */
+export const SANDBOX_FREE_VARIANT: unique symbol = Symbol.for("oma.tools.sandbox_free_variant");
+
 /** Every tool name the built-in suite can register — what the model
  *  actually calls. The "browser" group expands to the browser_* tools (and
  *  computer_* on a desktop); `general_subagent` is opt-in via its own flag.
@@ -1137,40 +1146,50 @@ export async function buildTools(
 
 
   if (enabled.has("web_fetch")) {
-    tools.web_fetch = tool({
-      description:
-        (env?.browserByDefault && browserTools
-          // Agent computer: the browser is the default for web work, so it
-          // happens visibly on the computer (see agentComputerGuidance).
-          ? "Fetch a URL and return clean markdown — strips boilerplate (nav/ads/scripts), " +
-            "preserves headings and links. Use this only for quick reads of static pages " +
-            "such as documentation or a README. For everything else on the web — browsing, " +
-            "signing in, clicking, filling forms, checking how a page looks or behaves — use " +
-            "the browser_* tools so the work happens in your computer's browser. "
-          : "Fetch a URL and return clean markdown — strips boilerplate (nav/ads/scripts), " +
-            "preserves headings and links. Use this as the default way to read web pages; " +
-            "fall back to browser_* tools only if you need to interact (click, fill forms) " +
-            "or if the page is JS-rendered (SPA) and returns empty markdown. ") +
-        "Large pages " +
-        "may be auto-summarized when an aux model is configured on the agent — the " +
-        "full raw markdown is then saved to /workspace/.web/, readable via the `read` " +
-        "tool when you need detail beyond the summary.",
-      inputSchema: z.object({
-        url: z.string().describe("URL to fetch"),
-        max_length: z
-          .number()
-          .optional()
-          .describe("Truncate returned markdown to this many chars (default 50000)"),
-      }),
-      execute: safe(async ({ url, max_length }, options) => {
+    /** A sandbox with a network of its own (a remote executor reports
+     *  capabilities). A local-subprocess "sandbox" shares this host's. */
+    const sandboxHasOwnNetwork = typeof (sandbox as { sandboxCapabilities?: unknown }).sandboxCapabilities === "function";
+    const describe = (offload: boolean) =>
+      (env?.browserByDefault && browserTools
+        // Agent computer: the browser is the default for web work, so it
+        // happens visibly on the computer (see agentComputerGuidance).
+        ? "Fetch a URL and return clean markdown — strips boilerplate (nav/ads/scripts), " +
+          "preserves headings and links. Use this only for quick reads of static pages " +
+          "such as documentation or a README. For everything else on the web — browsing, " +
+          "signing in, clicking, filling forms, checking how a page looks or behaves — use " +
+          "the browser_* tools so the work happens in your computer's browser. "
+        : "Fetch a URL and return clean markdown — strips boilerplate (nav/ads/scripts), " +
+          "preserves headings and links. Use this as the default way to read web pages; " +
+          "fall back to browser_* tools only if you need to interact (click, fill forms) " +
+          "or if the page is JS-rendered (SPA) and returns empty markdown. ") +
+      (offload
+        ? "Large pages " +
+          "may be auto-summarized when an aux model is configured on the agent — the " +
+          "full raw markdown is then saved to /workspace/.web/, readable via the `read` " +
+          "tool when you need detail beyond the summary."
+        : "Large pages may be auto-summarized when an aux model is configured on the agent.");
+    const inputSchema = z.object({
+      url: z.string().describe("URL to fetch"),
+      max_length: z
+        .number()
+        .optional()
+        .describe("Truncate returned markdown to this many chars (default 50000)"),
+    });
+    /**
+     * The tool's body. `sandboxFree`: never touches the sandbox (no curl, no
+     * offload file) and downloads only through the guarded fetch; what an
+     * SDK harness serves a bridged session whose sandbox is this host.
+     */
+    const run = (sandboxFree: boolean) =>
+      safe(async ({ url, max_length }: { url: string; max_length?: number }, options?: ToolExecuteOptions) => {
         // The call's own cancellation (the turn was stopped): the download
         // and the fallback below both stop with it.
         const turnSignal = options?.abortSignal;
         const within = (ms: number) =>
           turnSignal ? AbortSignal.any([turnSignal, AbortSignal.timeout(ms)]) : AbortSignal.timeout(ms);
-        // A web page, nothing else: this tool also shells out to curl, which
-        // would read file:// (or gopher://, dict://…) for an agent that was
-        // given web access and no file or shell tool.
+        // A web page, nothing else: the curl fallback would read file://
+        // (or gopher://, dict://…) for an agent that was given web access
+        // and no file or shell tool.
         try {
           const scheme = new URL(url).protocol;
           if (scheme !== "http:" && scheme !== "https:") {
@@ -1180,41 +1199,44 @@ export async function buildTools(
           return "Error: Invalid URL";
         }
         // Networking restriction enforcement (limited mode)
-        if (env?.environmentConfig?.networking?.type === "limited") {
-          const allowedHosts = env.environmentConfig.networking.allowed_hosts || [];
-          try {
-            const parsedUrl = new URL(url);
-            const isAllowed = allowedHosts.some(
-              h => parsedUrl.hostname === h || parsedUrl.hostname.endsWith(`.${h}`)
-            );
-            if (!isAllowed) {
-              return `Error: Host "${parsedUrl.hostname}" is not allowed. Allowed hosts: ${allowedHosts.join(", ")}`;
-            }
-          } catch {
-            return "Error: Invalid URL";
+        const limitedHosts =
+          env?.environmentConfig?.networking?.type === "limited"
+            ? env.environmentConfig.networking.allowed_hosts || []
+            : null;
+        const hostAllowed = (host: string) => !limitedHosts || limitedHosts.some((h) => host === h || host.endsWith(`.${h}`));
+        if (limitedHosts) {
+          const host = new URL(url).hostname;
+          if (!hostAllowed(host)) {
+            return `Error: Host "${host}" is not allowed. Allowed hosts: ${limitedHosts.join(", ")}`;
           }
         }
 
         const cap = max_length || 50000;
         const truncate = (s: string) => (s.length > cap ? s.slice(0, cap) + `\n\n…[truncated to ${cap} chars]` : s);
+        /** The curl fallback runs in the sandbox: only where the sandbox has a
+         *  network of its own, or where no guarded fetch exists to bypass
+         *  (Workers, which have no private network to reach). */
+        const curlAllowed = !sandboxFree && (sandboxHasOwnNetwork || !env?.webFetch);
+        const rawNote = "[NOTE: markdown extraction unavailable for this URL — returning raw response. Look for the actual content between HTML tags.]";
 
         // ── Step 1: Fetch URL → blob → markdown converter ──
         // CF: Workers AI's toMarkdown converts HTML/PDF/DOCX/etc. without
         // an external service. Node (self-host): turndown / pdf-parse /
         // mammoth. Either way, the tool calls a portable
         // ToMarkdownProvider port — runtime detail lives in the adapter.
+        // The download is the guarded fetch where one is configured (Node:
+        // never a private address, every redirect re-checked).
         let markdown: string | null = null;
         let isRaw = false;
-        if (env?.toMarkdown) {
+        if (sandboxFree && !env?.webFetch) {
+          return "Error: web_fetch cannot download pages in this session.";
+        }
+        if (env?.toMarkdown || env?.webFetch) {
           try {
             const pageHeaders = {
               "User-Agent": "OMA-Agent/1.0 (+web_fetch)",
               Accept: "text/html, application/xhtml+xml, application/xml;q=0.9, */*;q=0.8",
             };
-            const limitedHosts =
-              env.environmentConfig?.networking?.type === "limited"
-                ? env.environmentConfig.networking.allowed_hosts || []
-                : null;
             const r = env.webFetch
               ? await env.webFetch(url, {
                   headers: pageHeaders,
@@ -1222,39 +1244,56 @@ export async function buildTools(
                   // Re-checked on every redirect, not just the first URL
                   // (the same rule, on the same spelling of the host, as
                   // the check above).
-                  ...(limitedHosts
-                    ? { hostAllowed: (host: string) => limitedHosts.some((h) => host === h || host.endsWith(`.${h}`)) }
-                    : {}),
+                  ...(limitedHosts ? { hostAllowed } : {}),
                 })
               : await fetch(url, { headers: pageHeaders, redirect: "follow", signal: within(20_000) });
-            if (r.ok) {
-              const buf = await r.arrayBuffer();
-              const ct = r.headers.get("content-type") || "text/html";
+            const buf = await r.arrayBuffer();
+            const ct = r.headers.get("content-type") || "text/html";
+            const rawBody = () => truncateResult(new TextDecoder().decode(buf).slice(0, cap));
+            // A remote sandbox's own requests can carry the session's vault
+            // credentials (its outbound proxy adds them); this download never
+            // does. So a page that wants a sign-in (or hides behind a 404
+            // without one) is asked for once more from there.
+            const signInMayHelp = r.status === 401 || r.status === 403 || r.status === 404;
+            if (!r.ok && !(signInMayHelp && !sandboxFree && sandboxHasOwnNetwork)) {
+              // The answer is the site's: fetching it again from the
+              // sandbox would only repeat it (and skip the guard).
+              return `Error: the site answered HTTP ${r.status} for ${url}\n\n${truncate(rawBody())}`;
+            }
+            if (r.ok && env.toMarkdown) {
               const name = (() => {
                 try {
-                  const path = new URL(r.url).pathname;
+                  const path = new URL(r.url || url).pathname;
                   const last = path.split("/").filter(Boolean).pop() || "page";
                   return last.includes(".") ? last : `${last}.html`;
                 } catch { return "page.html"; }
               })();
-              const conv = await env.toMarkdown([{ name, blob: new Blob([buf], { type: ct }) }]);
-              const result = Array.isArray(conv) ? conv[0] : conv;
-              if (result && result.format === "markdown" && typeof result.data === "string") {
-                markdown = result.data;
-              } else {
-                const errMsg = result?.error || "toMarkdown returned non-markdown result";
-                console.warn(`[web_fetch] toMarkdown failed for ${url}: ${errMsg}`);
+              try {
+                const conv = await env.toMarkdown([{ name, blob: new Blob([buf], { type: ct }) }]);
+                const result = Array.isArray(conv) ? conv[0] : conv;
+                if (result && result.format === "markdown" && typeof result.data === "string") {
+                  markdown = result.data;
+                } else {
+                  const errMsg = result?.error || "toMarkdown returned non-markdown result";
+                  console.warn(`[web_fetch] toMarkdown failed for ${url}: ${errMsg}`);
+                }
+              } catch (convErr) {
+                if (turnSignal?.aborted) throw convErr;
+                console.warn(`[web_fetch] toMarkdown threw for ${url}: ${(convErr as Error).message}`);
               }
-            } else {
-              console.warn(`[web_fetch] origin returned HTTP ${r.status} for ${url}`);
+            }
+            if (r.ok && markdown === null) {
+              // The page is already here (through the guard): its raw text
+              // is the fallback, not a second download.
+              markdown = `${rawNote}\n\n${rawBody()}`;
+              isRaw = true;
             }
           } catch (err) {
             if (turnSignal?.aborted) throw err;
             const e = err as Error & { cause?: unknown; code?: unknown };
             // The guarded fetch refused the destination. A host outside
             // the environment's allowed hosts (the first URL passed the
-            // check above, so this was a redirect) is final: the curl
-            // fallback follows redirects with no such rule. A private
+            // check above, so this was a redirect) is final. A private
             // address may still be the sandbox's own (a dev server the
             // agent started), so it is tried from there, but only where
             // the sandbox has a network of its own. A local-subprocess
@@ -1263,44 +1302,53 @@ export async function buildTools(
             if (e.code === "host_not_allowed" || e.code === "scheme" || e.code === "invalid_url") {
               return `Error: ${e.message}`;
             }
-            if (e.code === "private_address" && typeof (sandbox as { sandboxCapabilities?: unknown }).sandboxCapabilities !== "function") {
-              return `Error: ${e.message}. It cannot be fetched from here.`;
-            }
             console.warn(
-              `[web_fetch] toMarkdown threw for ${url}: ${e.message}` +
+              `[web_fetch] fetch failed for ${url}: ${e.message}` +
                 (e.cause ? ` (cause: ${JSON.stringify(e.cause)})` : ""),
             );
+            if (!curlAllowed) {
+              return e.code === "private_address"
+                ? `Error: ${e.message}. It cannot be fetched from here.`
+                : `Error: ${e.message}`;
+            }
           }
         }
         if (markdown === null) {
           if (turnSignal?.aborted) throw new Error("web_fetch was cancelled");
-          // Fallback: raw curl from sandbox (last-resort, model gets warning).
-          // http(s) only, on the first URL and on every redirect; stopped
-          // with the call.
+          if (!curlAllowed) return "Error: web_fetch cannot download pages in this session.";
+          // Fallback: raw curl from the sandbox (last resort, model gets a
+          // warning). http(s) only; no redirect is followed (a redirect
+          // would skip the checks above), its target is reported instead;
+          // stopped with the call.
           const raw = await sandbox.exec(
-            `curl -sL -m 30 --proto '=http,https' --proto-redir '=http,https' '${url.replace(/'/g, "'\\''")}' | head -c ${cap}`,
+            `curl -s -m 30 --max-redirs 0 --proto '=http,https' --proto-redir '=http,https' ` +
+              `-w '\\n[HTTP %{http_code} %{redirect_url}]' '${url.replace(/'/g, "'\\''")}' | head -c ${cap}`,
             35000,
             turnSignal ? { signal: turnSignal } : undefined,
           );
-          markdown = `[NOTE: markdown extraction unavailable for this URL — returning raw response. Look for the actual content between HTML tags.]\n\n${truncateResult(raw)}`;
+          markdown = `${rawNote} A redirect is not followed: fetch its target URL (shown last) if you need it.\n\n${truncateResult(raw)}`;
           isRaw = true;
         }
 
         // ── Step 2: Aux summarization + offload (when configured) ──
         // Only summarize clean markdown (skip raw HTML fallback to avoid
         // confusing the summarizer). Skip small content (already concise).
+        // The sandbox-free form summarizes without the offload file.
         const SUMMARY_THRESHOLD = 5000;
         if (env?.auxModel && env?.auxModelInfo && !isRaw && markdown.length > SUMMARY_THRESHOLD) {
           const t0 = Date.now();
-          // Sandbox-side cache key: sha-256(url) → /workspace/.web/<hex>.md
-          const sha = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(url));
-          const hex = Array.from(new Uint8Array(sha)).map((b) => b.toString(16).padStart(2, "0")).join("").slice(0, 16);
-          const rawPath = `/workspace/.web/${hex}.md`;
-          try {
-            await sandbox.exec(`mkdir -p /workspace/.web`, 5000).catch(() => "");
-            await sandbox.writeFile(rawPath, markdown);
-          } catch (writeErr) {
-            console.warn(`[web_fetch] failed to offload raw markdown for ${url}: ${(writeErr as Error).message}`);
+          let rawPath: string | null = null;
+          if (!sandboxFree) {
+            // Sandbox-side cache key: sha-256(url) → /workspace/.web/<hex>.md
+            const sha = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(url));
+            const hex = Array.from(new Uint8Array(sha)).map((b) => b.toString(16).padStart(2, "0")).join("").slice(0, 16);
+            rawPath = `/workspace/.web/${hex}.md`;
+            try {
+              await sandbox.exec(`mkdir -p /workspace/.web`, 5000).catch(() => "");
+              await sandbox.writeFile(rawPath, markdown);
+            } catch (writeErr) {
+              console.warn(`[web_fetch] failed to offload raw markdown for ${url}: ${(writeErr as Error).message}`);
+            }
           }
           try {
             const summarizeResult = await generateText({
@@ -1337,8 +1385,12 @@ export async function buildTools(
               _meta: {
                 extractor: env.auxModelInfo.model_id,
                 compression: `${markdown.length} → ${summary.length} chars (${compressionPct}%)`,
-                raw_at: rawPath,
-                hint: `Use \`read ${rawPath}\` (with offset/limit) to see full original markdown if the summary is missing detail.`,
+                ...(rawPath
+                  ? {
+                      raw_at: rawPath,
+                      hint: `Use \`read ${rawPath}\` (with offset/limit) to see full original markdown if the summary is missing detail.`,
+                    }
+                  : {}),
               },
             }, null, 2);
           } catch (auxErr) {
@@ -1368,7 +1420,15 @@ export async function buildTools(
 
         // ── Step 3: No aux configured (or content too small) — return raw ──
         return truncate(markdown);
-      }),
+      });
+    tools.web_fetch = tool({ description: describe(true), inputSchema, execute: run(false) });
+    // The form an SDK harness serves where the sandbox is this host (see
+    // main-node bridged-tools.ts). Not enumerable: a tool rebuilt from this
+    // one (policy "ask", always_ask) does not carry it, and is then not
+    // served there at all.
+    Object.defineProperty(tools.web_fetch, SANDBOX_FREE_VARIANT, {
+      value: tool({ description: describe(false), inputSchema, execute: run(true) }),
+      enumerable: false,
     });
   }
 

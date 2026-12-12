@@ -87,10 +87,11 @@ import { toFileRecord } from "@open-managed-agents/files-store";
 import { SqlEventLog } from "@open-managed-agents/event-log/sql";
 import { sessionErrorAlreadyEmitted } from "@open-managed-agents/session-runtime";
 import type { AgentConfig, CredentialConfig, EnvironmentConfig, SessionEvent, Trajectory } from "@open-managed-agents/shared";
-import { generateEventId, extractTextFromContent, extractTraceFacts, composioPlatformKeyEnvFor, isComposioMcpUrl, normalizeMcpServerUrl, vaultMcpServersMayAdd, withVaultMcpServers } from "@open-managed-agents/shared";
+import { generateEventId, extractTextFromContent, extractTraceFacts, composioPlatformKeyEnvFor, isComposioMcpUrl, mcpSessionContextHeaders, normalizeMcpServerUrl, vaultMcpServersMayAdd, withVaultMcpServers } from "@open-managed-agents/shared";
 import type { TraceFacts, VaultMcpCredentialGroups } from "@open-managed-agents/shared";
 import { DefaultHarness } from "@open-managed-agents/agent/harness/default-loop";
-import { CodexSdkHarness } from "./lib/codex-sdk-harness.js";
+import { AcpHarness, disposeAcpChildren } from "./lib/acp-harness.js";
+import { CodexSdkHarness, codexSdkToolsOn } from "./lib/codex-sdk-harness.js";
 import { createSdkMemoryPort } from "./lib/sdk-harness-memory.js";
 import {
   autoEnableMemoryForAmbientRule,
@@ -103,7 +104,7 @@ import {
   type EnableMemoryResult,
 } from "./lib/agent-memory-mode.js";
 import { MemoryPromptBuilder, createSessionMemoryContext } from "./lib/memory-prompt.js";
-import { ClaudeAgentSdkHarness, claudeSdkToolsOn } from "./lib/claude-agent-sdk-harness.js";
+import { ClaudeAgentSdkHarness, claudeSdkToolsOn, isolatedClaudeEnv } from "./lib/claude-agent-sdk-harness.js";
 import { createPublicFetch } from "./lib/public-fetch.js";
 import type { PiHarness } from "@open-managed-agents/agent/harness/pi";
 import {
@@ -116,6 +117,8 @@ import {
   attachGrantToAgent,
   describeSetupAccessStatus,
 } from "./lib/setup-harness.js";
+import { refreshSessionsAfterGraft } from "./lib/session-graft-refresh.js";
+import { scopeAgentComposio, reconcileComposioScope, normalizeToolkitList, type ComposioScopeDeps } from "./lib/composio-agent-scope.js";
 import { ALL_TOOLS, buildTools, getEnabledTools } from "@open-managed-agents/agent/harness/tools";
 import { resolveModel, type ApiCompat } from "@open-managed-agents/agent/harness/provider";
 import { composeSystemPrompt } from "@open-managed-agents/agent/harness/platform-guidance";
@@ -202,10 +205,15 @@ import type { BrowserHarness } from "@open-managed-agents/browser-harness";
 import { startMemoryBlobWatcher } from "./lib/memory-blob-watcher.js";
 import { buildNodeScheduler } from "./lib/node-scheduler-jobs.js";
 import { startNodeMemoryQueue } from "./lib/node-memory-queue.js";
+import { buildSandboxEnvForEnvironment } from "./lib/environment-runtime-config.js";
 import {
-  buildSandboxEnvForEnvironment,
-  sandboxProviderFromEnvironment,
-} from "./lib/environment-runtime-config.js";
+  assertBootSandboxIsolation,
+  defaultSandboxProvider,
+  engineListenHost,
+  isolatedSandboxRefusal,
+  planSessionSandbox,
+  sandboxIsolationRequired,
+} from "./lib/sandbox-isolation.js";
 import {
   buildNodeOAuthRoutes,
   describeOAuthAppRequirement,
@@ -234,8 +242,29 @@ import { PgEventStreamHub } from "./lib/pg-event-stream-hub";
 import { NodeHarnessRuntime } from "./lib/node-harness-runtime";
 import { NodeSessionWakeups } from "./lib/node-session-wakeups";
 import { NodeUsageTracker } from "./lib/node-usage-tracker";
+import { NodeSessionEventIdempotency } from "./lib/session-event-idempotency";
 import { buildWorkspaceAccessRoutes } from "./lib/workspace-access-routes";
-import { serverFeaturesBody } from "./lib/server-features";
+import { engineCapabilities, serverFeaturesBody } from "./lib/server-features";
+import {
+  claudeSdkModels,
+  cliClaudeAuthProbe,
+  createEngineStatus,
+  engineOwnedModel,
+  NoJudgeCredentialsError,
+  runsWithoutApiKey,
+  withOutcomeJudgeFallback,
+} from "./lib/engine-status";
+import { checkSessionEngineOverride } from "./lib/session-model-override";
+import { deferredApprovalsEnabled } from "./lib/deferred-approvals";
+import { claudeSdkApprovals } from "./lib/engine-allowlist";
+import {
+  autoRefreshKeys,
+  isOmaRefreshKey,
+  refreshOpenSessionSnapshots,
+  SESSION_REFRESH_FIELDS,
+  systemByVersion,
+  type SessionRefreshField,
+} from "./lib/session-refresh";
 import {
   resolveClerkConfig,
   ClerkTokenVerifier,
@@ -873,14 +902,16 @@ if (usePostgres) {
 // default so the docker-compose quickstart (NODE_ENV=production in the image)
 // keeps working, but production boots warn loudly, and operators can make it
 // a hard error with OMA_REQUIRE_ISOLATED_SANDBOX=1. See docs/self-host.md.
-const requireIsolatedSandbox = parseBooleanEnv(process.env.OMA_REQUIRE_ISOLATED_SANDBOX, false);
+// The checks themselves live in lib/sandbox-isolation.ts (unit-tested).
+const requireIsolatedSandbox = sandboxIsolationRequired(process.env);
 const allowUnsafeSubprocess = parseBooleanEnv(process.env.OMA_ALLOW_UNSAFE_SUBPROCESS, false);
 {
-  const defaultProvider = (process.env.SANDBOX_PROVIDER ?? "subprocess").toLowerCase();
-  if (defaultProvider === "subprocess" && requireIsolatedSandbox) {
-    throw new Error(
-      "OMA_REQUIRE_ISOLATED_SANDBOX=1 but SANDBOX_PROVIDER is subprocess (the default). " +
-        "Set SANDBOX_PROVIDER to daytona / e2b / litebox / boxrun.",
+  assertBootSandboxIsolation(process.env);
+  const defaultProvider = defaultSandboxProvider(process.env);
+  if (requireIsolatedSandbox) {
+    logger.info(
+      { op: "sandbox.isolation_required", provider: defaultProvider },
+      `OMA_REQUIRE_ISOLATED_SANDBOX=1: every session sandbox must be isolated (default provider ${defaultProvider}); subprocess environments are refused`,
     );
   }
   if (defaultProvider === "subprocess" && process.env.NODE_ENV === "production" && !allowUnsafeSubprocess) {
@@ -895,41 +926,20 @@ const allowUnsafeSubprocess = parseBooleanEnv(process.env.OMA_ALLOW_UNSAFE_SUBPR
   }
 }
 
-const SANDBOX_PROVIDER_PATHS: Record<string, string> = {
-  subprocess: "@open-managed-agents/sandbox/adapters/local-subprocess",
-  litebox: "@open-managed-agents/sandbox/adapters/litebox",
-  boxlite: "@open-managed-agents/sandbox/adapters/litebox",
-  boxrun: "@open-managed-agents/sandbox/adapters/boxrun",
-  daytona: "@open-managed-agents/sandbox/adapters/daytona",
-  e2b: "@open-managed-agents/sandbox/adapters/e2b",
-};
-
 async function buildSandbox(
   sessionId: string,
   workdir: string,
   environment?: EnvironmentConfig | null,
   owner?: { tenantId: string; agentId: string | null },
 ): Promise<import("@open-managed-agents/sandbox").SandboxExecutor> {
+  // Throws before any adapter loads: agent scope off Daytona, a subprocess
+  // sandbox under OMA_REQUIRE_ISOLATED_SANDBOX=1, an unknown provider.
+  const plan = planSessionSandbox(process.env, environment);
   const sandboxEnv: Record<string, string | undefined> = {
-    ...buildSandboxEnvForEnvironment(process.env, environment),
+    ...plan.sandboxEnv,
     OMA_DEPLOYMENT_ID: deploymentIdentity.id,
   };
-  const provider = sandboxProviderFromEnvironment(process.env, environment);
-  if (sandboxEnv.SANDBOX_SCOPE === "agent" && provider !== "daytona") {
-    throw new Error("Agent computer scope requires the Daytona provider.");
-  }
-  if (provider === "subprocess" && requireIsolatedSandbox) {
-    throw new Error(
-      "OMA_REQUIRE_ISOLATED_SANDBOX=1: refusing to start a subprocess sandbox for this environment.",
-    );
-  }
-  const path = SANDBOX_PROVIDER_PATHS[provider];
-  if (!path) {
-    throw new Error(
-      `SANDBOX_PROVIDER=${provider} not recognized; valid: ${Object.keys(SANDBOX_PROVIDER_PATHS).join(", ")}`,
-    );
-  }
-  const mod = (await import(path)) as {
+  const mod = (await import(plan.modulePath)) as {
     sandboxFactory: import("@open-managed-agents/sandbox").SandboxFactory;
   };
   return mod.sandboxFactory(
@@ -993,9 +1003,18 @@ const sessionRegistry: SessionRegistry = new SessionRegistry({
   buildSandbox,
   sandboxWorkdirRoot: process.env.SANDBOX_WORKDIR ?? "./data/sandboxes",
   sqlDialect: dialect,
-  runOutcome: createNodeOutcomeRunner({
+  // G3: a subscription session (claude-agent-sdk) may have no API key at
+  // all; grading then skips with a session.warning instead of failing the
+  // turn (withOutcomeJudgeFallback).
+  runOutcome: withOutcomeJudgeFallback(createNodeOutcomeRunner({
     resolveJudgeModel: async (agent, tenantId) => {
-      const creds = await resolveNodeModelCredentials(agent, tenantId);
+      let creds: Awaited<ReturnType<typeof resolveNodeModelCredentials>>;
+      try {
+        creds = await resolveNodeModelCredentials(agent, tenantId);
+      } catch (err) {
+        if (runsWithoutApiKey(agent)) throw new NoJudgeCredentialsError(err);
+        throw err;
+      }
       return {
         model: resolveModel(creds.model, creds.apiKey, creds.baseURL, creds.apiCompat, creds.customHeaders),
         modelId: creds.model,
@@ -1011,10 +1030,17 @@ const sessionRegistry: SessionRegistry = new SessionRegistry({
         await sessionRegistry.getOrCreate(sessionId, tenantId);
       return parseVerifyExec(await entry.sandbox.exec(wrapVerifyCommand(cmd), timeoutMs));
     },
-  }),
+  })),
   isKnownModel: async (tenantId, modelId) =>
     (await modelCardService.findByModelId({ tenantId, modelId })) !== null,
+  // composioScopeDeps is declared further down; only read at turn time.
+  reconcileSessionScope: async (tenantId, sessionId, agentId) => {
+    await reconcileComposioScope(composioScopeDeps, { tenantId, agentId, sessionId });
+  },
   buildModel: async (agent, tenantId) => {
+    // G3: the subscription engine drives its own model and bills the plan;
+    // resolving API credentials here would fail (or bill) for nothing.
+    if (runsWithoutApiKey(agent)) return engineOwnedModel(agent.harness ?? process.env.OMA_DEFAULT_HARNESS ?? "claude-agent-sdk");
     const creds = await resolveNodeModelCredentials(agent, tenantId);
     return resolveModel(
       creds.model,
@@ -1062,7 +1088,12 @@ const sessionRegistry: SessionRegistry = new SessionRegistry({
         env: { TAVILY_API_KEY: process.env.TAVILY_API_KEY },
       });
     }
-    const creds = await resolveNodeModelCredentials(agent, context.tenantId);
+    // G3: no API key on a subscription session. Tools that need one
+    // (call_agent_*) are left out; web_fetch summarizes only with an
+    // auxModel, which this path never passes.
+    const creds = runsWithoutApiKey(agent)
+      ? null
+      : await resolveNodeModelCredentials(agent, context.tenantId);
     // An agent computer with its browser on: browser tools are part of the
     // agent's default toolset (unless it switched them off), since the
     // computer exists for visible work. computer_* ride along on a desktop.
@@ -1071,8 +1102,8 @@ const sessionRegistry: SessionRegistry = new SessionRegistry({
       ? createSandboxBrowserHarness(sandbox) : undefined;
     if (browser) sessionBrowsers.set(context.sessionId, browser);
     return buildTools(agent, sandbox, {
-      ANTHROPIC_API_KEY: creds.apiCompat.startsWith("ant") ? creds.apiKey : undefined,
-      ANTHROPIC_BASE_URL: creds.apiCompat.startsWith("ant") ? creds.baseURL : undefined,
+      ANTHROPIC_API_KEY: creds?.apiCompat.startsWith("ant") ? creds.apiKey : undefined,
+      ANTHROPIC_BASE_URL: creds?.apiCompat.startsWith("ant") ? creds.baseURL : undefined,
       // When set, the default web_search tool rides Tavily instead of the
       // rate-limit-prone DuckDuckGo scrape (see tools.ts web search block).
       TAVILY_API_KEY: process.env.TAVILY_API_KEY,
@@ -1194,6 +1225,12 @@ const sessionRegistry: SessionRegistry = new SessionRegistry({
       findSkills: (tenantId, query) => findSkillsForTenant(tenantId, query),
       requestSkill: (tenantId, agentId, sessionId, a) =>
         postSkillRequest(tenantId, agentId, sessionId, a),
+      // Self-wakeups on the in-process oma_platform server — same durable
+      // session_wakeups store as the DefaultHarness and codex-sdk paths.
+      scheduleWakeup: (tenantId, sessionId, agentId, a) =>
+        sessionWakeups.schedule({ tenantId, sessionId, agentId, ...a }),
+      cancelWakeup: (sessionId, id) => sessionWakeups.cancel(sessionId, id),
+      listWakeups: (sessionId) => sessionWakeups.list(sessionId),
       recordUsage: (tenantId, sessionId, agentId, u) =>
         usageTracker
           .record({ tenantId, sessionId, agentId, harness: "claude-agent-sdk", ...u })
@@ -1205,6 +1242,10 @@ const sessionRegistry: SessionRegistry = new SessionRegistry({
       memory: sdkMemoryPort,
       readSessionMetadata: async (tenantId, sessionId) =>
         (await sessionsService.get({ tenantId, sessionId }))?.metadata ?? null,
+      // G9: the Codex thread id survives an engine restart (per-key merge).
+      patchSessionMetadata: async (tenantId, sessionId, patch) => {
+        await sessionsService.update({ tenantId, sessionId, metadata: patch });
+      },
       updateAgent: async (tenantId, agentId, patch) => {
         return await agentsService.update({ tenantId, agentId, input: patch });
       },
@@ -1224,6 +1265,28 @@ const sessionRegistry: SessionRegistry = new SessionRegistry({
       recordUsage: (tenantId, sessionId, agentId, u) =>
         usageTracker
           .record({ tenantId, sessionId, agentId, harness: "codex-sdk", ...u })
+          .catch((err) => logger.warn({ err, op: "usage.record_failed" }, "usage record failed")),
+    });
+    // G14: Gemini CLI over ACP. The harness itself refuses every turn unless
+    // OMA_ENABLE_ACP=1 and OMA_ACP_ALLOWED_AGENTS allow it (session.error).
+    const acp = new AcpHarness({
+      // A Gemini model card (OpenAI-compatible at generativelanguage.googleapis.com);
+      // else OMA_ACP_GEMINI_API_KEY.
+      resolveCredential: async (tenantId, agent) => {
+        const card = await modelCardService.findByModelId({ tenantId, modelId: modelHandle(agent.model as never) });
+        if (!card || !/generativelanguage\.googleapis\.com/.test(card.base_url ?? "")) return null;
+        const apiKey = await modelCardService.getApiKey({ tenantId, cardId: card.id });
+        return apiKey ? { apiKey, model: card.model } : null;
+      },
+      resolveSkills: (tenantId, refs) => skillStore.resolveRefs(tenantId, refs),
+      readSessionMetadata: async (tenantId, sessionId) =>
+        (await sessionsService.get({ tenantId, sessionId }))?.metadata ?? null,
+      patchSessionMetadata: async (tenantId, sessionId, patch) => {
+        await sessionsService.update({ tenantId, sessionId, metadata: patch });
+      },
+      recordUsage: (tenantId, sessionId, agentId, u) =>
+        usageTracker
+          .record({ tenantId, sessionId, agentId, harness: "acp", ...u })
           .catch((err) => logger.warn({ err, op: "usage.record_failed" }, "usage record failed")),
     });
     // Loaded lazily on first use: importing Pi's provider SDKs (openai,
@@ -1276,13 +1339,17 @@ const sessionRegistry: SessionRegistry = new SessionRegistry({
           }
           return codexSdk.run(c);
         }
+        if (harness === "acp") return acp.run(c);
         return def.run(c);
       },
     };
   },
   buildHarnessContext: async (input) => {
     const harness = input.agent.harness ?? process.env.OMA_DEFAULT_HARNESS;
-    const creds = await resolveNodeModelCredentials(input.agent, input.tenantId);
+    // G3: see buildModel — nothing on a subscription session uses these.
+    const creds = runsWithoutApiKey(input.agent)
+      ? null
+      : await resolveNodeModelCredentials(input.agent, input.tenantId);
     const runtime = new NodeHarnessRuntime({
       sessionId: input.sessionId,
       log: input.eventLog,
@@ -1300,7 +1367,7 @@ const sessionRegistry: SessionRegistry = new SessionRegistry({
       onModelUsage: ({ model, usage }) => {
         const agentModel =
           typeof input.agent.model === "string" ? input.agent.model : input.agent.model?.id;
-        const sentModel = !model || model === agentModel ? creds.model || agentModel : model;
+        const sentModel = !model || model === agentModel ? creds?.model || agentModel : model;
         const cacheRead = usage.cache_read_input_tokens ?? 0;
         const cacheWrite = usage.cache_creation_input_tokens ?? 0;
         void usageTracker
@@ -1347,7 +1414,7 @@ const sessionRegistry: SessionRegistry = new SessionRegistry({
     // sandboxed path — an agent computer included — mounts /mnt/memory.
     const hostWorkdirMemory =
       (harness === "claude-agent-sdk" && claudeSdkToolsOn(input.sandbox) === "host") ||
-      (harness === "codex-sdk" && input.sandbox.sandboxCapabilities?.().scope !== "agent");
+      (harness === "codex-sdk" && codexSdkToolsOn(input.sandbox) === "host");
     // Setup sessions get no memory reminders (and no store attached), so
     // skip the listing work for them entirely.
     const memoryContext = isSetup
@@ -1390,8 +1457,9 @@ const sessionRegistry: SessionRegistry = new SessionRegistry({
         return { bytes: await object.bytes(), mediaType: file.media_type, filename: file.filename };
       },
       env: {
-        ANTHROPIC_API_KEY: creds.apiKey,
-        ANTHROPIC_BASE_URL: creds.apiCompat.startsWith("ant") ? creds.baseURL : undefined,
+        // "" = none: a subscription engine never reads it (G3).
+        ANTHROPIC_API_KEY: creds?.apiKey ?? "",
+        ANTHROPIC_BASE_URL: creds?.apiCompat.startsWith("ant") ? creds.baseURL : undefined,
         memoryStoreIds: memoryContext.storeIds,
       },
       runtime,
@@ -1553,6 +1621,13 @@ await sessionWakeups.ensureSchema();
 // starts on the day this ships.
 const usageTracker = new NodeUsageTracker({ sql, dialect });
 await usageTracker.ensureSchema();
+
+// Optional `Idempotency-Key` on POST /v1/sessions/:id/events: a repeat key
+// for the same session within 24 h replays the first response and appends
+// nothing. Unused (no rows) unless a client sends the header. DDL owned by
+// ensureSchema, like the session tables above.
+const sessionEventIdempotency = new NodeSessionEventIdempotency({ sql, dialect });
+await sessionEventIdempotency.ensureSchema();
 
 await sessionRegistry.bootstrap();
 void sessionWorkQueue.sweep().catch((err) => {
@@ -2012,9 +2087,8 @@ const composioGraftRoutes = new Hono<{ Variables: { tenant_id: string; user_id?:
 composioGraftRoutes.post("/:id/composio/graft", async (c) => {
   const tenantId = c.var.tenant_id;
   const sessionId = c.req.param("id");
-  const body = await c.req
-    .json<{ toolkit?: string; vault_id?: string }>()
-    .catch(() => ({}) as { toolkit?: string; vault_id?: string });
+  type GraftBody = { toolkit?: string; vault_id?: string; router_vault_id?: string; toolkits?: unknown };
+  const body = await c.req.json<GraftBody>().catch(() => ({}) as GraftBody);
   // Composio slugs are bare alphanumerics ("google-drive" → googledrive).
   const toolkit = (body.toolkit ?? "").trim().toLowerCase().replace(/[-_.\s]+/g, "");
   const vaultId = (body.vault_id ?? "").trim();
@@ -2025,6 +2099,25 @@ composioGraftRoutes.post("/:id/composio/graft", async (c) => {
   if (!session?.agent_id) return c.json({ error: "Session has no agent" }, 404);
   const agent = await agentsService.get({ tenantId, agentId: session.agent_id });
   if (!agent) return c.json({ error: "Agent not found" }, 404);
+
+  // Scoped mode (router_vault_id): the agent gets its OWN router for exactly
+  // `toolkits` (+ the granted one) instead of the shared vault's router.
+  const routerVaultId = typeof body.router_vault_id === "string" ? body.router_vault_id.trim() : "";
+  if (routerVaultId) {
+    const priorMeta = (agent.metadata as Record<string, unknown> | null) ?? {};
+    const current = priorMeta.composio_router_vault_id === routerVaultId ? priorMeta.composio_toolkits : [];
+    const scoped = await scopeAgentComposio(composioScopeDeps, {
+      tenantId,
+      agentId: agent.id,
+      sessionId,
+      sourceVaultId: vaultId,
+      routerVaultId,
+      toolkits: Array.isArray(body.toolkits) ? normalizeToolkitList(body.toolkits) : normalizeToolkitList(current),
+      grantedToolkit: toolkit,
+    });
+    if (!scoped.ok) return c.json({ error: scoped.error }, scoped.status);
+    return c.json(scoped);
+  }
 
   const metadata = { ...((agent.metadata as Record<string, unknown> | null) ?? {}) };
   const priorToolkits = Array.isArray(metadata.composio_toolkits)
@@ -2170,12 +2263,31 @@ composioGraftRoutes.post("/:id/composio/graft", async (c) => {
     agentId: agent.id,
     input: { mcp_servers: servers, metadata },
   });
+  // Sessions freeze the agent at creation: without this the chat that asked
+  // for access kept running with no Composio tools while new sessions had
+  // them. Merge the same wiring into this session and the agent's other open
+  // ones so their next turn sees the toolkit.
+  const refreshedSessions = await refreshSessionsAfterGraft(
+    sessionsService,
+    {
+      tenantId,
+      agentId: agent.id,
+      sessionId,
+      server: { name: "composio", type: "url", url: COMPOSIO_TOOL_ROUTER_URL },
+      isComposioServer: (s) => typeof s?.url === "string" && s.url.includes("composio.dev/tool_router"),
+      vaultId,
+      toolkits: allToolkits,
+    },
+    (sid, err) =>
+      logger.warn({ err, op: "composio.graft_session_refresh_failed", session_id: sid }, "graft: session snapshot refresh failed"),
+  );
   return c.json({
     ok: true,
     attached_server: !hasComposio,
     credential_created: credentialCreated,
     toolkits: allToolkits,
     connected_accounts: connectedAccounts,
+    refreshed_sessions: refreshedSessions,
   });
 });
 
@@ -2212,6 +2324,46 @@ composioGraftRoutes.post("/:id/access/attach", async (c) => {
 });
 
 v1.route("/sessions", composioGraftRoutes);
+
+// Per-agent Composio scope (see lib/composio-agent-scope.ts).
+const composioScopeDeps: ComposioScopeDeps = {
+  agents: agentsService as never,
+  sessions: sessionsService as never,
+  credentials: credentialService as never,
+  withVaultLock: (tenantId, vaultId, fn) => composioRouterRefresher.withVaultLock(tenantId, vaultId, fn),
+  markReplaced: (tenantId, credentialId) => composioRouterRefresher.markReplaced(tenantId, credentialId),
+  composioKey: (tenantId) => composioKeyForTenant(tenantId),
+  // A getter: COMPOSIO_TOOL_ROUTER_URL is declared further down (TDZ at load).
+  get routerServer() {
+    return { name: "composio", type: "url" as const, url: COMPOSIO_TOOL_ROUTER_URL };
+  },
+  isComposioServer: (s) => typeof s?.url === "string" && s.url.includes("composio.dev/tool_router"),
+  onSessionError: (sid, err) =>
+    logger.warn({ err, op: "composio.scope_session_refresh_failed", session_id: sid }, "scope: session snapshot refresh failed"),
+};
+
+// POST /v1/agents/:id/composio/scope { vault_id, router_vault_id, toolkits }
+// — set EXACTLY which Composio toolkits the agent can use, through its own
+// router in `router_vault_id` (one of its vaults); accounts come from
+// `vault_id`'s Composio user, and that shared vault is unlinked from the
+// agent and its open sessions. `toolkits: []` removes Composio. No grant
+// check (no new OAuth): used to migrate agents grafted onto a shared router
+// and to remove apps.
+v1.post("/agents/:id/composio/scope", async (c) => {
+  const tenantId = c.var.tenant_id;
+  type ScopeBody = { vault_id?: unknown; router_vault_id?: unknown; toolkits?: unknown };
+  const body = await c.req.json<ScopeBody>().catch(() => ({}) as ScopeBody);
+  if (!Array.isArray(body.toolkits)) return c.json({ error: "toolkits (array) is required" }, 400);
+  const result = await scopeAgentComposio(composioScopeDeps, {
+    tenantId,
+    agentId: c.req.param("id"),
+    sourceVaultId: typeof body.vault_id === "string" ? body.vault_id.trim() : "",
+    routerVaultId: typeof body.router_vault_id === "string" ? body.router_vault_id.trim() : "",
+    toolkits: normalizeToolkitList(body.toolkits),
+  });
+  if (!result.ok) return c.json({ error: result.error }, result.status);
+  return c.json(result);
+});
 
 // GET /v1/agents/:id/evidence/approvals — grant version lineage with
 // per-version rule diffs (who approved which change, when).
@@ -2279,6 +2431,49 @@ const maxAgentsPerTenant = resolveMaxAgentsPerTenant();
 const agentComputerCleanup = createAgentComputerCleanup({ machines: agentMachines });
 v1.route("/agents", buildAgentRoutes({
   services,
+  // G22: an update's engine keys (sdk_tools, allowed_harnesses; harness on
+  // bridged agents) reach the agent's open sessions on their next turn.
+  onAgentUpdated: async ({ tenantId, before, after }) => {
+    const omaKeys = autoRefreshKeys(before, after);
+    if (omaKeys.length === 0) return;
+    const report = await refreshOpenSessionSnapshots(
+      sessionsService,
+      { tenantId, agentId: after.id, live: after, fields: ["oma"], omaKeys },
+      (sid, err) =>
+        logger.warn({ err, op: "agents.session_refresh_failed", session_id: sid }, "agent update: session snapshot refresh failed"),
+    );
+    if (report.refreshed.length > 0) {
+      logger.info(
+        { op: "agents.sessions_refreshed", agent_id: after.id, keys: omaKeys, sessions: report.refreshed.length },
+        "agent update carried into open sessions",
+      );
+    }
+  },
+  refreshOpenSessions: async ({ tenantId, agent, fields, omaKeys, detachSkills }) => {
+    const wanted = fields ?? [...SESSION_REFRESH_FIELDS];
+    const bad = wanted.find((f) => !(SESSION_REFRESH_FIELDS as readonly string[]).includes(f));
+    if (bad) return { error: `fields must be among ${SESSION_REFRESH_FIELDS.join("|")}` };
+    const badKey = omaKeys?.find((k) => !isOmaRefreshKey(k));
+    if (badKey) return { error: `unknown oma key "${badKey}"` };
+    const history = wanted.includes("system")
+      ? await agentsService.listVersions({ tenantId, agentId: agent.id })
+      : [];
+    const report = await refreshOpenSessionSnapshots(
+      sessionsService,
+      {
+        tenantId,
+        agentId: agent.id,
+        live: agent,
+        fields: wanted as SessionRefreshField[],
+        ...(omaKeys ? { omaKeys: omaKeys.filter(isOmaRefreshKey) } : {}),
+        ...(detachSkills ? { detachSkills } : {}),
+        baseSystem: systemByVersion(agent, history),
+      },
+      (sid, err) =>
+        logger.warn({ err, op: "agents.session_refresh_failed", session_id: sid }, "refresh-sessions: session snapshot refresh failed"),
+    );
+    return { ...report };
+  },
   // Deleting an agent deletes its cloud computer; archiving stops and keeps it.
   onAgentDeleted: agentComputerCleanup.onAgentDeleted,
   onAgentArchived: agentComputerCleanup.onAgentArchived,
@@ -2858,6 +3053,9 @@ async function repairComposioRoutersBeforeSession(tenantId: string, vaultIds: st
 const sessionRoutesApp = buildSessionRoutes({
   services,
   router: sessionRouter,
+  idempotency: sessionEventIdempotency,
+  // G6: `metadata.harness` / `model` per session (lib/session-model-override.ts).
+  checkSessionEngineOverride: async (input) => checkSessionEngineOverride(input),
   outputs: agentComputerOutputsAdapter({
     fallback: sessionOutputsBackend.adapter,
     resolve: async (tenantId, sessionId) => {
@@ -3912,7 +4110,31 @@ v1.delete("/files/:id", async (c) => {
 
 // GET /v1/server_features — the console's one read of what this server
 // backs; surfaces whose endpoints are missing stay hidden.
-v1.get("/server_features", (c) => c.json(serverFeaturesBody(process.env, c.var.tenant_id)));
+// `capabilities`: the harness-side keys follow what the harnesses do on
+// this server. sdk_tools_bridged — under OMA_REQUIRE_ISOLATED_SANDBOX=1
+// every SDK session runs bridged (vendor built-ins off, tools through the
+// loopback bridge). deferred_approvals — claude-agent-sdk ask-gated tools go
+// through the session machine (OMA_SDK_DEFERRED_APPROVALS=1).
+v1.get("/server_features", (c) =>
+  c.json(
+    serverFeaturesBody(
+      process.env,
+      c.var.tenant_id,
+      engineCapabilities({
+        sdk_tools_bridged: requireIsolatedSandbox,
+        deferred_approvals: deferredApprovalsEnabled(process.env),
+      }),
+    ),
+  ),
+);
+
+// G7: subscription engine status (claude). Spawns `claude auth status` only
+// where OMA_ENABLE_CLAUDE_AGENT_SDK=1, cached 30 s; never an email, org or
+// token in the body.
+const engineStatus = createEngineStatus({
+  claudeProbe: cliClaudeAuthProbe({ childEnv: () => isolatedClaudeEnv(process.env) }),
+});
+v1.route("/engines", engineStatus.app);
 
 // GET /v1/usage?since=<ms>&until=<ms> — token/cost analytics. Cost figures
 // are API-price estimates (see node-usage-tracker.ts); subscription-harness
@@ -4120,7 +4342,10 @@ app.onError((err, c) => {
 // ─── Listen ──────────────────────────────────────────────────────────────
 
 const port = Number(process.env.PORT ?? 8787);
-const host = process.env.HOST ?? "0.0.0.0";
+// HOST (or OMA_BIND_HOST) = 127.0.0.1 for a local engine; the default stays
+// 0.0.0.0 for containers.
+const { host, warning: listenWarning } = engineListenHost(process.env);
+if (listenWarning) logger.warn({ op: "main-node.listen_exposed", host }, listenWarning);
 const httpServer = serve({ fetch: app.fetch, port, hostname: host }, (info) => {
   logger.info(
     { op: "main-node.listening", address: info.address, port: info.port, db: backendDescription },
@@ -4218,6 +4443,7 @@ const shutdown = async (signal: string) => {
   await agentMachines.dispose();
   desktopGateway.close();
   try { await scheduler.stop(); } catch (err) { logger.warn({ err, op: "main-node.shutdown.scheduler_stop_failed" }, "scheduler stop failed"); }
+  try { await disposeAcpChildren(); } catch { /* best effort */ }
   try { await memoryWatcher.stop(); } catch (err) { logger.warn({ err, op: "main-node.shutdown.watcher_stop_failed" }, "memory watcher stop failed"); }
   if (s3Poller) {
     try { await s3Poller.stop(); } catch (err) { logger.warn({ err, op: "main-node.shutdown.s3_poller_stop_failed" }, "s3-poller stop failed"); }
@@ -4290,6 +4516,9 @@ type NodeMcpProxyTarget = {
   upstreamAuthHeader?: { name: string; value: string };
   /** mcp_oauth credentials: lets the proxy renew expired access tokens. */
   refresh?: NodeMcpProxyRefresh;
+  /** Opt-in (`forward_session_context: true`) X-OMA-Session-Id /
+   *  X-OMA-Agent-Id / X-OMA-Tenant-Id for the upstream request. */
+  sessionContextHeaders?: Record<string, string>;
 };
 
 const nodeMcpBinding = {
@@ -4339,6 +4568,32 @@ async function resolveNodeMcpProxyTarget(
   const server = (agent?.mcp_servers ?? []).find((s) => s.name === serverName);
   if (!server?.url) return null;
 
+  // Opt-in session identity for the upstream (empty unless the declared
+  // server set forward_session_context: true). Taken from the session row,
+  // never from the caller.
+  const contextHeaders = mcpSessionContextHeaders(server, {
+    sessionId,
+    agentId: agent?.id || session.agent_id,
+    tenantId,
+  });
+  const target = await resolveNodeMcpCredentialTarget(tenantId, session, agent, {
+    url: server.url,
+    authorization_token: server.authorization_token,
+  });
+  if (!target) return null;
+  return Object.keys(contextHeaders).length > 0
+    ? { ...target, sessionContextHeaders: contextHeaders }
+    : target;
+}
+
+/** The upstream URL + auth for a declared server: inline token, else the
+ *  first usable vault credential (see orderMatchingCredentials). */
+async function resolveNodeMcpCredentialTarget(
+  tenantId: string,
+  session: { vault_ids?: string[] | null },
+  agent: AgentConfig | null | undefined,
+  server: { url: string; authorization_token?: string },
+): Promise<NodeMcpProxyTarget | null> {
   if (server.authorization_token) {
     return { upstreamUrl: server.url, upstreamToken: server.authorization_token };
   }
@@ -4495,6 +4750,14 @@ function mountNodeEnvironmentRoutes(v1App: NodeV1App): void {
       metadata?: Record<string, unknown>;
     }>();
     if (!body.name) return c.json({ error: "name is required" }, 400);
+    // Fail at creation, not at the first session, when this engine refuses
+    // the sandbox the environment would run on.
+    const refusal = isolatedSandboxRefusal(process.env, {
+      id: "",
+      name: body.name,
+      config: body.config ?? { type: "cloud" },
+    } as import("@open-managed-agents/shared").EnvironmentConfig);
+    if (refusal) return c.json({ error: refusal, code: "sandbox_not_isolated" }, 400);
     const row = await environmentsService.create({
       tenantId,
       name: body.name,
@@ -4613,6 +4876,14 @@ async function validateNodeModel(
   const card = await modelCardService.findByModelId({ tenantId, modelId: id });
   if (card) return { valid: true };
   if (process.env.ANTHROPIC_API_KEY || process.env.OPENAI_API_KEY) return { valid: true };
+  // G3: with no API key at all, a Claude model the subscription engine
+  // offers is still a model this workspace can run (on claude-agent-sdk,
+  // directly or as a session override), where the operator enabled the
+  // engine for the workspace.
+  if (process.env.OMA_ENABLE_CLAUDE_AGENT_SDK === "1" && claudeSdkModels(process.env).includes(id)) {
+    const approvals = claudeSdkApprovals(process.env, tenantId);
+    if (approvals.all || approvals.agents.length > 0) return { valid: true };
+  }
   return {
     valid: false,
     error: `No model card with model_id "${id}". Create a model card first.`,
@@ -4713,6 +4984,8 @@ function mountNodeSandboxConfigRoutes(v1App: NodeV1App): void {
     const s3Status = getMemoryS3Status();
     return c.json({
       provider: process.env.SANDBOX_PROVIDER ?? "subprocess",
+      /** OMA_REQUIRE_ISOLATED_SANDBOX: subprocess environments are refused. */
+      isolation_required: requireIsolatedSandbox,
       image: process.env.SANDBOX_IMAGE ?? null,
       daytona_api_url_configured: !!process.env.DAYTONA_API_URL,
       daytona_api_key_configured: !!process.env.DAYTONA_API_KEY,

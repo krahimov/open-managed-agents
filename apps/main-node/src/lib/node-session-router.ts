@@ -80,6 +80,12 @@ export class NodeSessionRouter implements SessionRouter {
     this.deps.hub.closeSession?.(sessionId);
   }
 
+  async releaseSandbox(sessionId: string): Promise<void> {
+    // Streams stay open: only the sandbox (and the cached state machine
+    // built on it) is dropped; the next event rebuilds both.
+    await this.deps.registry.destroy(sessionId);
+  }
+
   async refreshResources(sessionId: string): Promise<void> {
     const row = await this.deps.sql
       .prepare(`SELECT tenant_id FROM sessions WHERE id = ?`)
