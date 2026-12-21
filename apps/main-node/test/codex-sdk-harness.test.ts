@@ -131,6 +131,8 @@ describe("CodexSdkHarness.run", () => {
     expect(options.config.features.shell_tool).toBe(false);
     expect(options.config.features.view_image).toBe(false);
     expect(options.config.features.plugins).toBe(false);
+    expect(options.config.features.skip_host_skill_discovery).toBe(true);
+    expect(options.config).not.toHaveProperty("skills.enabled");
     expect(options.config.forced_login_method).toBe("chatgpt");
     expect(options.env).not.toHaveProperty("OPENAI_API_KEY");
     expect(options.env).not.toHaveProperty("SANDBOX_WORKDIR");

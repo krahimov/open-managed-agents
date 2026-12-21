@@ -702,7 +702,7 @@ export class CodexSdkHarness {
     // ~/.codex skills/AGENTS.md and follows them — e.g. an `openma` skill
     // taught an agent to hunt for the `oma` CLI (absent in the workdir)
     // instead of calling its oma_platform MCP tools. Draw the boundary
-    // explicitly; skills.enabled=false below trims the catalog too.
+    // explicitly; host skill discovery is disabled below.
     const platformNotes = [
       "Platform notes:",
       "- Anything under ~/.codex (skills, instructions, memories) is the host operator's",
@@ -777,9 +777,12 @@ export class CodexSdkHarness {
         // Keep the host operator's personal ~/.codex skill catalog out of
         // agent sessions (see the platformNotes rationale above). OMA skills
         // are unaffected — they ride <cwd>/skills + AGENTS.md.
-        skills: { enabled: false },
+        // Codex 0.178 rejects skills.enabled as an unknown CLI override.
+        features: {
+          ...(isolated ? COMPUTER_CODEX_FEATURES : {}),
+          skip_host_skill_discovery: true,
+        },
         ...(isolated ? {
-          features: COMPUTER_CODEX_FEATURES,
           forced_login_method: "chatgpt",
           developer_instructions: isSetup ? (ctx.systemPrompt || buildSetupPrompt(ctx.agent)) : "All files, shell commands, browser actions and desktop actions use the oma_platform MCP tools. They run in your remote sandbox. Local shell and image tools are disabled; the local process has a read-only sandbox. Do not use local apply_patch. Your workspace is /workspace on the remote computer. " + ctx.systemPrompt,
         } : {}),
