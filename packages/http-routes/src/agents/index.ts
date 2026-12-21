@@ -239,11 +239,12 @@ function invalidMcpToolLoading(value: unknown): string | null {
 
 export interface AgentRoutesDeps extends AmbientWebhookDeps {
   services: RouteServicesArg;
-  /** Optional model card validation. CF passes a function backed by
-   *  services.modelCards; Node passes nothing → validation skipped. */
+  /** Only the primary model may use the harness subscription. Auxiliary
+   *  models always go through the managed provider. */
   validateModel?: (
     tenantId: string,
     model: string | { id: string; speed?: string },
+    primary?: { harness?: string; agentId?: string },
   ) => Promise<{ valid: boolean; error?: string }>;
   /** Optional field-size cap check. CF passes apps/main/src/lib/limits;
    *  Node currently passes nothing. */
@@ -392,7 +393,7 @@ export function buildAgentRoutes(deps: AgentRoutesDeps) {
 
     const isLocalRuntime = !!body.runtime_binding;
     if (!isLocalRuntime && deps.validateModel) {
-      const r = await deps.validateModel(tenantId, body.model);
+      const r = await deps.validateModel(tenantId, body.model, { harness: body.harness });
       if (!r.valid) return c.json({ error: r.error }, 400);
       if (body.aux_model !== undefined) {
         const aux = body.aux_model ?? body.model;
@@ -790,9 +791,15 @@ export function buildAgentRoutes(deps: AgentRoutesDeps) {
         : (body.runtime_binding ?? existing.runtime_binding);
     const isLocalRuntime = !!effectiveBinding;
 
-    if (!isLocalRuntime && deps.validateModel && body.model !== undefined) {
+    const effectiveHarness = body.harness === undefined ? existing.harness : body.harness;
+    // Switching off Codex can turn a subscription model into a managed one
+    // even if the patch does not change the model identifier.
+    const leavingCodex = existing.harness === "codex-sdk" && effectiveHarness !== existing.harness;
+    if (!isLocalRuntime && deps.validateModel && (body.model !== undefined || leavingCodex)) {
       const eff = body.model ?? existing.model;
-      const r = await deps.validateModel(tenantId, eff);
+      const r = await deps.validateModel(tenantId, eff, {
+        harness: effectiveHarness, agentId: id,
+      });
       if (!r.valid) return c.json({ error: r.error }, 400);
     }
     if (!isLocalRuntime && deps.validateModel && body.aux_model !== undefined) {

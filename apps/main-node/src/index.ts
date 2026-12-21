@@ -90,7 +90,7 @@ import type { AgentConfig, CredentialConfig, EnvironmentConfig, SessionEvent, Tr
 import { generateEventId, extractTextFromContent, extractTraceFacts, composioPlatformKeyEnvFor, isComposioMcpUrl, normalizeMcpServerUrl, vaultMcpServersMayAdd, withVaultMcpServers } from "@open-managed-agents/shared";
 import type { TraceFacts, VaultMcpCredentialGroups } from "@open-managed-agents/shared";
 import { DefaultHarness } from "@open-managed-agents/agent/harness/default-loop";
-import { codexRestricted } from "./lib/engine-allowlist.js";
+import { codexRestricted, codexSdkApprovals } from "./lib/engine-allowlist.js";
 import { CodexSdkHarness, codexToolsInSandbox } from "./lib/codex-sdk-harness.js";
 import { createSdkMemoryPort } from "./lib/sdk-harness-memory.js";
 import {
@@ -4620,7 +4620,14 @@ function mountNodeEnvironmentRoutes(v1App: NodeV1App): void {
 async function validateNodeModel(
   tenantId: string,
   model: string | { id: string; speed?: string },
+  primary?: { harness?: string; agentId?: string },
 ): Promise<{ valid: boolean; error?: string }> {
+  if (primary?.harness === "codex-sdk" && process.env.OMA_ENABLE_CODEX_SDK === "1") {
+    const grants = codexSdkApprovals(process.env, tenantId);
+    if (grants.all || (primary.agentId && grants.agents.includes(primary.agentId))) {
+      return { valid: true };
+    }
+  }
   const id = typeof model === "string" ? model : model.id;
   const card = await modelCardService.findByModelId({ tenantId, modelId: id });
   if (card) return { valid: true };
