@@ -9,6 +9,7 @@ import type { CompactionStrategy } from "./compaction";
 import { BUILTIN_TOOL_NAMES } from "./tools";
 import { llmLoggingMiddleware, llmLogKey } from "./llm-logging-middleware";
 import { isOpenAiCompatModel, isOpenAiResponsesModel, sanitizeOpenAiToolNames, reasoningProviderOptions } from "./provider";
+import { retryEmptyStream } from "./model-stream";
 import { applyOpenAiStrictSchemas } from "./openai-tool-schema";
 import type { ToolSet } from "ai";
 import {
@@ -314,6 +315,42 @@ function normalizeToolOutputForWire(raw: unknown): string | ContentBlock[] {
   }
 
   return JSON.stringify(raw);
+}
+
+/** The most specific description of a provider stream failure we can give. */
+function streamErrorMessage(error: unknown): string {
+  // Providers can surface IN-STREAM errors as plain objects, not Error
+  // instances — e.g. OpenAI Responses emits {type:'error', error:
+  // {type:'insufficient_quota'}} mid-stream. String() on those yields
+  // "[object Object]" in the event log (observed on prod 2026-07-15);
+  // JSON.stringify keeps the diagnostic. Circular objects would make
+  // stringify itself throw inside onError — fall back to String().
+  let message: string;
+  if (error instanceof Error) {
+    message = error.message;
+    // A dropped connection is just "terminated"; the cause says why.
+    if (error.cause instanceof Error && error.cause.message) message = `${message}: ${error.cause.message}`;
+  } else if (typeof error === "object" && error !== null) {
+    try {
+      message = JSON.stringify(error);
+    } catch {
+      message = String(error);
+    }
+  } else {
+    message = String(error);
+  }
+  // AI SDK's APICallError exposes the upstream HTTP status + raw response
+  // body, but `error.message` is only the HTTP statusText (e.g. "Bad
+  // Request"). Surface the body too so consumers (oma sessions logs /
+  // console) can see the provider's actual diagnostic without having to
+  // tail wrangler — most 4xx debugging starts and ends here.
+  if (error && typeof error === "object" && "responseBody" in error) {
+    const e = error as { statusCode?: number; responseBody?: string };
+    if (e.statusCode || e.responseBody) {
+      message = `${message} [${e.statusCode ?? "?"}] ${e.responseBody ?? ""}`;
+    }
+  }
+  return message;
 }
 
 export class DefaultHarness implements HarnessInterface {
@@ -837,10 +874,90 @@ export class DefaultHarness implements HarnessInterface {
             }),
           }) as unknown as LanguageModel)
         : model;
+      const retryingModel = wrapLanguageModel({
+        // eslint-disable-next-line @typescript-eslint/no-explicit-any
+        model: wrappedModel as any,
+        middleware: retryEmptyStream({
+          onRetry: (error) => {
+            const message = streamErrorMessage(error);
+            console.warn(`[stream] model=${modelId} failed before any output, retrying: ${message}`, error);
+            runtime.broadcast({
+              type: "session.warning",
+              source: "model_stream",
+              message: `The model connection failed before it replied (${message}). Retrying.`,
+            } as SessionEvent);
+          },
+        }),
+      }) as unknown as LanguageModel;
+
+      const handleStreamError = ({ error }: { error: unknown }) => {
+        // streamText aborts the stream on error before onStepFinish can fire
+        // for the failing step. Without closing here, the span.model_request_start
+        // we emitted in the start-step chunk hangs unpaired. Mirror the
+        // shape of the success-path end so consumers can treat is_error as
+        // the success/fail discriminator.
+        const message = streamErrorMessage(error);
+        lastStreamErrorMessage = message;
+        // No open span (error before the first step start, or a late error
+        // after onStepFinish closed it) — the message is captured above for
+        // the finishReason==="error" throw; there's just no span to close.
+        if (!stepStartId) return;
+        runtime.broadcast({
+          type: "span.model_request_end",
+          model: modelId,
+          model_request_start_id: stepStartId,
+          finish_reason: "error",
+          final_text_length: 0,
+          is_error: true,
+          error_message: message.slice(0, 500),
+          ...(llmLogCtx
+            ? { body_r2_key: llmLogKey(llmLogCtx.tenant_id, llmLogCtx.session_id, stepStartId) }
+            : {}),
+        } as SessionEvent);
+        stepStartId = null;
+      };
+
+      const handleStreamAbort = () => {
+        // User interrupt or AbortSignal trip. Same dangling-start problem as
+        // onError. is_error stays false — abort is a normal control flow,
+        // not a model failure.
+        if (!stepStartId) return;
+        runtime.broadcast({
+          type: "span.model_request_end",
+          model: modelId,
+          model_request_start_id: stepStartId,
+          finish_reason: "aborted",
+          final_text_length: 0,
+          is_error: false,
+          ...(llmLogCtx
+            ? { body_r2_key: llmLogKey(llmLogCtx.tenant_id, llmLogCtx.session_id, stepStartId) }
+            : {}),
+        });
+        stepStartId = null;
+        // Drain live chunk-stream registers same way the catch-around-
+        // consumeStream below does. onAbort fires when the model emitted
+        // its content cleanly but a follow-up await (finishReason / text /
+        // step iteration) trips the abort signal — consumeStream itself
+        // doesn't throw in that path, so the catch block doesn't run and
+        // these stream lifecycles would be left half-open without us
+        // emitting the *_stream_end markers here.
+        if (currentMessageId) {
+          void runtime.broadcastStreamEnd(currentMessageId, "aborted", "interrupted_mid_stream");
+          currentMessageId = null;
+        }
+        for (const tid of liveThinking) {
+          void runtime.broadcastThinkingEnd(tid, "aborted");
+        }
+        liveThinking.clear();
+        for (const tid of liveToolInput) {
+          void runtime.broadcastToolInputEnd(tid, "aborted");
+        }
+        liveToolInput.clear();
+      };
 
       try {
       const r = streamText({
-      model: wrappedModel,
+      model: retryingModel,
       // Empty system prompt → omit entirely. Anthropic's API rejects an
       // empty `system` block ("system: text content blocks must be non-
       // empty"); the AI SDK forwards the empty string as a block instead
@@ -1034,105 +1151,30 @@ export class DefaultHarness implements HarnessInterface {
         stepStartId = null;
       },
 
-      onError: ({ error }) => {
-        // streamText aborts the stream on error before onStepFinish can fire
-        // for the failing step. Without closing here, the span.model_request_start
-        // we emitted in the start-step chunk hangs unpaired. Mirror the
-        // shape of the success-path end so consumers can treat is_error as
-        // the success/fail discriminator.
-        //
-        // Providers can surface IN-STREAM errors as plain objects, not Error
-        // instances — e.g. OpenAI Responses emits {type:'error', error:
-        // {type:'insufficient_quota'}} mid-stream. String() on those yields
-        // "[object Object]" in the event log (observed on prod 2026-07-15);
-        // JSON.stringify keeps the diagnostic. Circular objects would make
-        // stringify itself throw inside onError — fall back to String().
-        let message: string;
-        if (error instanceof Error) {
-          message = error.message;
-        } else if (typeof error === "object" && error !== null) {
-          try {
-            message = JSON.stringify(error);
-          } catch {
-            message = String(error);
-          }
-        } else {
-          message = String(error);
-        }
-        // AI SDK's APICallError exposes the upstream HTTP status + raw response
-        // body, but `error.message` is only the HTTP statusText (e.g. "Bad
-        // Request"). Surface the body too so consumers (oma sessions logs /
-        // console) can see the provider's actual diagnostic without having to
-        // tail wrangler — most 4xx debugging starts and ends here.
-        if (error && typeof error === "object" && "responseBody" in error) {
-          const e = error as { statusCode?: number; responseBody?: string };
-          if (e.statusCode || e.responseBody) {
-            message = `${message} [${e.statusCode ?? "?"}] ${e.responseBody ?? ""}`;
-          }
-        }
-        lastStreamErrorMessage = message;
-        // No open span (error before the first step start, or a late error
-        // after onStepFinish closed it) — the message is captured above for
-        // the finishReason==="error" throw; there's just no span to close.
-        if (!stepStartId) return;
-        runtime.broadcast({
-          type: "span.model_request_end",
-          model: modelId,
-          model_request_start_id: stepStartId,
-          finish_reason: "error",
-          final_text_length: 0,
-          is_error: true,
-          error_message: message.slice(0, 500),
-          ...(llmLogCtx
-            ? { body_r2_key: llmLogKey(llmLogCtx.tenant_id, llmLogCtx.session_id, stepStartId) }
-            : {}),
-        } as SessionEvent);
-        stepStartId = null;
-      },
+      onError: handleStreamError,
 
-      onAbort: () => {
-        // User interrupt or AbortSignal trip. Same dangling-start problem as
-        // onError. is_error stays false — abort is a normal control flow,
-        // not a model failure.
-        if (!stepStartId) return;
-        runtime.broadcast({
-          type: "span.model_request_end",
-          model: modelId,
-          model_request_start_id: stepStartId,
-          finish_reason: "aborted",
-          final_text_length: 0,
-          is_error: false,
-          ...(llmLogCtx
-            ? { body_r2_key: llmLogKey(llmLogCtx.tenant_id, llmLogCtx.session_id, stepStartId) }
-            : {}),
-        });
-        stepStartId = null;
-        // Drain live chunk-stream registers same way the catch-around-
-        // consumeStream below does. onAbort fires when the model emitted
-        // its content cleanly but a follow-up await (finishReason / text /
-        // step iteration) trips the abort signal — consumeStream itself
-        // doesn't throw in that path, so the catch block doesn't run and
-        // these stream lifecycles would be left half-open without us
-        // emitting the *_stream_end markers here.
-        if (currentMessageId) {
-          void runtime.broadcastStreamEnd(currentMessageId, "aborted", "interrupted_mid_stream");
-          currentMessageId = null;
-        }
-        for (const tid of liveThinking) {
-          void runtime.broadcastThinkingEnd(tid, "aborted");
-        }
-        liveThinking.clear();
-        for (const tid of liveToolInput) {
-          void runtime.broadcastToolInputEnd(tid, "aborted");
-        }
-        liveToolInput.clear();
-      },
+      onAbort: handleStreamAbort,
     });
       // streamText returns a StreamTextResult; consumeStream forces the
       // pipeline to drain so onChunk + onStepFinish fully fire before
       // we read final fields.
       try {
-        await r.consumeStream();
+        // consumeStream swallows a stream that breaks (connection dropped,
+        // idle / request timeout, an exception while parsing it, non-AbortError
+        // abort reason) unless given onError, and r.finishReason below then never settles: the turn
+        // hung for good and ignored user.interrupt (2026-12-21).
+        let failure: { error: unknown } | undefined;
+        await r.consumeStream({ onError: (error) => { failure = { error }; } });
+        const broken = failure as { error: unknown } | undefined;
+        if (broken) {
+          if (runtime.abortSignal?.aborted) {
+            handleStreamAbort();
+            throw broken.error;
+          }
+          handleStreamError(broken);
+          console.warn(`[stream] model=${modelId} stream broke: ${lastStreamErrorMessage}`, broken.error);
+          throw new Error(`model_stream_error: ${lastStreamErrorMessage}`, { cause: broken.error });
+        }
       } catch (err) {
         // Mid-stream abort (user.interrupt, abort signal trip). The
         // streams table has chunks accumulated so far; if we don't

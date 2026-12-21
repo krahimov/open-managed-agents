@@ -8,6 +8,7 @@ import {
   type ReasoningLevel,
 } from "@open-managed-agents/api-types";
 import { OPENAI_MAX_TOOL_NAME, openAiSafeToolName } from "@open-managed-agents/shared";
+import { withIdleTimeout } from "./model-stream";
 
 /**
  * API compatibility types:
@@ -74,6 +75,19 @@ async function xhighEffortFetch(url: RequestInfo | URL, init?: RequestInit): Pro
   return observingFetch(url, init);
 }
 
+// How long a response stream may stay silent before the call is failed.
+// First tokens took at most 47s across ~4,400 production calls (2026-12).
+// OpenAI can send nothing while it reasons, so high effort gets longer; both
+// stay under observingFetch's 5min cap on the whole exchange.
+const STREAM_IDLE_MS = 90_000;
+const DEEP_REASONING_STREAM_IDLE_MS = 240_000;
+
+function streamIdleMs(level: ReasoningLevel | undefined): number {
+  return level === "high" || level === "xhigh" || level === "max"
+    ? DEEP_REASONING_STREAM_IDLE_MS
+    : STREAM_IDLE_MS;
+}
+
 /**
  * Wraps globalThis.fetch with always-on observability for provider rate
  * limiting. Logs (via console) + surfaces:
@@ -86,7 +100,11 @@ async function xhighEffortFetch(url: RequestInfo | URL, init?: RequestInit): Pro
  * model_request_end → "stalled stream"), which conflates rate limiting
  * with real model slowness, network issues, or provider hangs.
  */
-async function observingFetch(url: RequestInfo | URL, init?: RequestInit): Promise<Response> {
+async function observingFetch(
+  url: RequestInfo | URL,
+  init?: RequestInit,
+  idleMs: number = STREAM_IDLE_MS,
+): Promise<Response> {
   const startedAt = Date.now();
   const method = init?.method ?? "GET";
   const urlStr = typeof url === "string" ? url : url instanceof URL ? url.toString() : url.url;
@@ -135,7 +153,7 @@ async function observingFetch(url: RequestInfo | URL, init?: RequestInit): Promi
     // Slow OK response — useful for diagnosing per-call latency
     console.log(`[provider.fetch] ${method} ${urlStr} → ${status} (${elapsed}ms slow)`);
   }
-  return res;
+  return withIdleTimeout(res, idleMs);
 }
 
 function useOpenAI(compat: ApiCompat): boolean {
@@ -167,7 +185,7 @@ export function resolveModel(
       apiKey,
       baseURL: baseURL || undefined,
       headers: customHeaders,
-      fetch: observingFetch,
+      fetch: (url, init) => observingFetch(url, init, streamIdleMs(reasoningLevel)),
     });
     // Default to the chat/completions endpoint, not the Responses API.
     // Reasons:
