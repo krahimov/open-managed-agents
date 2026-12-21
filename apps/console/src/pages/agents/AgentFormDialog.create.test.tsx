@@ -308,6 +308,15 @@ describe("New agent — engines this server has", () => {
     expect(engines.getByRole("radio", { name: /Managed loop/ })).toBeChecked();
   });
 
+  it("starts a new Codex agent on Astra instead of inheriting a Claude model", async () => {
+    serverHas(["codex-sdk"]);
+    renderCreate();
+    await pickBlank();
+    const engines = await openEngines();
+    fireEvent.click(await engines.findByRole("radio", { name: /Codex SDK/ }));
+    expect(await screen.findByDisplayValue("gpt-6.3-astra")).toBeInTheDocument();
+  });
+
   it("does not offer a new agent an engine only some existing agents were approved for", async () => {
     server.use(
       http.get("*/v1/server_features", () =>

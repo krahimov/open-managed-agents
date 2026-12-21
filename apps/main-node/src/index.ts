@@ -90,7 +90,8 @@ import type { AgentConfig, CredentialConfig, EnvironmentConfig, SessionEvent, Tr
 import { generateEventId, extractTextFromContent, extractTraceFacts, composioPlatformKeyEnvFor, isComposioMcpUrl, normalizeMcpServerUrl, vaultMcpServersMayAdd, withVaultMcpServers } from "@open-managed-agents/shared";
 import type { TraceFacts, VaultMcpCredentialGroups } from "@open-managed-agents/shared";
 import { DefaultHarness } from "@open-managed-agents/agent/harness/default-loop";
-import { CodexSdkHarness } from "./lib/codex-sdk-harness.js";
+import { codexRestricted } from "./lib/engine-allowlist.js";
+import { CodexSdkHarness, codexToolsInSandbox } from "./lib/codex-sdk-harness.js";
 import { createSdkMemoryPort } from "./lib/sdk-harness-memory.js";
 import {
   autoEnableMemoryForAmbientRule,
@@ -257,7 +258,7 @@ const toMarkdownProvider = nodeToMarkdown();
 // The fetch behind the web_fetch tool (see lib/public-fetch.ts).
 const publicFetch = createPublicFetch({ allowPrivate: process.env.WEBHOOKS_ALLOW_PRIVATE === "1" });
 const MODEL_CARD_PROVIDERS = ["ant", "ant-compatible", "oai", "oai-compatible"] as const;
-const DEFAULT_OPENAI_MODEL = "gpt-5.5";
+const DEFAULT_OPENAI_MODEL = "gpt-6.3-astra";
 const LEGACY_OPENAI_MODEL = "gpt-4o";
 const DEFAULT_ANTHROPIC_MODEL = "claude-sonnet-4-6";
 const ANTHROPIC_OPUS_MODEL = "claude-opus-4-8";
@@ -276,6 +277,13 @@ const logger: Logger = await createNodeLogger({
   bindings: { service: "main-node", pid: process.pid },
 });
 setRootLogger(logger);
+if (process.env.OMA_ENABLE_CODEX_SDK === "1") {
+  logger.info({
+    op: "codex.startup",
+    restricted: codexRestricted(process.env),
+    workspaceGrants: Boolean(process.env.OMA_CODEX_ALLOWED_WORKSPACES?.trim()),
+  }, "Codex subscription engine enabled");
+}
 
 const metrics: NodeMetricsHandle = await createNodeMetricsRecorder();
 const tracer: NodeTracerHandle = await createNodeTracer({
@@ -1015,6 +1023,9 @@ const sessionRegistry: SessionRegistry = new SessionRegistry({
   isKnownModel: async (tenantId, modelId) =>
     (await modelCardService.findByModelId({ tenantId, modelId })) !== null,
   buildModel: async (agent, tenantId) => {
+    // The subscription SDK creates its own client. Pass only the model ID
+    // through the shared harness context, without resolving an API key.
+    if ((agent.harness ?? process.env.OMA_DEFAULT_HARNESS) === "codex-sdk") return modelHandle(agent.model);
     const creds = await resolveNodeModelCredentials(agent, tenantId);
     return resolveModel(
       creds.model,
@@ -1062,7 +1073,8 @@ const sessionRegistry: SessionRegistry = new SessionRegistry({
         env: { TAVILY_API_KEY: process.env.TAVILY_API_KEY },
       });
     }
-    const creds = await resolveNodeModelCredentials(agent, context.tenantId);
+    const creds = (agent.harness ?? process.env.OMA_DEFAULT_HARNESS) === "codex-sdk"
+      ? undefined : await resolveNodeModelCredentials(agent, context.tenantId);
     // An agent computer with its browser on: browser tools are part of the
     // agent's default toolset (unless it switched them off), since the
     // computer exists for visible work. computer_* ride along on a desktop.
@@ -1071,8 +1083,8 @@ const sessionRegistry: SessionRegistry = new SessionRegistry({
       ? createSandboxBrowserHarness(sandbox) : undefined;
     if (browser) sessionBrowsers.set(context.sessionId, browser);
     return buildTools(agent, sandbox, {
-      ANTHROPIC_API_KEY: creds.apiCompat.startsWith("ant") ? creds.apiKey : undefined,
-      ANTHROPIC_BASE_URL: creds.apiCompat.startsWith("ant") ? creds.baseURL : undefined,
+      ANTHROPIC_API_KEY: creds?.apiCompat.startsWith("ant") ? creds.apiKey : undefined,
+      ANTHROPIC_BASE_URL: creds?.apiCompat.startsWith("ant") ? creds.baseURL : undefined,
       // When set, the default web_search tool rides Tavily instead of the
       // rate-limit-prone DuckDuckGo scrape (see tools.ts web search block).
       TAVILY_API_KEY: process.env.TAVILY_API_KEY,
@@ -1282,7 +1294,7 @@ const sessionRegistry: SessionRegistry = new SessionRegistry({
   },
   buildHarnessContext: async (input) => {
     const harness = input.agent.harness ?? process.env.OMA_DEFAULT_HARNESS;
-    const creds = await resolveNodeModelCredentials(input.agent, input.tenantId);
+    const creds = harness === "codex-sdk" ? undefined : await resolveNodeModelCredentials(input.agent, input.tenantId);
     const runtime = new NodeHarnessRuntime({
       sessionId: input.sessionId,
       log: input.eventLog,
@@ -1300,7 +1312,7 @@ const sessionRegistry: SessionRegistry = new SessionRegistry({
       onModelUsage: ({ model, usage }) => {
         const agentModel =
           typeof input.agent.model === "string" ? input.agent.model : input.agent.model?.id;
-        const sentModel = !model || model === agentModel ? creds.model || agentModel : model;
+        const sentModel = !model || model === agentModel ? creds?.model || agentModel : model;
         const cacheRead = usage.cache_read_input_tokens ?? 0;
         const cacheWrite = usage.cache_creation_input_tokens ?? 0;
         void usageTracker
@@ -1347,7 +1359,7 @@ const sessionRegistry: SessionRegistry = new SessionRegistry({
     // sandboxed path — an agent computer included — mounts /mnt/memory.
     const hostWorkdirMemory =
       (harness === "claude-agent-sdk" && claudeSdkToolsOn(input.sandbox) === "host") ||
-      (harness === "codex-sdk" && input.sandbox.sandboxCapabilities?.().scope !== "agent");
+      (harness === "codex-sdk" && !codexToolsInSandbox(input.sandbox.sandboxCapabilities?.().scope));
     // Setup sessions get no memory reminders (and no store attached), so
     // skip the listing work for them entirely.
     const memoryContext = isSetup
@@ -1390,8 +1402,8 @@ const sessionRegistry: SessionRegistry = new SessionRegistry({
         return { bytes: await object.bytes(), mediaType: file.media_type, filename: file.filename };
       },
       env: {
-        ANTHROPIC_API_KEY: creds.apiKey,
-        ANTHROPIC_BASE_URL: creds.apiCompat.startsWith("ant") ? creds.baseURL : undefined,
+        ANTHROPIC_API_KEY: creds?.apiKey ?? "",
+        ANTHROPIC_BASE_URL: creds?.apiCompat.startsWith("ant") ? creds.baseURL : undefined,
         memoryStoreIds: memoryContext.storeIds,
       },
       runtime,

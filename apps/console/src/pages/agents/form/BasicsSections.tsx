@@ -143,6 +143,15 @@ export function ModelSection({
       setForm({ ...form, runtimeId: runtime.id, acpAgentId: runtime.agents?.[0]?.id ?? form.acpAgentId });
       return;
     }
+    if (next === "codex-sdk" && engine !== next && !/^(gpt-|o[0-9]|codex)/i.test(form.model)) {
+      setForm({ ...form, runtimeId: "", harness: next, modelCardId: "", model: "gpt-6.3-astra" });
+      return;
+    }
+    if (subscription && (next === "default" || next === "pi")) {
+      const card = modelCards.find((c) => c.model_id === form.model) ?? modelCards.find((c) => c.is_default) ?? modelCards[0];
+      setForm({ ...form, runtimeId: "", harness: next, modelCardId: card?.id ?? "", model: card?.model_id ?? "" });
+      return;
+    }
     setForm({ ...form, runtimeId: "", harness: next });
   };
 
@@ -291,7 +300,7 @@ export function ModelSection({
                 id="agent-sub-model"
                 value={form.model}
                 onChange={(e) => setForm({ ...form, model: e.target.value })}
-                placeholder={engine === "codex-sdk" ? "gpt-5.6-sol" : "claude-sonnet-5"}
+                placeholder={engine === "codex-sdk" ? "gpt-6.3-astra" : "claude-sonnet-5"}
                 autoComplete="off"
                 spellCheck={false}
                 className="font-mono"

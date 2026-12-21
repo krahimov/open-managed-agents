@@ -60,7 +60,7 @@ export function describeModel(model: string | { id: string } | null | undefined)
     if (family) label = `${cap(family.toLowerCase())}${nums.length ? ` ${nums.join(".")}` : ""}`;
   } else if (provider === "openai") {
     // gpt-5.5-mini → GPT-5.5 mini
-    label = id.replace(/^gpt-/i, "GPT-").replace(/-(mini|nano|pro|turbo|codex)\b/gi, " $1");
+    label = id.replace(/^gpt-/i, "GPT-").replace(/-astra$/i, " Astra").replace(/-(mini|nano|pro|turbo|codex)\b/gi, " $1");
   } else if (provider === "google") {
     label = id.replace(/^gemini-/i, "Gemini ").replace(/-/g, " ");
   }

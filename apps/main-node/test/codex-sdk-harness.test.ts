@@ -63,6 +63,7 @@ afterEach(() => vi.unstubAllEnvs());
 describe("codexModelFor", () => {
   it("passes bare OpenAI ids through and drops everything else", () => {
     expect(codexModelFor("gpt-5.2")).toBe("gpt-5.2");
+    expect(codexModelFor({ id: "gpt-6.3-astra" })).toBe("gpt-6.3-astra");
     expect(codexModelFor("o4-mini")).toBe("o4-mini");
     expect(codexModelFor("codex-large")).toBe("codex-large");
     expect(codexModelFor("claude-opus-5")).toBeUndefined();
@@ -104,6 +105,20 @@ describe("CodexSdkHarness.run", () => {
     const h = new CodexSdkHarness({ createCodex });
     await expect(h.run(makeCtx().ctx)).rejects.toThrow("restricted to operator-approved agents");
     expect(createCodex).not.toHaveBeenCalled();
+  });
+
+  it("keeps workspace-approved sessions isolated and rejects other workspaces", async () => {
+    vi.stubEnv("OMA_CODEX_ALLOWED_WORKSPACES", "default");
+    const calls = { started: [] as any[], resumed: [] };
+    const createCodex = vi.fn(() => fakeCodex([], calls));
+    const h = new CodexSdkHarness({ createCodex });
+    const { ctx } = makeCtx({ runtime: { sandbox: { sandboxCapabilities: () => ({ scope: "session" }) } } });
+    await h.run(ctx);
+    expect(calls.started[0]).toMatchObject({ sandboxMode: "read-only", webSearchMode: "disabled" });
+    await expect(h.run(makeCtx().ctx)).rejects.toThrow("cloud sandbox");
+    vi.stubEnv("OMA_CODEX_ALLOWED_WORKSPACES", "different");
+    await expect(h.run(ctx)).rejects.toThrow("restricted to operator-approved agents");
+    expect(createCodex).toHaveBeenCalledTimes(1);
   });
 
   it("isolates agent computers from native host tools and forces subscription auth", async () => {
@@ -305,6 +320,7 @@ describe("CodexSdkHarness.run", () => {
   it("runs setup sessions over the MCP bridge (read-only sandbox, oma_platform server)", async () => {
     vi.stubEnv("OMA_CODEX_HOME", path.join(process.env.SANDBOX_WORKDIR!, "setup-auth"));
     vi.stubEnv("OMA_CODEX_AUTH_JSON", "");
+    vi.stubEnv("OMA_CODEX_ALLOWED_WORKSPACES", "default");
     const events: ThreadEvent[] = [
       { type: "thread.started", thread_id: "thr-setup" },
       { type: "item.completed", item: { id: "item_0", type: "agent_message", text: "let's configure you" } },

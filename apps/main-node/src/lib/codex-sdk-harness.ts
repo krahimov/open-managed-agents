@@ -64,7 +64,7 @@ import { generateId, mcpServerMayAsk } from "@open-managed-agents/shared";
 import type { HarnessPatch, McpTarget } from "./claude-agent-sdk-harness.js";
 import { startMcpHttpBridge, type BridgeTool, type McpHttpBridge } from "./mcp-http-bridge.js";
 import { codexComputerTools, computerCodexEnv, COMPUTER_CODEX_FEATURES } from "./codex-computer-tools.js";
-import { codexSdkAllowed } from "./engine-allowlist.js";
+import { codexRestricted, codexSdkAllowed } from "./engine-allowlist.js";
 import {
   buildSetupPrompt,
   harnessView,
@@ -232,6 +232,7 @@ function textOfUserMessage(ctx: HarnessContext): string {
 /** Bare OpenAI model ids pass through; custom model-card ids mean nothing to
  *  the Codex CLI, so fall back to its subscription default. */
 export function codexModelFor(model: unknown): string | undefined {
+  if (model && typeof model === "object" && "id" in model) model = model.id;
   return typeof model === "string" && /^(gpt-|o[0-9]|codex)/i.test(model) ? model : undefined;
 }
 
@@ -300,6 +301,10 @@ function textOfMcpResult(item: Extract<ThreadItem, { type: "mcp_tool_call" }>): 
     return JSON.stringify(item.result.structured_content);
   }
   return "(no output)";
+}
+
+export function codexToolsInSandbox(scope: string | undefined): boolean {
+  return scope === "agent" || (scope === "session" && codexRestricted(process.env));
 }
 
 export class CodexSdkHarness {
@@ -587,7 +592,7 @@ export class CodexSdkHarness {
     const runtime = ctx.runtime;
     const sessionId = ctx.session_id ?? "unknown-session";
     const tenantId = ctx.tenant_id ?? "default";
-    const computer = ctx.runtime.sandbox?.sandboxCapabilities?.().scope === "agent";
+    const sandboxed = codexToolsInSandbox(runtime.sandbox?.sandboxCapabilities?.().scope);
     const cwd = workdirFor(sessionId);
     await mkdir(cwd, { recursive: true });
 
@@ -596,13 +601,9 @@ export class CodexSdkHarness {
       throw new Error(message);
     };
 
-    // Optional operator restriction for subscription-backed acceptance runs.
-    // Bind both tenant and agent, and require the isolated computer path.
-    // (engine-allowlist.ts: the same parse the console's engine list uses.)
-    if (process.env.OMA_CODEX_ALLOWED_AGENTS !== undefined) {
-      if (!codexSdkAllowed(process.env, ctx.tenant_id, ctx.agent.id) || !computer) {
-        fail("Codex subscription access is restricted to operator-approved agents with a cloud computer.");
-      }
+    const restricted = codexRestricted(process.env);
+    if (!codexSdkAllowed(process.env, ctx.tenant_id, ctx.agent.id)) {
+      fail("Codex subscription access is restricted to operator-approved agents.");
     }
 
     // Setup sessions (the agent's first session, refining its own harness)
@@ -611,10 +612,12 @@ export class CodexSdkHarness {
     // in-process transport.
     const sessionMeta = await this.#deps.readSessionMetadata?.(tenantId, sessionId);
     const isSetup = sessionMeta?.["oma_setup"] === true && !!this.#deps.updateAgent;
-    // Hosted setup uses the operator-configured private cache even though
-    // its planning-only runtime has no computer. Keep local CLI login behavior
-    // when a self-hosted operator has not configured a separate auth cache.
-    const isolated = computer || (isSetup && Boolean(process.env.OMA_CODEX_HOME || process.env.OMA_CODEX_AUTH_JSON));
+    // Setup has only the configuration bridge. Hosted work sessions must
+    // use a remote sandbox for every action, including session-scoped boxes.
+    if (restricted && !isSetup && !sandboxed) {
+      fail("Codex subscription access is restricted to operator-approved agents with a cloud sandbox.");
+    }
+    const isolated = restricted || sandboxed || (isSetup && Boolean(process.env.OMA_CODEX_HOME || process.env.OMA_CODEX_AUTH_JSON));
 
     // No per-tool permission callback in the Codex SDK, so a pinned access
     // policy cannot be enforced on this path. Fail closed instead of running
@@ -637,7 +640,7 @@ export class CodexSdkHarness {
     // ctx.tools over the bridge, where buildTools already stripped execute
     // from ask-gated tools and codexComputerTools drops them (refused per
     // tool, the way claude-agent-sdk does).
-    const askingServers = (isSetup || computer)
+    const askingServers = (isSetup || sandboxed)
       ? []
       : (ctx.agent.mcp_servers ?? []).map((s) => s.name).filter((name) => mcpServerMayAsk(ctx.agent.tools, name));
     if (askingServers.length > 0) {
@@ -652,7 +655,7 @@ export class CodexSdkHarness {
     // index them from AGENTS.md. Idempotent per turn (overwrite) so skill
     // edits apply on the next turn.
     const skillNames: string[] = [];
-    if (!computer && !isSetup && this.#deps.resolveSkills && ctx.tenant_id) {
+    if (!sandboxed && !isSetup && this.#deps.resolveSkills && ctx.tenant_id) {
       try {
         const skills = await this.#deps.resolveSkills(ctx.tenant_id, ctx.agent.skills);
         for (const s of skills) {
@@ -673,7 +676,7 @@ export class CodexSdkHarness {
       storeByName: new Map(),
       guidance: "",
     };
-    if (!computer && !isSetup && this.#deps.memory && ctx.tenant_id) {
+    if (!sandboxed && !isSetup && this.#deps.memory && ctx.tenant_id) {
       try {
         materializedMemory = await materializeMemory(this.#deps.memory, ctx.tenant_id, sessionId, cwd);
       } catch (err) {
@@ -718,7 +721,7 @@ export class CodexSdkHarness {
     // process (the codex child calls back over HTTP with a per-turn bearer
     // token), so they can append session events, update the agent row, and
     // schedule wakeups exactly like the claude-agent-sdk in-process servers.
-    const bridgeTools = computer && !isSetup
+    const bridgeTools = sandboxed && !isSetup
       ? await codexComputerTools(ctx)
       : this.#bridgeToolsFor(ctx, runtime, sessionId, isSetup);
     const bridge: McpHttpBridge | null =
@@ -731,7 +734,7 @@ export class CodexSdkHarness {
     // "auto" is not accepted): with approvalPolicy "never" any tool codex
     // classifies as approval-needing would otherwise auto-FAIL with
     // "MCP tool call requires approval, but approval policy is never".
-    const agentMcpServers = (isSetup || computer) ? undefined : await this.#mcpConfigFor(ctx, sessionId);
+    const agentMcpServers = (isSetup || sandboxed) ? undefined : await this.#mcpConfigFor(ctx, sessionId);
     const omaServers = Object.fromEntries(
       Object.entries({
         ...(agentMcpServers ?? {}),
@@ -778,7 +781,7 @@ export class CodexSdkHarness {
         ...(isolated ? {
           features: COMPUTER_CODEX_FEATURES,
           forced_login_method: "chatgpt",
-          developer_instructions: isSetup ? (ctx.systemPrompt || buildSetupPrompt(ctx.agent)) : "All files, shell commands, browser actions and desktop actions use the oma_platform MCP tools. They run on your persistent cloud Linux computer. Local shell and image tools are disabled; the local process has a read-only sandbox. Do not use local apply_patch. Your workspace is /workspace on the remote computer. " + ctx.systemPrompt,
+          developer_instructions: isSetup ? (ctx.systemPrompt || buildSetupPrompt(ctx.agent)) : "All files, shell commands, browser actions and desktop actions use the oma_platform MCP tools. They run in your remote sandbox. Local shell and image tools are disabled; the local process has a read-only sandbox. Do not use local apply_patch. Your workspace is /workspace on the remote computer. " + ctx.systemPrompt,
         } : {}),
         ...(Object.keys(mcpServers).length > 0 ? { mcp_servers: mcpServers } : {}),
       },
@@ -799,7 +802,7 @@ export class CodexSdkHarness {
       // scoped to a per-session workdir by the CLI's own sandbox. Setup is a
       // pure config conversation — no file/shell writes by design.
       approvalPolicy: "never",
-      sandboxMode: (isSetup || computer) ? "read-only" : sandboxModeFromEnv(),
+      sandboxMode: (isSetup || sandboxed) ? "read-only" : sandboxModeFromEnv(),
       networkAccessEnabled: true,
       // Codex's default web search runs against a cached index — freshly
       // deployed pages come back "not indexed" (observed live with a
@@ -971,7 +974,7 @@ export class CodexSdkHarness {
     // Turn finished cleanly (the catch above re-throws) — sync any memory
     // edits back to their stores. Best-effort: a write-back failure must not
     // fail the turn the agent already completed.
-    if (!computer && !isSetup && this.#deps.memory && ctx.tenant_id) {
+    if (!sandboxed && !isSetup && this.#deps.memory && ctx.tenant_id) {
       await writeBackMemory(this.#deps.memory, ctx.tenant_id, sessionId, cwd, materializedMemory)
         .then(({ saved, conflicts }) => {
           if (saved > 0 || conflicts.length > 0) {

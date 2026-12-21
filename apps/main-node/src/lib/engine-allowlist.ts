@@ -67,17 +67,22 @@ export function claudeSdkAllowed(env: EnvLike, tenantId: string | undefined, age
   return approvals.all || approvals.agents.includes(agentId);
 }
 
-/**
- * OMA_CODEX_ALLOWED_AGENTS takes exact `tenant_id/agent_id` pairs only: a
- * `tenant/*` entry approves nothing there, so no workspace can put a new
- * agent on Codex while the list is set.
- */
+/** Keep old agent grants exact. Workspace grants are a separate opt-in so
+ * a previously ignored tenant/* entry cannot start billing a subscription. */
+export function codexRestricted(env: EnvLike): boolean {
+  return env.OMA_CODEX_ALLOWED_AGENTS !== undefined || env.OMA_CODEX_ALLOWED_WORKSPACES !== undefined;
+}
+
 export function codexSdkApprovals(env: EnvLike, tenantId: string | undefined): EngineApprovals {
-  return approvalsFor(env.OMA_CODEX_ALLOWED_AGENTS, tenantId, false);
+  if (!codexRestricted(env)) return { all: true, agents: [] };
+  const workspaces = env.OMA_CODEX_ALLOWED_WORKSPACES?.split(",").map(value => value.trim());
+  if (tenantId && tenantId !== "*" && workspaces?.includes(tenantId)) return { all: true, agents: [] };
+  return approvalsFor(env.OMA_CODEX_ALLOWED_AGENTS ?? "", tenantId, false);
 }
 
 export function codexSdkAllowed(env: EnvLike, tenantId: string | undefined, agentId: string | undefined): boolean {
-  if (env.OMA_CODEX_ALLOWED_AGENTS === undefined) return true;
-  if (!tenantId || !agentId) return false;
-  return codexSdkApprovals(env, tenantId).agents.includes(agentId);
+  if (!codexRestricted(env)) return true;
+  if (!tenantId || !agentId || agentId === "*") return false;
+  const approvals = codexSdkApprovals(env, tenantId);
+  return approvals.all || approvals.agents.includes(agentId);
 }

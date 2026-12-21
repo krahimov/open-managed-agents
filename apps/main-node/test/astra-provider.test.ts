@@ -12,6 +12,12 @@ describe('GPT-6 Astra provider', () => {
     expect(isOpenAiResponsesModel(model)).toBe(true);
     expect(reasoningProviderOptions(model, 'gpt-6-astra', level, true)).toEqual({openai:{forceReasoning:true,store:false,reasoningEffort: level === 'max' ? 'xhigh' : level === undefined ? 'medium' : level === 'instant' ? 'low' : level}});
   });
+  it('routes GPT-6.3 Astra to Responses with supported reasoning effort', () => {
+    const id = 'gpt-6.3-astra';
+    const model = resolveModel(id, 'test', undefined, 'oai');
+    expect(isOpenAiResponsesModel(model)).toBe(true);
+    expect(reasoningProviderOptions(model, id, undefined, true)).toMatchObject({ openai: { reasoningEffort: 'medium', store: false } });
+  });
   it('sends function calls and replays results through Responses', async () => {
     const bodies: any[] = [];
     vi.stubGlobal('fetch', vi.fn(async (url, init) => {

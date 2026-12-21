@@ -168,6 +168,15 @@ describe("GET /v1/server_features", () => {
     ]);
   });
 
+  it("offers Codex to new agents of explicitly listed workspaces only", () => {
+    const env = { OMA_ENABLE_CODEX_SDK: "1", OMA_CODEX_ALLOWED_WORKSPACES: "w1, w2 " };
+    expect(serverFeaturesBody(env, "w2").engines).toEqual(["codex-sdk"]);
+    expect(serverFeaturesBody(env, "w22").engines).toEqual([]);
+    expect(serverFeaturesBody(env).engines).toEqual([]);
+    expect(serverFeaturesBody({ ...env, OMA_ENABLE_CODEX_SDK: "0" }, "w1").engines).toEqual([]);
+    expect(serverFeaturesBody({ ...env, OMA_CODEX_ALLOWED_AGENTS: "w3/a" }, "w3").engine_agents).toEqual({ "codex-sdk": ["a"] });
+  });
+
   it("a restricted engine: new agents only where a workspace was approved whole, existing ones by id", () => {
     const env = {
       OMA_ENABLE_CLAUDE_AGENT_SDK: "1",
