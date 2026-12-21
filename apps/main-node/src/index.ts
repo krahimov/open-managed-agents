@@ -92,6 +92,7 @@ import type { TraceFacts, VaultMcpCredentialGroups } from "@open-managed-agents/
 import { DefaultHarness } from "@open-managed-agents/agent/harness/default-loop";
 import { codexRestricted, codexSdkApprovals } from "./lib/engine-allowlist.js";
 import { CodexSdkHarness, codexToolsInSandbox } from "./lib/codex-sdk-harness.js";
+import { loadSessionOAuth } from "./lib/session-oauth.js";
 import { createSdkMemoryPort } from "./lib/sdk-harness-memory.js";
 import {
   autoEnableMemoryForAmbientRule,
@@ -1082,7 +1083,8 @@ const sessionRegistry: SessionRegistry = new SessionRegistry({
     const browser = capabilities?.scope === "agent" && capabilities.browser
       ? createSandboxBrowserHarness(sandbox) : undefined;
     if (browser) sessionBrowsers.set(context.sessionId, browser);
-    return buildTools(agent, sandbox, {
+    const connected = await loadSessionOAuth(sql, context.tenantId, context.sessionId, agent);
+    return buildTools(connected.agent, sandbox, {
       ANTHROPIC_API_KEY: creds?.apiCompat.startsWith("ant") ? creds.apiKey : undefined,
       ANTHROPIC_BASE_URL: creds?.apiCompat.startsWith("ant") ? creds.baseURL : undefined,
       // When set, the default web_search tool rides Tavily instead of the
@@ -4347,7 +4349,8 @@ async function resolveNodeMcpProxyTarget(
   const session = await sessionsService.get({ tenantId, sessionId }).catch(() => null);
   if (!session || session.archived_at) return null;
 
-  const agent = session.agent_snapshot as AgentConfig | null | undefined;
+  if (!session.agent_snapshot) return null;
+  const { agent, vaultByUrl } = await loadSessionOAuth(sql, tenantId, sessionId, session.agent_snapshot);
   const server = (agent?.mcp_servers ?? []).find((s) => s.name === serverName);
   if (!server?.url) return null;
 
@@ -4355,7 +4358,8 @@ async function resolveNodeMcpProxyTarget(
     return { upstreamUrl: server.url, upstreamToken: server.authorization_token };
   }
 
-  const vaultIds = session.vault_ids ?? [];
+  const granted = vaultByUrl.get(server.url);
+  const vaultIds = granted ? [granted] : session.vault_ids ?? [];
   if (vaultIds.length === 0) return null;
 
   const listed = await credentialService

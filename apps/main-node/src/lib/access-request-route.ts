@@ -53,6 +53,16 @@ export async function resolveAccessRoute(
 ): Promise<AccessRoute> {
   if (LLM_PROVIDER_SLUGS.has(service)) return { kind: "card", authKind: "llm_provider" };
 
+  // A session can ask for Slack by name. Keep an explicit server choice
+  // and preserve the managed fallback on installations without a Slack app.
+  if (!mcpServerUrl && service === "slack") {
+    const url = "https://mcp.slack.com/mcp";
+    const oauthApp = await deps.describeOAuthApp(url).catch(() => null);
+    if (oauthApp?.configured && oauthApp.issuer.replace(/\/$/, "") === "https://mcp.slack.com") {
+      return { kind: "card", authKind: "mcp_oauth", mcpServerUrl: url, oauthApp };
+    }
+  }
+
   if (mcpServerUrl) {
     const probed = await deps.probeMcpAuthKind(mcpServerUrl);
     if (probed === "mcp_api_key") return { kind: "card", authKind: "mcp_api_key", mcpServerUrl };

@@ -649,7 +649,7 @@ export function AddCredentialDialog({
             {
               value: "oauth",
               label: "Sign in with OAuth",
-              description: "Authorise an MCP server in a popup.",
+              description: "Connect an app with your account.",
               icon: LogInIcon,
               disabled: polling,
             },
@@ -689,6 +689,19 @@ export function AddCredentialDialog({
 
         {kind === "oauth" && !appReq && (
           <>
+            {!waitingForPopup && (
+              <div className="flex flex-wrap gap-2">
+                {MCP_REGISTRY.filter((entry) => entry.id === "slack" || entry.id === "notion").map((entry) => (
+                  <Button key={entry.id} variant="outline" onClick={() => {
+                    setForm({ ...form, url: entry.url, pickedName: entry.name, clientId: "", clientSecret: "" });
+                    connectMcp(entry);
+                  }}>
+                    <AppIcon slug={entry.id} name={entry.name} size="xs" />
+                    Connect {entry.name}
+                  </Button>
+                ))}
+              </div>
+            )}
             {serverField}
             {nameField}
             <Disclosure

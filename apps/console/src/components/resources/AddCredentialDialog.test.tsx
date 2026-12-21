@@ -158,3 +158,12 @@ describe("CLI sign-in", () => {
     expect(screen.getByText("Write-only: it cannot be read back after you save.")).toBeInTheDocument();
   });
 });
+
+it.each(["Slack", "Notion"])("connects %s without asking for a server URL", async (name) => {
+  open();
+  fireEvent.click(screen.getByRole("button", { name: "Connect " + name }));
+  await waitFor(() => expect(popup.location.href).not.toBe(""));
+  const target = new URL(popup.location.href, "https://console.example");
+  expect(target.searchParams.get("mcp_server_url")).toBe("https://mcp." + name.toLowerCase() + ".com/mcp");
+  expect(target.searchParams.get("oauth_confirm")).toBe("tok-1");
+});

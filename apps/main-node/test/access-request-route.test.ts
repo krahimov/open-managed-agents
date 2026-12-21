@@ -172,3 +172,10 @@ describe("matchMcpServerUrl", () => {
     expect(matchMcpServerUrl(undefined, "origami")).toBeUndefined();
   });
 });
+
+it("offers native Slack OAuth by name in a configured workspace, honoring explicit servers", async () => {
+  const d = deps({ describeOAuthApp: vi.fn(async () => app({ issuer: "https://mcp.slack.com" })) });
+  expect(await resolveAccessRoute("slack", undefined, d)).toMatchObject({ authKind: "mcp_oauth", mcpServerUrl: "https://mcp.slack.com/mcp" });
+  expect(await resolveAccessRoute("slack", "https://custom.example/mcp", d)).toMatchObject({ mcpServerUrl: "https://custom.example/mcp" });
+  expect(await resolveAccessRoute("slack", undefined, deps())).toMatchObject({ authKind: "composio" });
+});
