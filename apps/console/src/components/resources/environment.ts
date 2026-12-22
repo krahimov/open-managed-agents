@@ -7,6 +7,7 @@
  * original page: unknown config fields round-trip untouched, `gem`
  * packages are preserved even though they are not editable.
  */
+import type { EnvironmentSupport } from "../../lib/server-features";
 
 /** Package managers the editor offers. `gem` exists in the schema but the
  *  sandbox base image has no Ruby yet, so it is read-only (see below). */
@@ -97,8 +98,14 @@ export function packageSummary(env: Pick<Environment, "config">): {
   return { total, groups };
 }
 
-export function networkSummary(env: Pick<Environment, "config">): {
+/** `enforcement`: who holds a sandbox to a limited network on this server. */
+export function networkSummary(
+  env: Pick<Environment, "config">,
+  enforcement: EnvironmentSupport["limitedNetworking"] = "sandbox",
+): {
   limited: boolean;
+  /** False when a limit is set but the sandbox is not held to it. */
+  enforced: boolean;
   /** For a header chip: "6 allowed hosts", "Open internet". */
   label: string;
   /** For a narrow table cell: "6 hosts", "Open". */
@@ -108,8 +115,12 @@ export function networkSummary(env: Pick<Environment, "config">): {
   const net = env.config?.networking;
   const limited = net?.type === "limited";
   const hosts = limited ? (net?.allowed_hosts ?? []) : [];
+  if (limited && enforcement === "web_fetch") {
+    return { limited, enforced: false, hosts, label: "Limit not enforced", short: "Not enforced" };
+  }
   return {
     limited,
+    enforced: true,
     hosts,
     label: limited ? (hosts.length === 0 ? "No outbound hosts" : `${hosts.length} allowed ${hosts.length === 1 ? "host" : "hosts"}`) : "Open internet",
     short: limited ? (hosts.length === 0 ? "No hosts" : `${hosts.length} ${hosts.length === 1 ? "host" : "hosts"}`) : "Open",
@@ -180,14 +191,24 @@ export function metadataToRows(metadata: Record<string, unknown> | undefined): M
   }));
 }
 
-export function rowsToMetadata(rows: MetadataRow[]): Record<string, unknown> {
+/** `original` is the metadata the rows were made from: the rows are all text,
+ *  so a value that was a number, a flag or an object is read back as one. */
+export function rowsToMetadata(rows: MetadataRow[], original: Record<string, unknown> = {}): Record<string, unknown> {
   const out: Record<string, unknown> = {};
   for (const row of rows) {
     const k = row.key.trim();
     if (!k) continue;
-    out[k] = row.value;
+    out[k] = Object.hasOwn(original, k) && typeof original[k] !== "string" ? parsedOrText(row.value) : row.value;
   }
   return out;
+}
+
+function parsedOrText(text: string): unknown {
+  try {
+    return JSON.parse(text);
+  } catch {
+    return text;
+  }
 }
 
 export function buildNetworking(net: NetworkingConfig, allowedHostsText: string): NetworkingConfig {
@@ -212,6 +233,10 @@ export function buildNetworking(net: NetworkingConfig, allowedHostsText: string)
   };
 }
 
+/** An agent's own computer, which only Daytona can start: a session on any
+ *  other provider with `scope: "agent"` is refused. */
+const DAYTONA_ONLY = ["scope", "snapshot", "browser", "desktop", "idle_stop_minutes", "sdk_mode"];
+
 export function buildSandboxConfig(
   sandbox: SandboxConfig,
   bootstrapPackagesText: string,
@@ -222,7 +247,13 @@ export function buildSandboxConfig(
     .map((s) => s.trim())
     .filter(Boolean);
   const maxFileBytes = Number(maxFileBytesText);
+  // What this editor does not show is carried through: the save replaces the
+  // whole block. The fields it does show are set again below, or left out.
+  const { provider, image, workdir, ephemeral, bootstrap_tools, bootstrap_apt_packages, max_file_bytes, ...rest } = sandbox;
+  const kept: Record<string, unknown> = { ...rest };
+  if (provider?.trim() && provider.trim() !== "daytona") for (const key of DAYTONA_ONLY) delete kept[key];
   return {
+    ...kept,
     ...(sandbox.provider?.trim() ? { provider: sandbox.provider.trim() } : {}),
     ...(sandbox.image?.trim() ? { image: sandbox.image.trim() } : {}),
     ...(sandbox.workdir?.trim() ? { workdir: sandbox.workdir.trim() } : {}),

@@ -144,6 +144,7 @@ describe("GET /v1/server_features", () => {
       // No host engine is on unless the operator opted in.
       engines: [],
       engine_agents: {},
+      environment_support: { limited_networking: "web_fetch", packages: false },
     });
   });
 
@@ -154,6 +155,15 @@ describe("GET /v1/server_features", () => {
       "ambient_run_now",
     ];
     for (const key of SERVER_FEATURES) expect(known).toContain(key);
+  });
+
+  it("says what an environment's limited network and packages amount to here", () => {
+    expect(serverFeaturesBody({}).environment_support).toEqual({ limited_networking: "web_fetch", packages: false });
+    // Both are needed before an adapter points a sandbox at oma-vault.
+    expect(serverFeaturesBody({ OMA_VAULT_PROXY_URL: "http://v:1" }).environment_support.limited_networking).toBe("web_fetch");
+    expect(
+      serverFeaturesBody({ OMA_VAULT_PROXY_URL: "http://v:1", OMA_VAULT_CA_CERT: "/ca.crt" }).environment_support.limited_networking,
+    ).toBe("proxy");
   });
 
   it("names the host engines the operator switched on, and always answers the field", () => {

@@ -20,6 +20,7 @@ import {
 import { ApiError, useApi } from "../lib/api";
 import { copyText } from "../lib/clipboard";
 import { plural } from "../lib/format";
+import { useEnvironmentSupport } from "../lib/server-features";
 import { startSession } from "../lib/shell-events";
 import { useApiQuery, useQueryClient } from "../lib/useApiQuery";
 import { AgentAvatar, EntityAvatar } from "../components/AgentAvatar";
@@ -95,6 +96,7 @@ export function EnvironmentDetail() {
   const nav = useNavigate();
   const queryClient = useQueryClient();
   const usage = useResourceUsage();
+  const support = useEnvironmentSupport();
 
   const { data: env, error, isLoading, refetch } = useApiQuery<Environment>(id ? `/v1/environments/${id}` : null);
 
@@ -123,7 +125,11 @@ export function EnvironmentDetail() {
 
   const archived = !!env.archived_at;
   const sandbox = env.config.sandbox ?? {};
-  const net = networkSummary(env);
+  const net = networkSummary(env, support.limitedNetworking);
+  /** The sandbox is held to the list (a proxy counts, and is said to be one). */
+  const guarded = net.limited && net.enforced;
+  // Where nothing enforces the limit, these two are never blocked either.
+  const networkOpen = support.limitedNetworking === "web_fetch";
   const packages = packageSummary(env);
   const persistent = sandbox.ephemeral === false;
   const bootstrap = sandbox.bootstrap_tools ?? true;
@@ -197,10 +203,10 @@ export function EnvironmentDetail() {
           <>
             <Chip icon={ServerIcon}>{providerLabel(sandbox.provider)}</Chip>
             <Chip>{persistent ? "Kept between sessions" : "Fresh every session"}</Chip>
-            <Chip icon={net.limited ? ShieldCheckIcon : GlobeIcon} title={net.hosts.join(", ") || undefined}>
+            <Chip icon={guarded ? ShieldCheckIcon : GlobeIcon} title={net.hosts.join(", ") || undefined}>
               {net.label}
             </Chip>
-            {packages.total > 0 && <Chip icon={PackageIcon}>{plural(packages.total, "package")}</Chip>}
+            {packages.total > 0 && support.packages && <Chip icon={PackageIcon}>{plural(packages.total, "package")}</Chip>}
           </>
         }
         actions={
@@ -277,9 +283,13 @@ export function EnvironmentDetail() {
           <SectionCard
             title="Packages"
             description={
-              packages.total > 0
-                ? `${plural(packages.total, "package")} installed when the sandbox is built.`
-                : "Installed when the sandbox is built."
+              !support.packages
+                ? packages.total > 0
+                  ? "Listed here, but this server does not install them."
+                  : "This server does not install an environment's packages."
+                : packages.total > 0
+                  ? `${plural(packages.total, "package")} installed when the sandbox is built.`
+                  : "Installed when the sandbox is built."
             }
             actions={edit("packages")}
             flush={packages.total > 0}
@@ -292,9 +302,11 @@ export function EnvironmentDetail() {
                 title="No packages"
                 body="The sandbox has only what its image ships with."
                 action={
-                  <Button size="sm" variant="secondary" onClick={() => setEditTab("packages")}>
-                    Add packages
-                  </Button>
+                  support.packages ? (
+                    <Button size="sm" variant="secondary" onClick={() => setEditTab("packages")}>
+                      Add packages
+                    </Button>
+                  ) : undefined
                 }
                 className="py-6"
               />
@@ -328,17 +340,25 @@ export function EnvironmentDetail() {
 
           <SectionCard title="Network" description="What the sandbox may reach." actions={edit("network")}>
             <div className="flex items-start gap-3">
-              <EntityAvatar icon={net.limited ? ShieldCheckIcon : GlobeIcon} size="lg" />
+              <EntityAvatar icon={guarded ? ShieldCheckIcon : GlobeIcon} size="lg" />
               <div className="min-w-0 pt-0.5">
                 <p className="text-small-size font-medium text-fg">
-                  {net.limited ? "Limited outbound access" : "Unrestricted outbound access"}
+                  {guarded
+                    ? "Limited outbound access"
+                    : net.limited
+                      ? "Limited in name only on this server"
+                      : "Unrestricted outbound access"}
                 </p>
                 <p className="mt-0.5 text-small text-fg-muted">
-                  {net.limited
-                    ? net.hosts.length > 0
-                      ? `Only ${net.hosts.length === 1 ? "this host" : `these ${net.hosts.length} hosts`} can be reached.`
-                      : "No hosts are allowed yet, so nothing outside can be reached."
-                    : "The sandbox can reach any host on the internet."}
+                  {net.limited && !net.enforced
+                    ? `Only the web_fetch tool keeps to ${net.hosts.length > 0 ? "these hosts" : "the list, which is empty"}. Shell commands, code and the browser can reach any host.`
+                    : net.limited && support.limitedNetworking === "proxy"
+                      ? `This server's proxy only lets ${net.hosts.length > 0 ? "these hosts" : "no listed hosts"} through. A program that ignores the proxy settings can still connect directly.`
+                      : net.limited
+                        ? net.hosts.length > 0
+                          ? `Only ${net.hosts.length === 1 ? "this host" : `these ${net.hosts.length} hosts`} can be reached.`
+                          : "No hosts are allowed yet, so nothing outside can be reached."
+                        : "The sandbox can reach any host on the internet."}
                 </p>
               </div>
             </div>
@@ -352,10 +372,10 @@ export function EnvironmentDetail() {
             <div className="mt-4 border-t border-border pt-2.5">
               <PropertyList columns={2}>
                 <Property label="MCP servers">
-                  <Allowed value={!!env.config.networking?.allow_mcp_servers} />
+                  <Allowed value={networkOpen || !!env.config.networking?.allow_mcp_servers} />
                 </Property>
                 <Property label="Package registries">
-                  <Allowed value={!!env.config.networking?.allow_package_managers} />
+                  <Allowed value={networkOpen || !!env.config.networking?.allow_package_managers} />
                 </Property>
               </PropertyList>
             </div>

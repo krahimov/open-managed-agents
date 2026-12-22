@@ -10,6 +10,7 @@ import { Input } from "@/components/ui/input";
 import { Switch } from "@/components/ui/switch";
 import { useApi } from "@/lib/api";
 import { AGENT_COMPUTER_LABEL, isAgentComputerEnvironment } from "@/lib/default-environment";
+import { useEnvironmentSupport } from "@/lib/server-features";
 import { cn } from "@/lib/utils";
 
 import { CheckRow, FormSection, GroupLabel, PickSelect, RowBox } from "../../../components/agents/controls";
@@ -78,6 +79,8 @@ export function SandboxSection({
     }
   };
   const net = selected?.config?.networking;
+  // Nothing here holds a sandbox to its network limits.
+  const networkOpen = useEnvironmentSupport().limitedNetworking === "web_fetch";
 
   return (
     <FormSection
@@ -129,15 +132,17 @@ export function SandboxSection({
         <dl className="grid gap-x-6 gap-y-3 rounded-lg bg-bg-soft px-4 py-3.5 text-small sm:grid-cols-3">
           <div>
             <dt className="text-xs text-fg-subtle">Network</dt>
-            <dd className="mt-0.5 font-medium text-fg">{NETWORK_LABEL[net?.type ?? "default"] ?? net?.type}</dd>
+            <dd className="mt-0.5 font-medium text-fg">{net?.type === "limited" && networkOpen
+                ? "Limit not enforced on this server"
+                : (NETWORK_LABEL[net?.type ?? "default"] ?? net?.type)}</dd>
           </div>
           <div>
             <dt className="text-xs text-fg-subtle">MCP servers</dt>
-            <dd className="mt-0.5 font-medium text-fg">{net?.allow_mcp_servers === false ? "Blocked" : "Allowed"}</dd>
+            <dd className="mt-0.5 font-medium text-fg">{net?.allow_mcp_servers === false && !networkOpen ? "Blocked" : "Allowed"}</dd>
           </div>
           <div>
             <dt className="text-xs text-fg-subtle">Package managers</dt>
-            <dd className="mt-0.5 font-medium text-fg">{net?.allow_package_managers === false ? "Blocked" : "Allowed"}</dd>
+            <dd className="mt-0.5 font-medium text-fg">{net?.allow_package_managers === false && !networkOpen ? "Blocked" : "Allowed"}</dd>
           </div>
         </dl>
       )}

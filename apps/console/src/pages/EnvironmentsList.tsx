@@ -5,6 +5,7 @@ import { ArchiveIcon, CopyIcon, GlobeIcon, ShieldCheckIcon, Trash2Icon } from "l
 import { useApi } from "../lib/api";
 import { copyText } from "../lib/clipboard";
 import { countWords, plural, toDate } from "../lib/format";
+import { useEnvironmentSupport } from "../lib/server-features";
 import { useInfiniteApiQuery } from "../lib/useApiQuery";
 import { ConfirmDialog } from "../components/ConfirmDialog";
 import { DataTable, type ColumnDef } from "../components/DataTable";
@@ -48,6 +49,7 @@ export function EnvironmentsList() {
   const { api } = useApi();
   const nav = useNavigate();
   const usage = useResourceUsage();
+  const support = useEnvironmentSupport();
 
   const [status, setStatus] = useState<ArchiveStatus>("active");
   const [created, setCreated] = useState<{ after?: number; before?: number }>({});
@@ -187,6 +189,7 @@ export function EnvironmentsList() {
                       <span className="font-mono opacity-75">{g.manager}</span> {g.packages.length}
                     </span>
                   ))}
+                  {!support.packages && <span className="block">Not installed by this server</span>}
                 </span>
               }
             >
@@ -203,11 +206,11 @@ export function EnvironmentsList() {
         size: 130,
         meta: { hideBelow: 720 },
         cell: ({ row }) => {
-          const net = networkSummary(row.original);
+          const net = networkSummary(row.original, support.limitedNetworking);
           return (
             <Fact
-              icon={net.limited ? ShieldCheckIcon : GlobeIcon}
-              title={net.limited && net.hosts.length > 0 ? `Limited to ${net.hosts.join(", ")}` : net.label}
+              icon={net.limited && net.enforced ? ShieldCheckIcon : GlobeIcon}
+              title={net.limited && net.enforced && net.hosts.length > 0 ? `Limited to ${net.hosts.join(", ")}` : net.label}
             >
               {net.short}
             </Fact>
@@ -247,7 +250,7 @@ export function EnvironmentsList() {
       },
     ],
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [usage],
+    [usage, support],
   );
 
   const filtered = !!search || created.after !== undefined || created.before !== undefined;
