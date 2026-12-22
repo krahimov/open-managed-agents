@@ -80,7 +80,9 @@ export function SandboxSection({
   };
   const net = selected?.config?.networking;
   // Nothing here holds a sandbox to its network limits.
-  const networkOpen = useEnvironmentSupport().limitedNetworking === "web_fetch";
+  const enforcement = useEnvironmentSupport().limitedNetworking;
+  const networkOpen = enforcement === "web_fetch";
+  const blocked = enforcement === "unknown" ? "Not confirmed" : "Blocked";
 
   return (
     <FormSection
@@ -134,15 +136,17 @@ export function SandboxSection({
             <dt className="text-xs text-fg-subtle">Network</dt>
             <dd className="mt-0.5 font-medium text-fg">{net?.type === "limited" && networkOpen
                 ? "Limit not enforced on this server"
+                : net?.type === "limited" && enforcement === "unknown"
+                ? "Limited, not confirmed"
                 : (NETWORK_LABEL[net?.type ?? "default"] ?? net?.type)}</dd>
           </div>
           <div>
             <dt className="text-xs text-fg-subtle">MCP servers</dt>
-            <dd className="mt-0.5 font-medium text-fg">{net?.allow_mcp_servers === false && !networkOpen ? "Blocked" : "Allowed"}</dd>
+            <dd className="mt-0.5 font-medium text-fg">{net?.allow_mcp_servers === false && !networkOpen ? blocked : "Allowed"}</dd>
           </div>
           <div>
             <dt className="text-xs text-fg-subtle">Package managers</dt>
-            <dd className="mt-0.5 font-medium text-fg">{net?.allow_package_managers === false && !networkOpen ? "Blocked" : "Allowed"}</dd>
+            <dd className="mt-0.5 font-medium text-fg">{net?.allow_package_managers === false && !networkOpen ? blocked : "Allowed"}</dd>
           </div>
         </dl>
       )}

@@ -4,6 +4,7 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { MemoryRouter } from "react-router";
 import { http, HttpResponse } from "msw";
 
+import { toast } from "sonner";
 import { ModelCardsList } from "./ModelCardsList";
 import { server } from "../mocks/server";
 import { SERVER_FEATURE_KEYS, SERVER_FEATURES_QUERY_KEY, type ServerFeature } from "../lib/server-features";
@@ -84,6 +85,22 @@ describe("Models", () => {
     release();
     await waitFor(() => expect(screen.queryByRole("button", { name: /Adding…/ })).not.toBeInTheDocument());
     expect(creates).toHaveLength(1);
+  });
+
+  it.each([
+    ["Provider returned HTTP 404", "Model saved, but it could not be verified: Provider returned HTTP 404"],
+    ["Provider returned HTTP 401: bad key", "Model saved, but the key did not work: Provider returned HTTP 401: bad key"],
+  ])("blames the key only when the provider refused it (%s)", async (message, said) => {
+    const warned = vi.spyOn(toast, "warning");
+    workspace();
+    server.use(http.post("*/v1/model_cards", () => HttpResponse.json({ id: "mc_1", probe: { ok: false, message } })));
+    show();
+    fireEvent.click(await screen.findByRole("button", { name: "New model" }));
+    fireEvent.change(await screen.findByLabelText("Model ID"), { target: { value: "claude-opus-5-5" } });
+    fireEvent.change(screen.getByLabelText("API key"), { target: { value: "sk-ant-test-key-123456" } });
+    fireEvent.click(screen.getByRole("button", { name: "Add model" }));
+    await waitFor(() => expect(warned).toHaveBeenCalledWith(said));
+    warned.mockRestore();
   });
 
   it("leaves out recent spend where the server keeps no usage, and never asks for it", async () => {

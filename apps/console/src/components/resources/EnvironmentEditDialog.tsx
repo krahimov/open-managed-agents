@@ -44,6 +44,7 @@ const LIMITED_HINT = {
   sandbox: "Only the hosts you list can be reached.",
   proxy: "Proxied traffic only reaches the hosts you list.",
   web_fetch: "Only the web_fetch tool keeps to the hosts you list.",
+  unknown: "Meant to reach only the hosts you list.",
 } as const;
 
 /** A switch with its explanation: one setting inside the dialog. */
@@ -305,7 +306,11 @@ export function EnvironmentEditDialog({
         </TabsContent>
 
         <TabsContent value="packages" className="min-h-[340px] space-y-4">
-          {support.packages ? (
+          {support.packages === null ? (
+            <Callout tone="warning" title="It is not confirmed that this server installs packages">
+              The server has not said. The list is saved with the environment either way.
+            </Callout>
+          ) : support.packages ? (
             <p className="text-small text-fg-muted">
               Installed when the sandbox is built. One row per package manager; separate packages with spaces and pin
               versions the way that manager does.
@@ -367,7 +372,7 @@ export function EnvironmentEditDialog({
             variant="ghost"
             size="sm"
             className="-ml-2"
-            disabled={!support.packages}
+            disabled={support.packages === false}
             onClick={() => setPackageRows((rows) => [...rows, { manager: "pip", packages: "" }])}
           >
             <PlusIcon data-icon="inline-start" />
@@ -398,6 +403,11 @@ export function EnvironmentEditDialog({
             <Callout tone="warning" title="This server does not limit the sandbox's network">
               Only the web_fetch tool keeps to these hosts. Shell commands, code and the browser can still reach any
               host.
+            </Callout>
+          )}
+          {networking.type === "limited" && support.limitedNetworking === "unknown" && (
+            <Callout tone="warning" title="It is not confirmed that this server enforces the limit">
+              The server has not said. Until it does, treat the sandbox as able to reach any host.
             </Callout>
           )}
           {networking.type === "limited" && support.limitedNetworking === "proxy" && (

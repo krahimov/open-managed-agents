@@ -113,10 +113,11 @@ export interface ServerFeatures {
 
 export interface EnvironmentSupport {
   /** Who holds a sandbox to a limited network: the sandbox itself, a proxy a
-   *  program can go around, or nobody (only the web_fetch tool reads it). */
-  limitedNetworking: "sandbox" | "proxy" | "web_fetch";
-  /** Whether an environment's packages are installed. */
-  packages: boolean;
+   *  program can go around, or nobody (only the web_fetch tool reads it).
+   *  "unknown" until the server has answered. */
+  limitedNetworking: "sandbox" | "proxy" | "web_fetch" | "unknown";
+  /** Whether an environment's packages are installed; null until known. */
+  packages: boolean | null;
 }
 
 function isFeature(value: unknown): value is ServerFeature {
@@ -275,10 +276,12 @@ export function useAmbientTriggerSources(): ReadonlySet<string> | null {
 }
 
 const APPLIES_BOTH: EnvironmentSupport = { limitedNetworking: "sandbox", packages: true };
+const NOT_KNOWN: EnvironmentSupport = { limitedNetworking: "unknown", packages: null };
 
 /** What this server applies of an environment's network and package settings.
- *  A server that does not say (or has not answered yet) is taken to apply both. */
+ *  A server that answers without saying applies both. One that has not
+ *  answered, or could not, must not be credited with isolation it may lack. */
 export function useEnvironmentSupport(): EnvironmentSupport {
   const { data } = useServerFeatures();
-  return data?.environmentSupport ?? APPLIES_BOTH;
+  return data ? (data.environmentSupport ?? APPLIES_BOTH) : NOT_KNOWN;
 }

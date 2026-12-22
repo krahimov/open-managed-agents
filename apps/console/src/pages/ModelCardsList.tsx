@@ -284,10 +284,12 @@ export function ModelCardsList() {
         if (probe?.ok === true) {
           toast.success(`Model added. The ${providerName(form.provider)} key was verified.`);
         } else if (probe?.ok === false) {
+          // Only a refused sign-in is about the key; a 404 or 500 is not.
+          const problem = /HTTP 40[13]\b/.test(probe.message ?? "") ? "the key did not work" : "it could not be verified";
           toast.warning(
             probe.message
-              ? `Model saved, but the key did not work: ${probe.message}`
-              : "Model saved, but the key did not work. Check the API key, base URL and model id.",
+              ? `Model saved, but ${problem}: ${probe.message}`
+              : `Model saved, but ${problem}. Check the API key, base URL and model id.`,
           );
         } else {
           toast.success("Model added");

@@ -148,7 +148,20 @@ export function getActiveTenantId(): string | null {
   return chosenLast;
 }
 
+/** Work in another workspace from the next page load on. What is on screen
+ *  still belongs to the old one, so nothing here is told about the change:
+ *  a list that does not have a just-created workspace yet would undo it. */
+export function openTenant(id: string): void {
+  storeActiveTenantId(id);
+  window.location.reload();
+}
+
 export function setActiveTenantId(id: string | null): void {
+  storeActiveTenantId(id);
+  for (const listener of tenantListeners) listener();
+}
+
+function storeActiveTenantId(id: string | null): void {
   for (const [area, key] of [["sessionStorage", TAB_TENANT_KEY], ["localStorage", ACTIVE_TENANT_KEY]] as const) {
     try {
       if (id) window[area].setItem(key, id);
@@ -158,7 +171,6 @@ export function setActiveTenantId(id: string | null): void {
       // the user just won't get the multi-tenant switcher.
     }
   }
-  for (const listener of tenantListeners) listener();
 }
 
 /** The tenant this tab operates as, followed as it is settled. */

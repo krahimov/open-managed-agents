@@ -104,7 +104,7 @@ export function networkSummary(
   enforcement: EnvironmentSupport["limitedNetworking"] = "sandbox",
 ): {
   limited: boolean;
-  /** False when a limit is set but the sandbox is not held to it. */
+  /** False when a limit is set but the sandbox is not, or not known to be, held to it. */
   enforced: boolean;
   /** For a header chip: "6 allowed hosts", "Open internet". */
   label: string;
@@ -115,6 +115,9 @@ export function networkSummary(
   const net = env.config?.networking;
   const limited = net?.type === "limited";
   const hosts = limited ? (net?.allowed_hosts ?? []) : [];
+  if (limited && enforcement === "unknown") {
+    return { limited, enforced: false, hosts, label: "Limit not confirmed", short: "Not confirmed" };
+  }
   if (limited && enforcement === "web_fetch") {
     return { limited, enforced: false, hosts, label: "Limit not enforced", short: "Not enforced" };
   }

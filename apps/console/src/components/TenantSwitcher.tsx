@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 import { ChevronsUpDownIcon, PlusIcon, CheckIcon } from "lucide-react";
 
-import { setActiveTenantId, useActiveTenantId, useApi } from "../lib/api";
+import { openTenant, setActiveTenantId, useActiveTenantId, useApi } from "../lib/api";
 import { useApiQuery } from "../lib/useApiQuery";
 import { Modal } from "./Modal";
 import { Field } from "./Field";
@@ -89,13 +89,6 @@ export function TenantSwitcher({ compact = false }: { compact?: boolean }) {
   const [createOpen, setCreateOpen] = useState(false);
   const { tenants, active } = useActiveWorkspace();
 
-  const switchTo = (id: string) => {
-    setActiveTenantId(id);
-    // Full reload — cheaper than threading active-tenant context through
-    // every page's query state. Acceptable cost: sub-second on modern HW.
-    window.location.reload();
-  };
-
   // Always render the row — even before `/v1/me/tenants` resolves —
   // so the sidebar layout doesn't change height between empty and
   // loaded states. Previously this returned null pre-fetch, which made
@@ -166,7 +159,7 @@ export function TenantSwitcher({ compact = false }: { compact?: boolean }) {
         >
           <DropdownMenuLabel>Workspaces</DropdownMenuLabel>
           {tenants.map((t) => (
-            <DropdownMenuItem key={t.id} onSelect={() => switchTo(t.id)} className="gap-2.5 py-2">
+            <DropdownMenuItem key={t.id} onSelect={() => openTenant(t.id)} className="gap-2.5 py-2">
               <Avatar name={workspaceMonogram(displayName(t))} size="sm" squared />
               <div className="min-w-0 flex-1 leading-tight">
                 <div className="truncate text-small-size font-medium">{displayName(t)}</div>
@@ -186,12 +179,7 @@ export function TenantSwitcher({ compact = false }: { compact?: boolean }) {
       <CreateTenantModal
         open={createOpen}
         onClose={() => setCreateOpen(false)}
-        onCreated={(t) => {
-          // Optimistic: append to list and switch immediately. The reload
-          // ensures every page refetches with the new tenant header.
-          setActiveTenantId(t.id);
-          window.location.reload();
-        }}
+        onCreated={(t) => openTenant(t.id)}
       />
     </>
   );

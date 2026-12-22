@@ -130,6 +130,7 @@ export function EnvironmentDetail() {
   const guarded = net.limited && net.enforced;
   // Where nothing enforces the limit, these two are never blocked either.
   const networkOpen = support.limitedNetworking === "web_fetch";
+  const blocked = support.limitedNetworking === "unknown" ? "Not confirmed" : "Blocked";
   const packages = packageSummary(env);
   const persistent = sandbox.ephemeral === false;
   const bootstrap = sandbox.bootstrap_tools ?? true;
@@ -283,7 +284,9 @@ export function EnvironmentDetail() {
           <SectionCard
             title="Packages"
             description={
-              !support.packages
+              support.packages === null
+                ? "It is not confirmed that this server installs these."
+                : !support.packages
                 ? packages.total > 0
                   ? "Listed here, but this server does not install them."
                   : "This server does not install an environment's packages."
@@ -345,12 +348,16 @@ export function EnvironmentDetail() {
                 <p className="text-small-size font-medium text-fg">
                   {guarded
                     ? "Limited outbound access"
+                    : net.limited && support.limitedNetworking === "unknown"
+                      ? "Limited, but not confirmed"
                     : net.limited
                       ? "Limited in name only on this server"
                       : "Unrestricted outbound access"}
                 </p>
                 <p className="mt-0.5 text-small text-fg-muted">
-                  {net.limited && !net.enforced
+                  {net.limited && support.limitedNetworking === "unknown"
+                    ? "This server has not said whether it enforces the limit. Until it does, treat the sandbox as able to reach any host."
+                    : net.limited && !net.enforced
                     ? `Only the web_fetch tool keeps to ${net.hosts.length > 0 ? "these hosts" : "the list, which is empty"}. Shell commands, code and the browser can reach any host.`
                     : net.limited && support.limitedNetworking === "proxy"
                       ? `This server's proxy only lets ${net.hosts.length > 0 ? "these hosts" : "no listed hosts"} through. A program that ignores the proxy settings can still connect directly.`
@@ -372,10 +379,10 @@ export function EnvironmentDetail() {
             <div className="mt-4 border-t border-border pt-2.5">
               <PropertyList columns={2}>
                 <Property label="MCP servers">
-                  <Allowed value={networkOpen || !!env.config.networking?.allow_mcp_servers} />
+                  <Allowed value={networkOpen || !!env.config.networking?.allow_mcp_servers} no={blocked} />
                 </Property>
                 <Property label="Package registries">
-                  <Allowed value={networkOpen || !!env.config.networking?.allow_package_managers} />
+                  <Allowed value={networkOpen || !!env.config.networking?.allow_package_managers} no={blocked} />
                 </Property>
               </PropertyList>
             </div>

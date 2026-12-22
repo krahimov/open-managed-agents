@@ -189,7 +189,7 @@ export function EnvironmentsList() {
                       <span className="font-mono opacity-75">{g.manager}</span> {g.packages.length}
                     </span>
                   ))}
-                  {!support.packages && <span className="block">Not installed by this server</span>}
+                  {support.packages === false && <span className="block">Not installed by this server</span>}
                 </span>
               }
             >

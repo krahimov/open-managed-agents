@@ -35,11 +35,11 @@ const env = {
   created_at: "2026-11-01T00:00:00Z",
 } as unknown as Environment;
 
-function show(opts: { env?: Environment; tab?: EnvironmentEditTab; support?: unknown } = {}) {
+function show(opts: { env?: Environment; tab?: EnvironmentEditTab; support?: unknown; unanswered?: boolean } = {}) {
   const saved: Array<Record<string, unknown>> = [];
   server.use(
     http.get("*/v1/server_features", () =>
-      HttpResponse.json({ features: [], ...(opts.support ? { environment_support: opts.support } : {}) }),
+      opts.unanswered ? new HttpResponse(null, { status: 500 }) : HttpResponse.json({ features: [], ...(opts.support ? { environment_support: opts.support } : {}) }),
     ),
     http.put("*/v1/environments/env_1", async ({ request }) => {
       saved.push((await request.json()) as Record<string, unknown>);
@@ -135,5 +135,18 @@ describe("Edit environment: what this server applies", () => {
     expect(await screen.findByText("Only the hosts you list can be reached.")).toBeInTheDocument();
     expect(screen.getByRole("switch", { name: /Allow MCP server/ })).toBeEnabled();
     expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+  });
+
+  it("promises no isolation or packages while the server has not said what it applies", async () => {
+    show({ tab: "network", unanswered: true });
+    expect(await screen.findByText(/not confirmed that this server enforces the limit/)).toBeInTheDocument();
+    expect(screen.queryByText("Only the hosts you list can be reached.")).not.toBeInTheDocument();
+  });
+
+  it("does not claim packages are installed while the server has not said so", async () => {
+    show({ tab: "packages", unanswered: true });
+    expect(await screen.findByText(/not confirmed that this server installs packages/)).toBeInTheDocument();
+    expect(screen.queryByText(/Installed when the sandbox is built/)).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Add package manager" })).toBeEnabled();
   });
 });
