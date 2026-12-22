@@ -205,7 +205,9 @@ describe("iMessage channel", () => {
     f.db.exec("UPDATE imessage_outbox SET next_at=0");
     f.deps.fetch.mockResolvedValueOnce(Response.json({ status: "ERROR" }, { status: 429, headers: { "retry-after": "120" } }));
     await f.service.tick(); expect(pending().attempts).toBe(2); expect(pending().next_at).toBeGreaterThan(Date.now() + 110000);
-    f.db.exec("UPDATE imessage_outbox SET next_at=0"); await f.service.tick(); expect(pending()).toBeUndefined();
+    vi.useFakeTimers({ toFake: ["Date"], now: Date.now() + 121_000 });
+    try { await f.service.tick(); } finally { vi.useRealTimers(); }
+    expect(pending()).toBeUndefined();
     f.deps.fetch.mockResolvedValueOnce(Response.json({ status: "ERROR", error_key: "INVALID_API_KEY" }, { status: 403 }));
     await f.post("auth", "/status"); await f.service.tick(); expect((await f.service.status("tenant-u", "u")).connected).toBe(true);
     f.db.exec("UPDATE imessage_outbox SET next_at=0");

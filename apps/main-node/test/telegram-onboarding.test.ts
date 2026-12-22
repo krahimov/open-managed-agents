@@ -235,6 +235,30 @@ describe("Telegram onboarding", () => {
     expect(f.messages.at(-1).text).toContain("running");
     expect(f.deps.sessions.create).toHaveBeenCalledTimes(0);
   });
+  it("waits as long as Telegram asks and keeps later replies to that chat behind the refused one", async () => {
+    const f = await fixture();
+    await f.link("u", 101);
+    await f.link("v", 202);
+    f.messages.length = 0;
+    const queue = f.db.prepare("INSERT INTO telegram_outbox (id,tenant_id,user_id,chat_id,text) VALUES (?,?,?,?,?)");
+    queue.run("z1", "tenant-u", "u", "101", "first");
+    queue.run("z2", "tenant-u", "u", "101", "second");
+    queue.run("z3", "tenant-v", "v", "202", "someone else");
+    f.deps.fetch.mockResolvedValueOnce(
+      Response.json({ ok: false, error_code: 429, parameters: { retry_after: 120 } }, { status: 429 }),
+    );
+    vi.useFakeTimers({ toFake: ["Date"] });
+    try {
+      await f.service.tick();
+      expect(f.messages.map(m => m.text)).toEqual(["someone else"]);
+      vi.setSystemTime(Date.now() + 119_000);
+      await f.service.tick();
+      expect(f.messages).toHaveLength(1);
+      vi.setSystemTime(Date.now() + 2_000);
+      await f.service.tick();
+      expect(f.messages.map(m => m.text)).toEqual(["someone else", "first", "second"]);
+    } finally { vi.useRealTimers(); }
+  });
   it("bare /new starts setup, accepts a bot suffix, then /run snapshots the saved configuration and vault", async () => {
     const f = await fixture(); await f.link();
     await f.post(501, "/new@test_bot"); await f.service.tick();

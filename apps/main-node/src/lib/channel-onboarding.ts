@@ -613,6 +613,7 @@ export class ChannelOnboarding<D extends ChannelDeps = ChannelDeps> {
       if (!await this.d.hasMembership(row.user_id, row.tenant_id)) continue;
       const target = await this.destination(row);
       if (!target || target.channel !== this.t.channel) continue;
+      if (this.isCooling(target.account.chat_id!)) continue;
       const event = row.event ? JSON.parse(row.event) : null;
       let text = row.text;
       let markup: string | null = null;
@@ -667,7 +668,7 @@ export class ChannelOnboarding<D extends ChannelDeps = ChannelDeps> {
         if (!result.delivered) {
           if (result.permanent) await this.unlink(row.tenant_id, row.user_id);
           await this.d.sql.prepare("UPDATE channel_deliveries SET attempts=attempts+1,next_at=? WHERE id=?")
-            .bind(result.permanent ? 0 : Date.now() + (result.retryAfterMs ?? this.retryDelay(row.attempts)), row.id).run();
+            .bind(result.permanent ? 0 : this.retryAt(target.account.chat_id!, result, row.attempts), row.id).run();
           break;
         }
         offset += Array.from(part).length;
@@ -679,6 +680,24 @@ export class ChannelOnboarding<D extends ChannelDeps = ChannelDeps> {
       }
       if (offset >= chars.length) await this.d.sql.prepare("UPDATE channel_deliveries SET sent=1,event=NULL,text=NULL,reply_markup=NULL WHERE id=?").bind(row.id).run();
     }
+  }
+  /** Chats the provider asked us to leave alone (its own retry delay), and
+   *  until when. Nothing else goes to such a chat meanwhile: it would be
+   *  refused too, or arrive ahead of the message that is waiting. */
+  private readonly cooling = new Map<string, number>();
+  private isCooling(chatId: string) {
+    const until = this.cooling.get(chatId);
+    if (until === undefined) return false;
+    if (until > Date.now()) return true;
+    this.cooling.delete(chatId);
+    return false;
+  }
+  /** When to try a failed message again; holds its chat when the provider said so. */
+  private retryAt(chatId: string, result: Delivery, attempts: number) {
+    if (result.retryAfterMs === undefined) return Date.now() + this.retryDelay(attempts);
+    const at = Date.now() + result.retryAfterMs;
+    this.cooling.set(chatId, at);
+    return at;
   }
   private retryDelay(attempts: number) {
     return this.t.channel === "telegram" ? 30000 : Math.min(3600000, 30000 * 2 ** Math.min(attempts, 7));
@@ -761,6 +780,7 @@ export class ChannelOnboarding<D extends ChannelDeps = ChannelDeps> {
               .run();
             continue;
           }
+          if (this.isCooling(row.chat_id)) continue;
           try {
             const result = await this.t.send(row);
             if (!result.delivered) {
@@ -769,7 +789,7 @@ export class ChannelOnboarding<D extends ChannelDeps = ChannelDeps> {
                 await this.d.sql.prepare(`UPDATE ${this.t.channel}_outbox SET sent=1,text='',reply_markup=NULL WHERE id=?`).bind(row.id).run();
               } else {
                 await this.d.sql.prepare(`UPDATE ${this.t.channel}_outbox SET attempts=attempts+1,next_at=? WHERE id=?`)
-                  .bind(Date.now() + (result.retryAfterMs ?? this.retryDelay(row.attempts)), row.id).run();
+                  .bind(this.retryAt(row.chat_id, result, row.attempts), row.id).run();
               }
               continue;
             }

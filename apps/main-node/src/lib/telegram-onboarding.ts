@@ -67,8 +67,13 @@ export class TelegramOnboarding extends ChannelOnboarding<TelegramDeps> {
           body: JSON.stringify({ chat_id: row.chat_id, text: row.text, ...(row.reply_markup ? { reply_markup: JSON.parse(row.reply_markup) } : {}) }),
           signal: AbortSignal.timeout(15000),
         });
-        const result = await r.json() as { ok: boolean; error_code?: number };
-        return { delivered: r.ok && result.ok, permanent: result.error_code === 403 };
+        const result = await r.json() as { ok: boolean; error_code?: number; parameters?: { retry_after?: number } };
+        const wait = Number(result.parameters?.retry_after);
+        return {
+          delivered: r.ok && result.ok,
+          permanent: result.error_code === 403,
+          ...(wait > 0 ? { retryAfterMs: wait * 1000 } : {}),
+        };
       },
     });
   }
