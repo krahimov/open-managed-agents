@@ -54,4 +54,21 @@ describe("Workspace settings on a server without members, limits or history", ()
     expect(await screen.findByText("Ada Lovelace")).toBeInTheDocument();
     expect(screen.queryByText("Members")).not.toBeInTheDocument();
   });
+
+  it("says a failed feature read is a failure, not that the server keeps no roles", async () => {
+    server.use(
+      http.get("*/v1/me", () => HttpResponse.json(ME)),
+      http.get("*/v1/server_features", () => HttpResponse.json({ error: "unavailable" }, { status: 503 })),
+    );
+    render(
+      <QueryClientProvider client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}>
+        <MemoryRouter>
+          <WorkspaceSettings />
+        </MemoryRouter>
+      </QueryClientProvider>,
+    );
+    // The hook asks twice before it gives up.
+    expect(await screen.findByText("Your access could not be loaded", undefined, { timeout: 4000 })).toBeInTheDocument();
+    expect(screen.queryByText(/keeps no workspace roles/)).not.toBeInTheDocument();
+  });
 });

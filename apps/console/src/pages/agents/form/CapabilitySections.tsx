@@ -24,18 +24,17 @@ import { useApi } from "@/lib/api";
 import {
   composioEntriesFromCatalog,
   composioLogoUrl,
-  filterComposioEntries,
   type ComposioIntegrationEntry,
-  type ComposioToolkitCatalogResponse,
 } from "@/lib/composio-integrations";
 import { MCP_REGISTRY, type McpRegistryEntry } from "@/lib/mcp-registry";
-import { useApiQuery } from "@/lib/useApiQuery";
+import { useComposioCatalog } from "@/lib/useComposioCatalog";
 import { cn } from "@/lib/utils";
 import { inlineLink } from "@/lib/links";
 
 import { AppIcon, CheckRow, FormSection, GroupLabel, OptionCard, PickSelect, RowBox } from "../../../components/agents/controls";
 import {
   AgentAvatar,
+  Callout,
   Chip,
   Combobox,
   EmptyState,
@@ -296,15 +295,18 @@ export function AppsSection({
       setSavingComposioKey(false);
     }
   };
-  const { data: catalogRes, isLoading: catalogLoading } = useApiQuery<ComposioToolkitCatalogResponse>(
-    "/v1/composio/toolkits?limit=500",
-    undefined,
-    { enabled: composioConfigured },
-  );
-  const catalogEntries = useMemo(() => composioEntriesFromCatalog(catalogRes), [catalogRes]);
-  const filtered = useMemo(() => filterComposioEntries(catalogEntries, search), [catalogEntries, search]);
-  const loading = composioStatusLoading || (composioConfigured && catalogLoading);
+  const catalog = useComposioCatalog({ enabled: composioConfigured, search });
+  const searching = !!search.trim();
+  // An app picked from a later page or a search stays listed, so it can be taken off again.
+  const filtered = useMemo(() => {
+    if (searching) return catalog.entries;
+    const listed = new Set(catalog.entries.map((e) => e.slug));
+    const picked = form.composioToolkits.filter((slug) => !listed.has(slug)).map((slug) => ({ slug }));
+    return [...composioEntriesFromCatalog({ items: picked }, []), ...catalog.entries];
+  }, [catalog.entries, form.composioToolkits, searching]);
+  const loading = composioStatusLoading || catalog.isLoading;
   const selectedCount = form.composioToolkits.length;
+  const shown = catalog.entries.length.toLocaleString();
 
   return (
     <FormSection
@@ -382,9 +384,22 @@ export function AppsSection({
       {composioConfigured && !loading && (
         <>
           <p className="text-xs text-fg-subtle" aria-live="polite">
-            {selectedCount} selected · {catalogEntries.length} available
-            {search.trim() ? ` · ${filtered.length} match "${search.trim()}"` : ""}
+            {selectedCount} selected · {catalog.hasMore ? `${shown} of ${catalog.total.toLocaleString()}` : shown}{" "}
+            {searching ? `match "${search.trim()}"` : "available"}
           </p>
+          {catalog.error != null && (
+            <Callout
+              tone="warning"
+              title="The full catalog could not be loaded"
+              action={
+                <Button type="button" variant="outline" size="sm" onClick={catalog.retry}>
+                  Try again
+                </Button>
+              }
+            >
+              {searching ? "Only the apps loaded so far were searched." : "Showing the apps loaded so far."}
+            </Callout>
+          )}
           {filtered.length === 0 ? (
             <EmptyState
               variant="plain"
@@ -468,6 +483,11 @@ export function AppsSection({
                 );
               })}
             </div>
+          )}
+          {catalog.hasMore && (
+            <Button type="button" variant="outline" size="sm" className="self-center" onClick={catalog.loadMore} loading={catalog.isLoadingMore}>
+              Load more
+            </Button>
           )}
         </>
       )}

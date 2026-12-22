@@ -8,8 +8,9 @@ import { MemoryRouter, Route, Routes } from "react-router";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { http, HttpResponse } from "msw";
 
-import { ApiError } from "../../lib/api";
+import { ApiError, setActiveTenantId } from "../../lib/api";
 import { server } from "../../mocks/server";
+import { blankDraft, draftStore } from "./draft";
 import { SessionStarter } from "./SessionStarter";
 
 const api = vi.hoisted(() => vi.fn());
@@ -38,6 +39,8 @@ beforeEach(() => {
   } catch {
     /* no storage */
   }
+  // Another scope puts the previous test's drafts out of memory.
+  draftStore.open("nobody", "");
   posts = [];
   onPost = (path) => (path === "/v1/sessions" ? { id: "sess-9" } : {});
   server.use(http.get("*/v1/server_features", () => HttpResponse.json({ features: ["workspace_access", "usage"] })));
@@ -56,12 +59,12 @@ beforeEach(() => {
   });
 });
 
-const mount = () =>
+const mount = (initialAgentId: string | undefined = "agent-1") =>
   render(
     <QueryClientProvider client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}>
       <MemoryRouter initialEntries={["/"]}>
         <Routes>
-          <Route path="/" element={<SessionStarter initialAgentId="agent-1" />} />
+          <Route path="/" element={<SessionStarter initialAgentId={initialAgentId || undefined} />} />
           <Route path="/sessions/:id" element={<div>SESSION PAGE</div>} />
           <Route path="*" element={<div>WRONG ROUTE</div>} />
         </Routes>
@@ -119,5 +122,88 @@ describe("SessionStarter attachments", () => {
     expect(notice).toHaveTextContent("Insufficient balance");
     expect(screen.queryByText("WRONG ROUTE")).toBeNull();
     expect(box.value).toBe("Summarise yesterday");
+  });
+});
+
+describe("who a session is sent to", () => {
+  const older = { ...agent, id: "agent-101", name: "Archivist" };
+  const box = () => screen.findByRole("textbox", { name: "Message to start a new session" });
+  const answer = (single: (path: string) => unknown, list: (path: string) => unknown = () => ({ data: [agent] })) => {
+    const base = api.getMockImplementation()!;
+    api.mockImplementation(async (path: string, init?: RequestInit) => {
+      if (!init?.method && path === "/v1/agents/agent-101") return single(path);
+      if (!init?.method && /^\/v1\/agents(\?|$)/.test(path)) return list(path);
+      return base(path, init);
+    });
+  };
+  const send = async () => {
+    await waitFor(() => expect(screen.getByRole("button", { name: "Send" })).toBeEnabled());
+    fireEvent.click(screen.getByRole("button", { name: "Send" }));
+    await screen.findByText("SESSION PAGE");
+  };
+
+  it("is the agent asked for, also when the directory does not list it yet", async () => {
+    let found: (a: unknown) => void = () => {};
+    answer(() => new Promise((resolve) => (found = resolve)));
+    mount("agent-101");
+    fireEvent.change(await box(), { target: { value: "hello" } });
+    await waitFor(() => expect(api).toHaveBeenCalledWith("/v1/agents/agent-101", expect.anything()));
+    expect(screen.getByRole("button", { name: "Send" })).toBeDisabled();
+    found(older);
+    expect(await screen.findByRole("combobox", { name: "Agent: Archivist" })).toBeInTheDocument();
+    await send();
+    expect(posts[0].body).toMatchObject({ agent: "agent-101" });
+  });
+
+  it("is found on a later page of the directory", async () => {
+    answer(
+      () => {
+        throw new Error("not asked for by id");
+      },
+      (path) => (path.includes("cursor=more") ? { data: [older] } : { data: [agent], next_cursor: "more" }),
+    );
+    mount("agent-101");
+    expect(await screen.findByRole("combobox", { name: "Agent: Archivist" })).toBeInTheDocument();
+  });
+
+  it.each([
+    ["gone", () => Promise.reject(new ApiError({ status: 404, message: "Agent not found", code: "not_found" })), "This agent is not in this workspace"],
+    ["archived", () => ({ ...older, archived_at: "2026-01-01T00:00:00Z" }), "Archivist is archived"],
+    ["unreadable", () => Promise.reject(new ApiError({ status: 503, message: "Down", code: "" })), "This agent could not be loaded"],
+  ])("is nobody while the agent asked for is %s, until another is chosen", async (_, single, title) => {
+    answer(single);
+    mount("agent-101");
+    fireEvent.change(await box(), { target: { value: "hello" } });
+    expect(await screen.findByText(title)).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Send" })).toBeDisabled();
+    fireEvent.keyDown(await box(), { key: "Enter" });
+    expect(posts).toEqual([]);
+
+    Element.prototype.scrollIntoView ??= () => {};
+    fireEvent.click(screen.getByRole("combobox", { name: "Choose an agent" }));
+    fireEvent.click(await screen.findByRole("option", { name: /Analyst/ }));
+    expect(await box()).toHaveValue("hello");
+    await send();
+    expect(posts[0].body).toMatchObject({ agent: "agent-1" });
+  });
+
+  it("does not bring another workspace's draft along", async () => {
+    setActiveTenantId("alpha");
+    draftStore.open("", "alpha");
+    draftStore.save({ ...blankDraft("agent-101"), text: "notes for alpha" });
+    setActiveTenantId("beta");
+    answer(() => Promise.reject(new ApiError({ status: 404, message: "Agent not found", code: "not_found" })));
+    mount("");
+    expect(await screen.findByRole("combobox", { name: "Agent: Analyst" })).toBeInTheDocument();
+    expect(await box()).toHaveValue("");
+    setActiveTenantId(null);
+  });
+
+  it("opens on the default when the agent used last is gone and nothing is written", async () => {
+    draftStore.open("", "");
+    draftStore.setRecipient("agent-101");
+    answer(() => Promise.reject(new ApiError({ status: 404, message: "Agent not found", code: "not_found" })));
+    mount("");
+    expect(await screen.findByRole("combobox", { name: "Agent: Analyst" })).toBeInTheDocument();
   });
 });

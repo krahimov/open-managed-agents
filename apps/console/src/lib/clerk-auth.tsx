@@ -43,8 +43,22 @@ export async function getClerkBearerToken(): Promise<string | null> {
   }
 }
 
+let clerkSignOut: (() => Promise<void>) | null = null;
+
+/** End the Clerk session. The better-auth client knows nothing of it. */
+export async function signOutOfClerk(): Promise<void> {
+  if (!clerkSignOut) throw new Error("Sign-in is still loading. Try again in a moment.");
+  await clerkSignOut();
+}
+
 function ClerkTokenBridge() {
-  const { getToken } = useClerkAuth();
+  const { getToken, signOut } = useClerkAuth();
+  useEffect(() => {
+    clerkSignOut = () => signOut();
+    return () => {
+      clerkSignOut = null;
+    };
+  }, [signOut]);
   useEffect(() => {
     setClerkTokenGetter(() => getToken());
     return () => setClerkTokenGetter(null);

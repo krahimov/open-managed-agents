@@ -87,9 +87,13 @@ export function deriveSpans(
       if (typeof cid === "string") customResults.set(cid, { t, e });
     }
     else if (e.type === "span.model_request_end") {
-      const data = (e.data as { model_request_start_id?: string; model_usage?: { input_tokens: number; output_tokens: number; cache_read_input_tokens?: number; cache_creation_input_tokens?: number }; finish_reason?: string } | undefined);
-      const sid = (e as { model_request_start_id?: string }).model_request_start_id ?? data?.model_request_start_id;
-      const entry = { t, e, usage: data?.model_usage, finishReason: data?.finish_reason };
+      // On the event itself; nested under `data` in older logs.
+      type ModelEnd = { model_request_start_id?: string; model_usage?: { input_tokens: number; output_tokens: number; cache_read_input_tokens?: number; cache_creation_input_tokens?: number }; finish_reason?: string; is_error?: boolean };
+      const top = e as ModelEnd;
+      const data = e.data as ModelEnd | undefined;
+      const sid = top.model_request_start_id ?? data?.model_request_start_id;
+      const failed = top.is_error ?? data?.is_error;
+      const entry = { t, e, usage: top.model_usage ?? data?.model_usage, finishReason: failed ? "error" : (top.finish_reason ?? data?.finish_reason) };
       modelEndsFifo.push(entry);
       if (sid) modelEndsById.set(sid, entry);
     }
@@ -465,13 +469,18 @@ export function bucketIntoTurns(events: Event[]): Turn[] {
       continue;
     }
     current.events.push(e);
-    if (e.type === "session.status_idle") {
+    if (e.type === "session.status_running" && current.status === "errored") {
+      // Tried again within the same turn: how it ends is open once more.
+      current.status = "running";
+      current.endedAt = undefined;
+    } else if (e.type === "session.status_idle") {
       // Parked on requires_action: the turn waits on a person's decision,
       // or on the app for a custom tool's result. Either way it has not
       // completed; the next turn starts with the answer.
       const stop = (e as { stop_reason?: { type?: string; action_type?: string; event_ids?: unknown } }).stop_reason;
       const parked = stop?.type === "requires_action" || stop?.action_type === "tool_confirmation" || stop?.action_type === "custom_tool_result";
-      if (!parked) current.status = "completed";
+      // The runtime idles after a failed turn as well: it ended, it did not complete.
+      if (!parked) current.status = current.status === "errored" ? "errored" : "completed";
       else if (stop?.action_type === "custom_tool_result") current.status = "awaiting_client";
       else if (stop?.action_type === "tool_confirmation") current.status = "approval";
       else {

@@ -33,12 +33,23 @@ export function ListToolbar({
   className?: string;
 }) {
   return (
-    <div className={cn("flex w-full min-w-0 items-center gap-2", className)}>
-      {search && <SearchInput {...search} />}
+    // On a phone the chips get a row of their own under the search, and wrap:
+    // beside it there is no room for even one.
+    <div className={cn("flex w-full min-w-0 items-center gap-2", search && filters && "max-md:flex-wrap", className)}>
+      {search && <SearchInput {...search} className={cn("max-md:w-auto max-md:min-w-0 max-md:flex-1", search.className)} />}
       {/* Chips never slide under the controls on the right: on a narrow panel
           the row of chips scrolls, and the summary waits for a wider one. */}
-      {filters && <div className="no-scrollbar -my-1 flex min-w-0 items-center gap-1.5 overflow-x-auto py-1">{filters}</div>}
-      <div className="flex-1" />
+      {filters && (
+        <div
+          className={cn(
+            "no-scrollbar -my-1 flex min-w-0 items-center gap-1.5 overflow-x-auto py-1",
+            search && "max-md:order-last max-md:w-full max-md:flex-wrap",
+          )}
+        >
+          {filters}
+        </div>
+      )}
+      <div className={cn("flex-1", search && "max-md:hidden")} />
       {summary && (
         <span className={cn("hidden shrink-0 text-small text-fg-subtle", filters ? "xl:inline" : "md:inline")}>{summary}</span>
       )}

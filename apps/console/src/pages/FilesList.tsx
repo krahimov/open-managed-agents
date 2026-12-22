@@ -9,9 +9,9 @@
  * GET /v1/files follows the Anthropic Files API shape: `before_id` as the
  * cursor and `has_more` on the page. The Session filter is the server's
  * `scope_id`; the search narrows the files loaded so far, because the
- * endpoint has no name filter. Pages are large (1000): the Node server
- * ignores the cursor and always answers `has_more: false`, so a small page
- * would be all the list ever showed.
+ * endpoint has no name filter. Pages are large (1000) so that it covers most
+ * workspaces whole; where older files remain, the page says so and offers
+ * to search them too.
  *
  * Upload puts files in Files (POST /v1/files, the same call the message
  * box makes), in the session the list is filtered to when it is; from
@@ -42,6 +42,7 @@ import {
 import { FilePanel } from "@/components/files/FilePanel";
 import { MAX_ATTACHMENT_MEGABYTES } from "@/components/files/refusal";
 import { OverflowTip } from "@/components/OverflowTip";
+import { usePageColumn } from "@/components/Page";
 import { downloadFile, fileKind } from "@/components/files/files";
 import { ResourceIdentity, formatBytes } from "@/components/resources/ResourceBits";
 import { ResourceListError } from "@/components/resources/ResourceListError";
@@ -51,6 +52,7 @@ import { copyText } from "@/lib/clipboard";
 import { countWords, plural, toDate } from "@/lib/format";
 import { sessionTitle } from "@/lib/sessions";
 import { useApiQuery, useInfiniteApiQuery, useQuietQuery } from "@/lib/useApiQuery";
+import { cn } from "@/lib/utils";
 import type { SessionRecord as Session } from "@/types/session";
 import { withReason } from "@/lib/failure-text";
 
@@ -108,6 +110,7 @@ function FileTypeTile({ file }: { file: FileRecord }) {
 
 export function FilesList() {
   const { api } = useApi();
+  const column = usePageColumn("wide");
   const [sessionId, setSessionId] = useState<string>(ALL_SESSIONS);
   const [search, setSearch] = useState("");
   const [openId, setOpenId] = useState<string | null>(null);
@@ -301,7 +304,7 @@ export function FilesList() {
   const summary = isLoading
     ? undefined
     : query
-      ? `${rows.length.toLocaleString()} of ${plural(items.length, "file")}${hasMore ? " loaded" : ""}`
+      ? `${rows.length.toLocaleString()} of ${hasMore ? `the newest ${plural(items.length, "file")}` : plural(items.length, "file")}`
       : rows.length > 0
         ? `${countWords(rows.length, hasMore, "file")} · ${formatBytes(totalBytes)}`
         : undefined;
@@ -319,14 +322,25 @@ export function FilesList() {
     </FilterChip>
   );
 
+  // While searching, older files are read when asked for: a search with few
+  // matches would otherwise pull in every page at once.
+  const searchOlder = (
+    <Button variant="outline" onClick={loadMore} loading={isLoadingMore} loadingLabel="Searching…">
+      Search older files
+    </Button>
+  );
+
   const empty = query
     ? {
         title: `No files match “${search.trim()}”`,
-        body: hasMore ? "Only the files loaded so far were searched. Clear the search to keep loading." : "Check the spelling, or clear the search.",
+        body: hasMore ? `Only the newest ${plural(items.length, "file")} were searched. There are older ones.` : "Check the spelling, or clear the search.",
         action: (
-          <Button variant="outline" onClick={() => setSearch("")}>
-            Clear search
-          </Button>
+          <div className="flex flex-wrap justify-center gap-2">
+            {hasMore && searchOlder}
+            <Button variant="outline" onClick={() => setSearch("")}>
+              Clear search
+            </Button>
+          </div>
         ),
       }
     : sessionId
@@ -368,6 +382,14 @@ export function FilesList() {
       emptySubtitle={empty.body}
       emptyAction={empty.action}
     >
+      {query && hasMore && rows.length > 0 && (
+        <div className={column.outer}>
+          <div role="status" className={cn(column.inner, "-mt-10 flex flex-wrap items-center justify-center gap-3 pb-16 text-small text-fg-muted")}>
+            <span>Only the newest {plural(items.length, "file")} were searched.</span>
+            {searchOlder}
+          </div>
+        </div>
+      )}
       <FilePanel
         file={open}
         session={open?.scope_id ? sessionById.get(open.scope_id) : undefined}

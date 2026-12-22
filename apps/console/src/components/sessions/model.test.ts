@@ -3,7 +3,7 @@ import { describe, expect, it } from "vitest";
 import type { Event } from "@/lib/events";
 import { sessionTitle } from "@/lib/sessions";
 
-import { briefFailures, buildConversation, grantedRequestIds, handoffKey, handoffKeyOf, resultImages, resultText, summarizeUsage, type Block, type Conversation, type ToolCall } from "./model";
+import { briefFailures, buildConversation, countModelCalls, grantedRequestIds, handoffKey, handoffKeyOf, resultImages, resultText, summarizeUsage, type Block, type Conversation, type ToolCall } from "./model";
 
 const events = (list: Array<Record<string, unknown>>): Event[] =>
   list.map((e, i) => ({ id: `e${i}`, seq: i + 1, ts: 1_800_000_000_000 + i * 1000, ...e })) as unknown as Event[];
@@ -482,5 +482,24 @@ describe("a tool result's pictures", () => {
     expect(resultImages(result([image({ type: "url", url: "javascript:alert(1)" })]))).toEqual([]);
     expect(resultImages(result([image({ type: "url", url: "http://insecure.example/a.png" })]))).toEqual([]);
     expect(resultImages(undefined)).toEqual([]);
+  });
+});
+
+describe("countModelCalls", () => {
+  const start = (id?: string) => ({ type: "span.model_request_start", ...(id ? { id } : {}) }) as Event;
+  const end = (id?: string) => ({ type: "span.model_request_end", ...(id ? { model_request_start_id: id } : {}) }) as Event;
+
+  it("counts a finished call once and a call with no end as made but cut off", () => {
+    expect(countModelCalls([start("a"), end("a")])).toEqual({ modelCalls: 1, openModelCalls: 0 });
+    expect(countModelCalls([start("a"), end("a"), start("b"), { type: "span.model_first_token", model_request_start_id: "b" } as unknown as Event])).toEqual({
+      modelCalls: 2,
+      openModelCalls: 1,
+    });
+    expect(countModelCalls([])).toEqual({ modelCalls: 0, openModelCalls: 0 });
+  });
+
+  it("pairs older ends that do not name their start, and counts an end whose start is not in the log", () => {
+    expect(countModelCalls([start("a"), end(), start(), end()])).toEqual({ modelCalls: 2, openModelCalls: 0 });
+    expect(countModelCalls([end("elsewhere")])).toEqual({ modelCalls: 1, openModelCalls: 0 });
   });
 });

@@ -432,7 +432,11 @@ export function AgentsList() {
       <AgentFormDialog
         open={showCreate}
         onClose={() => setShowCreate(false)}
-        onCreated={refreshAgents}
+        onCreated={() => {
+          refreshAgents();
+          // The directory every agent picker reads is a separate query.
+          void qc.invalidateQueries({ queryKey: ["/v1/agents"] });
+        }}
         allAgents={allAgents}
         customSkills={customSkills}
         modelCards={modelCards}

@@ -31,12 +31,16 @@ import { Skeleton } from "./Skeleton";
  */
 export function AgentPicker({
   value,
+  record,
   onChange,
   placeholder = "Choose an agent",
   align = "start",
   className,
 }: {
   value: string | null;
+  /** The agent `value` names, when the caller already has it: one created a
+   *  moment ago may not be in the directory yet. */
+  record?: AgentRecord;
   onChange: (id: string, agent: AgentRecord) => void;
   placeholder?: string;
   align?: "start" | "center" | "end";
@@ -57,7 +61,7 @@ export function AgentPicker({
         }),
     [agents, byAgent],
   );
-  const selected = value ? agents.find((a) => a.id === value) : undefined;
+  const selected = value ? (agents.find((a) => a.id === value) ?? (record?.id === value ? record : undefined)) : undefined;
 
   return (
     <Popover open={open} onOpenChange={setOpen}>

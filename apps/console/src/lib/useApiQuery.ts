@@ -7,7 +7,7 @@ import {
   type UseMutationOptions,
   type UseQueryOptions,
 } from "@tanstack/react-query";
-import { useCallback, useMemo } from "react";
+import { useCallback, useMemo, useRef } from "react";
 import { ApiError, useApi } from "./api";
 import { reportReadFailure } from "./read-failures";
 
@@ -52,6 +52,9 @@ function isFinal(error: unknown): boolean {
   if (!(error instanceof ApiError)) return false;
   return error.status >= 400 && error.status < 500 && error.status !== 408 && error.status !== 429;
 }
+
+/** The server's answer to a page cursor it does not know (GET /v1/files: the row was deleted). */
+const isLostCursor = (error: unknown): boolean => error instanceof ApiError && error.status === 400;
 
 /**
  * The retry rule for reads: the client's own count (one retry, none in
@@ -106,7 +109,18 @@ export interface ApiQueryOpts<T> {
   staleTime?: number;
   /** Useful for things like polling; supply a number in ms or a fn. */
   refetchInterval?: UseQueryOptions<T>["refetchInterval"];
+  /** For a list that has to be whole: follow `next_cursor` to the last page
+   *  and return every row in `data`. The server caps a page at 100 whatever
+   *  `limit` asks for. Callers sharing a path and params must agree on it. */
+  allPages?: boolean;
+  /** What to send instead of `params`, read as each request goes out. For a
+   *  window that moves ("the last 24 hours"): `params` names it and stays the
+   *  cache identity, so a poll or a refresh asks for the window as it is now. */
+  requestParams?: () => Record<string, string | undefined>;
 }
+
+/** Stops a server that keeps answering with a cursor. */
+const MAX_PAGES = 50;
 
 export function useApiQuery<T>(
   path: string | null | undefined,
@@ -132,8 +146,18 @@ export function useApiQuery<T>(
       // `enabled: false` already short-circuits TQ; this guard is just a
       // safety net for the type system since `path` may be nullable.
       if (!path) throw new Error("useApiQuery: path is required");
+      const sent = opts.requestParams?.() ?? normalizedParams;
       try {
-        return await api<T>(buildUrl(path, normalizedParams), { signal, silentErrors: true });
+        const first = await api<T>(buildUrl(path, sent), { signal, silentErrors: true });
+        if (!opts.allPages) return first;
+        const rows = [...((first as PageResponse<unknown>).data ?? [])];
+        let cursor = (first as PageResponse<unknown>).next_cursor;
+        for (let page = 1; cursor && page < MAX_PAGES; page += 1) {
+          const next: PageResponse<unknown> = await api(buildUrl(path, sent, { cursor }), { signal, silentErrors: true });
+          rows.push(...next.data);
+          cursor = next.next_cursor;
+        }
+        return { ...first, data: rows, next_cursor: cursor };
       } catch (err) {
         if (typeof err === "object" && err !== null && client.getQueryData(queryKey) !== undefined) refreshFailures.add(err);
         throw err;
@@ -230,8 +254,9 @@ export function useInfiniteApiQuery<T>(
         // A failed refresh of a list that is on screen is not reported. A
         // failed "load more" is: `pageParam` is set, and the rows asked for
         // are missing.
-        const refreshing = pageParam === undefined && client.getQueryData(queryKey) !== undefined;
-        if (refreshing && typeof err === "object" && err !== null) refreshFailures.add(err);
+        // So is a cursor the server no longer knows: `loadMore` recovers from it.
+        const quiet = (pageParam === undefined && client.getQueryData(queryKey) !== undefined) || (pageParam !== undefined && isLostCursor(err));
+        if (quiet && typeof err === "object" && err !== null) refreshFailures.add(err);
         throw err;
       }
     },
@@ -258,11 +283,20 @@ export function useInfiniteApiQuery<T>(
     return pages.flatMap((p) => p.data);
   }, [query.data]);
 
+  const lostCursor = useRef<unknown>(undefined);
   const loadMore = useCallback(() => {
-    if (query.hasNextPage && !query.isFetchingNextPage) {
-      void query.fetchNextPage();
-    }
-  }, [query]);
+    if (!query.hasNextPage || query.isFetchingNextPage) return;
+    const pages = query.data?.pages ?? [];
+    const cursor = getNextCursor(pages[pages.length - 1]);
+    void query.fetchNextPage().then((after) => {
+      // The row the cursor names was deleted meanwhile. The rows on screen
+      // are out of date, so read them again; that gives a cursor that works.
+      // Once per cursor: a server that refuses every cursor is not asked forever.
+      if (!isLostCursor(after.error) || lostCursor.current === cursor) return;
+      lostCursor.current = cursor;
+      void query.refetch();
+    });
+  }, [query, getNextCursor]);
 
   const refresh = useCallback(() => {
     void query.refetch();

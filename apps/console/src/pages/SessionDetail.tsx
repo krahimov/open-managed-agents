@@ -112,6 +112,9 @@ export function SessionDetail() {
   /** The history could not be read. With no events on screen this is an
    *  "unavailable" state with a retry, never "nothing has been said yet". */
   const [historyError, setHistoryError] = useState<Error | null>(null);
+  /** The live stream has delivered: it replays the whole log, so what the
+   *  history read missed is here anyway. */
+  const [streamDelivers, setStreamDelivers] = useState(false);
   const [events, setEvents] = useState<Event[]>([]);
   /** In-flight assistant streams keyed by message_id. Each entry holds
    *  the deltas accumulated so far. Wiped on the matching agent.message
@@ -209,6 +212,37 @@ export function SessionDetail() {
   const [pendingByEventId, setPendingByEventId] = useState<Map<string, PendingEntry>>(new Map());
   const [showTrajectory, setShowTrajectory] = useState(false);
   const seenKeys = useRef(new Set<string>());
+  /** Queued inputs that are queued no longer, by event id: promoted into the
+   *  log, or cancelled. A pending frame or snapshot that arrives later
+   *  (a slow GET, a reconnect that missed the promotion) is out of date. */
+  const settledInputs = useRef(new Set<string>());
+  const settleInput = (eventId: string) => {
+    settledInputs.current.add(eventId);
+    setPendingByEventId((prev) => {
+      if (!prev.has(eventId)) return prev;
+      const next = new Map(prev);
+      next.delete(eventId);
+      return next;
+    });
+  };
+  /** Each in-flight stream's thread, and how far the log had got when it
+   *  began, by its message, thinking or tool call id. */
+  const streamOrigin = useRef(new Map<string, { thread: string; afterSeq: number }>());
+  const lastSeq = useRef(-1);
+  const noteStream = (streamId: string, ev: Event) => {
+    if (streamOrigin.current.has(streamId)) return;
+    const thread = (ev as { session_thread_id?: string }).session_thread_id ?? "sthr_primary";
+    streamOrigin.current.set(streamId, { thread, afterSeq: lastSeq.current });
+  };
+  const dropStreams = (ended: (streamId: string) => boolean) => {
+    const without = <T,>(prev: Map<string, T>) => {
+      const next = new Map([...prev].filter(([streamId]) => !ended(streamId)));
+      return next.size === prev.size ? prev : next;
+    };
+    setStreams(without);
+    setThinkingStreams(without);
+    setToolInputStreams(without);
+  };
   const abortRef = useRef<AbortController | null>(null);
 
   // Dedup key for SSE re-delivery + initial-fetch overlap: lib/event-key.
@@ -226,6 +260,7 @@ export function SessionDetail() {
     // same message_id and replaces the in-flight render.
     if (ev.type === "agent.message_stream_start" && ev.message_id) {
       const mid = ev.message_id;
+      noteStream(mid, ev);
       setStreams((prev) => {
         if (prev.has(mid)) return prev;
         const next = new Map(prev);
@@ -236,6 +271,7 @@ export function SessionDetail() {
     }
     if (ev.type === "agent.message_chunk" && ev.message_id && typeof ev.delta === "string") {
       const mid = ev.message_id;
+      noteStream(mid, ev);
       const delta = ev.delta;
       setStreams((prev) => {
         const next = new Map(prev);
@@ -247,9 +283,10 @@ export function SessionDetail() {
     if (ev.type === "agent.message_stream_end") {
       // Hold the in-flight render until the canonical agent.message
       // arrives — keeps UI stable through the brief gap between the
-      // SSE stream_end and the events-log commit. If the run was
-      // aborted/interrupted, the canonical event will land via the
-      // recovery path and clean up the same way.
+      // SSE stream_end and the events-log commit. An aborted one is
+      // dropped now: on Node no canonical event follows it, and Cloudflare
+      // sends what it kept of the message before this.
+      if (ev.status === "aborted") dropStreams((streamId) => streamId === ev.message_id);
       return;
     }
 
@@ -258,6 +295,7 @@ export function SessionDetail() {
     // agent.thinking with same thinking_id closes it.
     if (ev.type === "agent.thinking_stream_start" && typeof ev.thinking_id === "string") {
       const tid = ev.thinking_id;
+      noteStream(tid, ev);
       setThinkingStreams((prev) => {
         if (prev.has(tid)) return prev;
         const next = new Map(prev);
@@ -268,6 +306,7 @@ export function SessionDetail() {
     }
     if (ev.type === "agent.thinking_chunk" && typeof ev.thinking_id === "string" && typeof ev.delta === "string") {
       const tid = ev.thinking_id;
+      noteStream(tid, ev);
       const delta = ev.delta;
       setThinkingStreams((prev) => {
         const next = new Map(prev);
@@ -276,13 +315,17 @@ export function SessionDetail() {
       });
       return;
     }
-    if (ev.type === "agent.thinking_stream_end") return;
+    if (ev.type === "agent.thinking_stream_end") {
+      if (ev.status === "aborted") dropStreams((streamId) => streamId === ev.thinking_id);
+      return;
+    }
 
     // Tool-input stream lifecycle. The accumulated string is partial
     // JSON; once tool_use lands with the same id, drop the in-flight
     // render and let the EventBubble's collapsed tool widget take over.
     if (ev.type === "agent.tool_use_input_stream_start" && ev.tool_use_id) {
       const tid = ev.tool_use_id;
+      noteStream(tid, ev);
       const name = (ev as { tool_name?: string }).tool_name;
       setToolInputStreams((prev) => {
         if (prev.has(tid)) return prev;
@@ -304,7 +347,10 @@ export function SessionDetail() {
       });
       return;
     }
-    if (ev.type === "agent.tool_use_input_stream_end") return;
+    if (ev.type === "agent.tool_use_input_stream_end") {
+      if (ev.status === "aborted") dropStreams((streamId) => streamId === ev.tool_use_id);
+      return;
+    }
 
     // Canonical agent.message lands → drop the in-flight render so
     // we don't double-show the same content.
@@ -352,6 +398,22 @@ export function SessionDetail() {
     const key = eventKey(ev);
     if (seenKeys.current.has(key)) return;
     seenKeys.current.add(key);
+    if (ev.seq !== undefined) lastSeq.current = Math.max(lastSeq.current, ev.seq);
+
+    // The turn is over: whatever it was still writing will never be
+    // finished. Only what began before this event, and on its thread: the
+    // history read can deliver an old turn's end while a new one streams.
+    if (ev.type === "session.status_idle" || ev.type === "session.status_terminated" || ev.type === "session.error") {
+      const thread = (ev as { session_thread_id?: string }).session_thread_id ?? "sthr_primary";
+      const ended = new Set<string>();
+      for (const [streamId, origin] of streamOrigin.current) {
+        if (origin.thread === thread && (ev.seq === undefined || ev.seq > origin.afterSeq)) ended.add(streamId);
+      }
+      if (ended.size > 0) dropStreams((streamId) => ended.has(streamId));
+    }
+    // A queued input is in the log now. Its promotion frame is live only, so
+    // a reconnect sees just this.
+    if (ev.type.startsWith("user.") && ev.id) settleInput(ev.id);
 
     if (ev.type === "session.status_running") setStatus("running");
     if (ev.type === "session.status_idle") setStatus("idle");
@@ -392,7 +454,7 @@ export function SessionDetail() {
         inner && (inner as { content?: Array<{ type?: string; text?: string }> }).content
           ?.find((c) => c.type === "text")?.text;
       if (innerText) setLocalPending((cur) => (cur?.match === innerText ? null : cur));
-      if (p.event_id) {
+      if (p.event_id && !settledInputs.current.has(p.event_id)) {
         setPendingByEventId((prev) => {
           const next = new Map(prev);
           next.set(p.event_id, {
@@ -409,28 +471,9 @@ export function SessionDetail() {
       // event arrives separately at drain time.
       return;
     }
-    if (ev.type === "system.user_message_promoted") {
+    if (ev.type === "system.user_message_promoted" || ev.type === "system.user_message_cancelled") {
       const p = ev as unknown as { event_id?: string };
-      if (p.event_id) {
-        setPendingByEventId((prev) => {
-          if (!prev.has(p.event_id!)) return prev;
-          const next = new Map(prev);
-          next.delete(p.event_id!);
-          return next;
-        });
-      }
-      return;
-    }
-    if (ev.type === "system.user_message_cancelled") {
-      const p = ev as unknown as { event_id?: string };
-      if (p.event_id) {
-        setPendingByEventId((prev) => {
-          if (!prev.has(p.event_id!)) return prev;
-          const next = new Map(prev);
-          next.delete(p.event_id!);
-          return next;
-        });
-      }
+      if (p.event_id) settleInput(p.event_id);
       return;
     }
     // user.interrupt also clears the outbox client-side (server emits
@@ -531,15 +574,18 @@ export function SessionDetail() {
       if (currentId.current === sessionId) setSessionMeta((prev) => ({ ...prev, vaults }));
     });
   };
-  const loadTrajectory = (sessionId: string) => {
-    setTrajectory("loading");
+  /** `quiet` keeps the last one on screen until the new one is here. */
+  const trajectoryReads = useRef(0);
+  const loadTrajectory = (sessionId: string, quiet = false) => {
+    const read = ++trajectoryReads.current;
+    if (!quiet) setTrajectory("loading");
     setTrajectoryFault(null);
     api<Trajectory>(`/v1/sessions/${sessionId}/trajectory`, { silentErrors: true })
       .then((t) => {
-        if (currentId.current === sessionId) setTrajectory(t);
+        if (currentId.current === sessionId && read === trajectoryReads.current) setTrajectory(t);
       })
       .catch((err) => {
-        if (currentId.current !== sessionId) return;
+        if (currentId.current !== sessionId || read !== trajectoryReads.current) return;
         setTrajectory("error");
         setTrajectoryFault(err instanceof ApiError && err.status === 404 ? null : err instanceof Error ? err : new Error(String(err)));
       });
@@ -557,6 +603,9 @@ export function SessionDetail() {
     // URL until the SSE refill catches up. Hard refresh works because
     // it re-mounts the whole tree from a fresh state. Reported 2026-05-13.
     seenKeys.current.clear();
+    settledInputs.current.clear();
+    streamOrigin.current.clear();
+    lastSeq.current = -1;
     setEvents([]);
     setStreams(new Map());
     setThinkingStreams(new Map());
@@ -567,6 +616,7 @@ export function SessionDetail() {
     setLoadError(null);
     setHistoryLoaded(false);
     setHistoryError(null);
+    setStreamDelivers(false);
     setLinear(null);
     setSlack(null);
     setMissionId(null);
@@ -615,6 +665,9 @@ export function SessionDetail() {
         }
       });
 
+    const abort = new AbortController();
+    abortRef.current = abort;
+
     // Load history. The /events endpoint wraps each event as { seq, type, ts,
     // data }; promote seq + ts onto the inner event so timeline has them.
     // Paginate ASC from seq 0 in pages of 200 — long sessions stream older
@@ -635,21 +688,26 @@ export function SessionDetail() {
             has_more?: boolean;
             next_page?: string | null;
           }>(`/v1/sessions/${id}/events?limit=${pageLimit}&order=asc&after_seq=${afterSeq}`, { silentErrors: true });
+          // Another session is on the page by now: these are not its events.
+          if (abort.signal.aborted) return;
+          let pageEnd = afterSeq;
           for (const e of res.data) {
             const inner = e.data || (e as unknown as Event);
             if (e.ts && !inner.ts) inner.ts = e.ts;
             if (e.seq !== undefined && inner.seq === undefined) inner.seq = e.seq;
+            pageEnd = Math.max(pageEnd, e.seq ?? inner.seq ?? -1);
             addEvent(inner);
           }
           setHistoryLoaded(true);
-          if (!res.has_more || !res.next_page) break;
-          // next_page is "seq_<n>" per session-do.ts:1568.
-          const m = /^seq_(\d+)$/.exec(res.next_page);
-          if (!m) break;
-          const nextAfter = parseInt(m[1], 10);
-          if (!Number.isFinite(nextAfter) || nextAfter <= afterSeq) break;
+          if (!res.has_more) break;
+          // next_page is "seq_<n>" on Cloudflare (session-do.ts). Node sends
+          // has_more alone, and the next page starts after the last row.
+          const m = /^seq_(\d+)$/.exec(res.next_page ?? "");
+          const nextAfter = m ? parseInt(m[1], 10) : pageEnd;
+          if (nextAfter <= afterSeq) throw new Error("The server has more of this session's history but did not say where it continues.");
           afterSeq = nextAfter;
         } catch (err) {
+          if (abort.signal.aborted) return;
           setHistoryError(err instanceof Error ? err : new Error(String(err)));
           setHistoryLoaded(true);
           break;
@@ -658,17 +716,22 @@ export function SessionDetail() {
     })();
 
     // Connect SSE
-    const abort = new AbortController();
-    abortRef.current = abort;
-    streamEvents(id, addEvent, abort.signal);
+    streamEvents(
+      id,
+      (event) => {
+        setStreamDelivers(true);
+        addEvent(event);
+      },
+      abort.signal,
+    );
 
     // Lazy-fetch the Trajectory envelope so the header chips have the
     // outcome + reward to show. Decoupled from session/events fetches —
     // trajectory builds on-demand off the events log, so a 5xx here is
-    // independent of session metadata loading. We do this once per
-    // session id and let the user reopen the page to refresh. Live
-    // sessions intentionally don't poll: trajectory.outcome === "running"
-    // is fine, the StatusPill already shows the live status.
+    // independent of session metadata loading. It is read again when a turn
+    // ends and when the viewer opens. Live sessions intentionally don't
+    // poll: trajectory.outcome === "running" is fine, the StatusPill already
+    // shows the live status.
     loadTrajectory(id);
 
     // Threads list (primary + sub-agent). Primary is always present
@@ -706,18 +769,25 @@ export function SessionDetail() {
       }>;
     }>(`/v1/sessions/${id}/pending`, { silentErrors: true })
       .then((res) => {
-        const next = new Map<string, PendingEntry>();
-        for (const r of res.data ?? []) {
-          if (!r.event_id) continue;
-          next.set(r.event_id, {
-            event_id: r.event_id,
-            pending_seq: r.pending_seq,
-            enqueued_at: r.enqueued_at,
-            session_thread_id: r.session_thread_id,
-            event: r.data,
-          });
-        }
-        if (next.size > 0) setPendingByEventId(next);
+        if (abort.signal.aborted) return;
+        // The stream may be ahead of this snapshot: it only adds what the
+        // stream has not already said, one way or the other.
+        const rows = (res.data ?? []).filter((r) => r.event_id && !settledInputs.current.has(r.event_id));
+        if (rows.length === 0) return;
+        setPendingByEventId((prev) => {
+          const next = new Map(prev);
+          for (const r of rows) {
+            if (next.has(r.event_id)) continue;
+            next.set(r.event_id, {
+              event_id: r.event_id,
+              pending_seq: r.pending_seq,
+              enqueued_at: r.enqueued_at,
+              session_thread_id: r.session_thread_id,
+              event: r.data,
+            });
+          }
+          return next;
+        });
       })
       .catch(() => {/* leave empty */});
 
@@ -849,6 +919,12 @@ export function SessionDetail() {
   useEffect(() => {
     if (id && status === "idle") void refreshSessionOutputs(id);
   }, [id, status]);
+  // The trajectory read before this turn says "running" and lacks its events.
+  const wasRunning = useRef(false);
+  useEffect(() => {
+    if (id && status === "idle" && wasRunning.current) loadTrajectory(id, !showTrajectory);
+    wasRunning.current = status === "running";
+  }, [id, status]); // eslint-disable-line react-hooks/exhaustive-deps
 
   // ── What a person can do when the session is waiting on them ──
   const ops = useSessionOperations(id);
@@ -1267,7 +1343,11 @@ export function SessionDetail() {
         stopping={interrupting}
         onStop={() => void interrupt()}
         onSaveAsEval={() => setShowSaveAsEval(true)}
-        onOpenTrajectory={() => setShowTrajectory(true)}
+        onOpenTrajectory={() => {
+          // Read again: what is downloaded is the session as it is now.
+          reloadTrajectory();
+          setShowTrajectory(true);
+        }}
         trajectoryDisabled={trajectory === undefined || trajectory === "loading"}
         onShowFiles={() => {
           if (detailsInline) setPanelPref(true);
@@ -1316,6 +1396,17 @@ export function SessionDetail() {
           </div>
         ) : view === "chat" ? (
           <>
+            {historyError && !streamDelivers && !conversationLoading && (
+              <div className="shrink-0 px-6 pt-4">
+                <QueryProblem
+                  compact
+                  className={COLUMN}
+                  title="Part of this session's history could not be loaded"
+                  error={historyError}
+                  retry={() => setLoadAttempt((n) => n + 1)}
+                />
+              </div>
+            )}
             {/* The conversation. <Conversation> pins to the latest message
                 while you are at the bottom and offers "jump to latest" the
                 moment you scroll up. */}

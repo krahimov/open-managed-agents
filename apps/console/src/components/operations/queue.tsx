@@ -260,7 +260,7 @@ export function FailureCard({ entry, actions }: { entry: FailureEntry; actions: 
           </q>
         </p>
       )}
-      {reading.raw && <ProviderResponse>{reading.raw}</ProviderResponse>}
+      {reading.raw && <ProviderResponse label={reading.rawLabel}>{reading.raw}</ProviderResponse>}
       <ActionProblem actions={actions} scope={entry.key} />
     </EventCard>
   );

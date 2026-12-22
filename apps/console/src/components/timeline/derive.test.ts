@@ -173,3 +173,35 @@ describe("bucketIntoTurns", () => {
     expect(approval.map((t) => t.status)).toEqual(["approval"]);
   });
 });
+
+describe("a turn that failed", () => {
+  const failed = () => [
+    at({ type: "user.message" }),
+    at({ type: "session.status_running" }),
+    at({ type: "span.model_request_start", id: "s1" }),
+    at({ type: "span.model_request_end", model_request_start_id: "s1", finish_reason: "error", is_error: true }),
+    at({ type: "session.error", error: "harness_turn_failed", message: "provider unavailable" }),
+    // The runtime idles after every turn, failed ones too.
+    at({ type: "session.status_idle" }),
+  ];
+
+  it("stays failed through the idle that follows", () => {
+    expect(bucketIntoTurns(failed())[0].status).toBe("errored");
+  });
+
+  it("is completed when it was tried again and that worked", () => {
+    const again = [...failed().slice(0, 5), at({ type: "session.status_running" }), at({ type: "agent.message" }), at({ type: "session.status_idle" })];
+    expect(bucketIntoTurns(again)[0].status).toBe("completed");
+  });
+
+  it("marks its model call failed, and reads usage off the event itself or from data", () => {
+    const model = (events: Event[]) => deriveSpans(events).spans.find((s) => s.family === "model");
+    expect(model(failed())).toMatchObject({ failed: true, detail: "failed" });
+    const usage = { input_tokens: 1200, output_tokens: 30 };
+    for (const end of [{ model_request_start_id: "s", model_usage: usage, finish_reason: "stop" }, { data: { model_request_start_id: "s", model_usage: usage, finish_reason: "stop" } }]) {
+      const span = model([at({ type: "span.model_request_start", id: "s" }), at({ type: "span.model_request_end", ...end })]);
+      expect(span?.failed).toBe(false);
+      expect(span?.detail).toContain("in · 30 out");
+    }
+  });
+});

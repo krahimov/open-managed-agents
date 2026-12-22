@@ -23,18 +23,54 @@ export interface FailureReading {
   quota: boolean;
   /** The full response, when it says more than the headline. Shown collapsed. */
   raw?: string;
+  /** What to call `raw`: only a failure known to come from the model provider is its response. */
+  rawLabel: "Provider response" | "Error details";
 }
 
 const NO_REASON = "The runtime did not report a reason.";
 
+/**
+ * The sandbox's own refusals (SANDBOX_CAPACITY_MESSAGES in packages/sandbox),
+ * by what ran out. The message can arrive wrapped: a memory store that could
+ * not be mounted says so first ("mountMemoryStore x failed: Sandbox unavailable: …").
+ */
+const SANDBOX_REFUSALS: ReadonlyArray<{ says: RegExp; cause: string; next: string }> = [
+  {
+    says: /sandbox storage is full/i,
+    cause: "This workspace's sandbox storage is full, so nothing was run.",
+    next: "A workspace owner can free space by deleting agents and sessions that are no longer needed, or the operator of this server can raise the storage limit. Then retry.",
+  },
+  {
+    says: /sandbox CPU\/memory allowance/i,
+    cause: "This workspace's sandbox CPU and memory are all in use, so nothing was run.",
+    next: "Wait for running sessions to finish, stop agent computers that are not needed, or ask the operator of this server to raise the limit. Then retry.",
+  },
+  {
+    says: /reached its sandbox limit/i,
+    cause: "This workspace has reached its sandbox limit, so nothing was run.",
+    next: "A workspace owner can free capacity by deleting agents and sessions that are no longer needed, or the operator of this server can raise the limit. Then retry.",
+  },
+  {
+    says: /(?:)/,
+    cause: "The sandbox could not be started, so nothing was run.",
+    next: "The error details say why. Retry once that is dealt with.",
+  },
+];
+
 export function readFailure(error: string | null | undefined): FailureReading {
   const raw = (error ?? "").trim();
-  if (!raw) return { headline: NO_REASON, auth: false, quota: false };
+  if (!raw) return { headline: NO_REASON, auth: false, quota: false, rawLabel: "Error details" };
   const head = raw
     .split(/\s\{"/)[0]
     .replace(/\s*\(request id:[^)]*\)\s*$/i, "")
     .trim();
   const headline = head.length > 180 ? `${head.slice(0, 179)}…` : head;
+  // Before the provider's failures: "Sandbox unavailable" is not an
+  // overloaded model, and retrying the model does not free any storage.
+  if (/\bsandbox unavailable:/i.test(raw)) {
+    const { cause, next } = SANDBOX_REFUSALS.find((r) => r.says.test(raw))!;
+    return { cause, next, headline, auth: false, quota: false, raw, rawLabel: "Error details" };
+  }
   const auth = /\b401\b|\b403\b|api[- ]key|authorization|authentication/i.test(raw);
   const quota = !auth && /\b429\b|quota|rate limit|billing/i.test(raw);
   const overloaded = !auth && !quota && /\b529\b|\b503\b|overloaded|unavailable/i.test(raw);
@@ -62,5 +98,5 @@ export function readFailure(error: string | null | undefined): FailureReading {
   // With a plain-words cause the provider's sentence is no longer on the
   // card, so the raw response always has something to add.
   const more = cause ? raw : raw !== headline ? raw : undefined;
-  return { cause, next, headline, auth, quota, raw: more };
+  return { cause, next, headline, auth, quota, raw: more, rawLabel: cause ? "Provider response" : "Error details" };
 }

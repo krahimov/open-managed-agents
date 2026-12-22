@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { waitFor } from "@testing-library/react";
+import { setActiveTenantId } from "./api";
 import {
   createOAuthMessageDeduper,
   createOAuthMessageHub,
@@ -38,7 +39,7 @@ it("opens the popup synchronously, then points it at /authorize with a fetch-min
 });
 
 it("mints the token in the selected workspace, which the popup's navigation cannot name", async () => {
-  localStorage.setItem("oma_active_tenant_id", "tenant-b");
+  setActiveTenantId("tenant-b");
   try {
     const popup = { closed: false, location: { href: "" } };
     vi.spyOn(window, "open").mockReturnValue(popup as any);
@@ -49,7 +50,7 @@ it("mints the token in the selected workspace, which the popup's navigation cann
     const [, init] = fetchMock.mock.calls[0] as unknown as [string, RequestInit];
     expect(init.headers).toMatchObject({ "x-active-tenant": "tenant-b" });
   } finally {
-    localStorage.removeItem("oma_active_tenant_id");
+    setActiveTenantId(null);
   }
 });
 
