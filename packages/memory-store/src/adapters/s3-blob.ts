@@ -1,8 +1,8 @@
 // S3-compatible BlobStore for memory-store content.
 //
-// Same shape as LocalFsBlobStore — text content keyed by `<storeId>/<path>`
-// with sidecar key `<key>.meta.json` for actor metadata. Works against any
-// S3-API endpoint: AWS S3, MinIO, Cloudflare R2 (S3 API), Tigris, Wasabi.
+// Same shape as LocalFsBlobStore — text content keyed by `<storeId>/<path>`,
+// actor metadata as native object metadata. Works against any S3-API
+// endpoint: AWS S3, MinIO, Cloudflare R2 (S3 API), Tigris, Wasabi.
 //
 // Why a peer-dep on @aws-sdk/client-s3: keeps SQLite-only deploys lean —
 // pnpm install with no S3 use ships nothing extra. main-node bundles the
@@ -36,11 +36,6 @@ export interface S3BlobStoreOptions {
   /** Optional path prefix prepended to every key. Useful for sharing a
    *  bucket across stages (`prefix: "prod/"`). */
   prefix?: string;
-}
-
-interface S3SidecarMeta {
-  actor_type?: string;
-  actor_id?: string;
 }
 
 // Shapes from @aws-sdk/client-s3 minus the SDK dep — we dynamic-import.
@@ -198,22 +193,6 @@ export class S3BlobStore implements BlobStore {
     }
     const etag = stripQuotes(put.ETag ?? "");
 
-    // Sidecar meta — separate object so a `head` can stay cheap.
-    if (opts?.actorMetadata) {
-      const meta: S3SidecarMeta = {
-        actor_type: opts.actorMetadata.actor_type,
-        actor_id: opts.actorMetadata.actor_id,
-      };
-      await client.send(
-        new PutObjectCommand({
-          Bucket: this.bucket,
-          Key: `${fullKey}.meta.json`,
-          Body: JSON.stringify(meta),
-          ContentType: "application/json",
-        }),
-      );
-    }
-
     // S3 returns the size as ContentLength on HEAD, not on PUT. Re-derive
     // from the body bytes — accurate for the typical text payload.
     return { etag, size: Buffer.byteLength(body, "utf8") };
@@ -225,15 +204,6 @@ export class S3BlobStore implements BlobStore {
     await client.send(
       new DeleteObjectCommand({ Bucket: this.bucket, Key: fullKey }),
     );
-    // Best-effort sidecar cleanup. Missing-key delete is a no-op on S3.
-    await client
-      .send(
-        new DeleteObjectCommand({
-          Bucket: this.bucket,
-          Key: `${fullKey}.meta.json`,
-        }),
-      )
-      .catch(() => {});
   }
 
   /** Public for the S3 poller — strips any leading slash + applies prefix. */

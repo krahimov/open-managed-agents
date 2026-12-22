@@ -28,6 +28,11 @@ export class MemoryContentTooLargeError extends Error {
   }
 }
 
+/** The caller sent a store name or memory path we cannot store. Maps to 400. */
+export class MemoryValidationError extends Error {
+  readonly code = "memory_invalid";
+}
+
 /**
  * The blob store (R2) couldn't write the bytes — typically transient. Distinct
  * from precondition failure (separate error). Maps to 503.

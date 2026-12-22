@@ -1,4 +1,4 @@
-import { and, asc, eq, gte, lt } from "drizzle-orm";
+import { and, asc, eq, gte, inArray, lt, or, sql } from "drizzle-orm";
 import {
   asBuilder,
   atomicWrite,
@@ -12,13 +12,14 @@ import {
   memories,
   memory_versions,
 } from "@open-managed-agents/db-schema/cf-auth";
-import { generateMemoryId } from "@open-managed-agents/shared";
+import { generateMemoryId, generateMemoryVersionId } from "@open-managed-agents/shared";
 import type {
   MemoryRepo,
   MemoryUpdateFields,
   NewMemoryRow,
   NewMemoryVersionInput,
 } from "../ports";
+import { memoryPathSpellings } from "../paths";
 import type { Actor, MemoryRow } from "../types";
 
 
@@ -84,13 +85,17 @@ export class SqlMemoryRepo implements MemoryRepo {
   }
 
   async findByPath(storeId: string, path: string): Promise<MemoryRow | null> {
-    const row = await getOne<typeof memories.$inferSelect>(
+    return (await this.findAllByPath(storeId, path))[0] ?? null;
+  }
+
+  async findAllByPath(storeId: string, path: string): Promise<MemoryRow[]> {
+    const rows = await getAll<typeof memories.$inferSelect>(
       this.db
         .select()
         .from(memories)
-        .where(and(eq(memories.store_id, storeId), eq(memories.path, path))),
+        .where(and(eq(memories.store_id, storeId), inArray(memories.path, memoryPathSpellings(path)))),
     );
-    return row ? toRow(row) : null;
+    return rows.map(toRow).sort((a, b) => Number(b.path === path) - Number(a.path === path));
   }
 
   async findById(storeId: string, memoryId: string): Promise<MemoryRow | null> {
@@ -105,14 +110,15 @@ export class SqlMemoryRepo implements MemoryRepo {
 
   async list(storeId: string, opts: { pathPrefix?: string }): Promise<MemoryRow[]> {
     const conds = [eq(memories.store_id, storeId)];
-    if (opts.pathPrefix) {
+    if (opts.pathPrefix && opts.pathPrefix !== "/") {
       // SQLite range over UNIQUE(store_id, path) — uses the index, O(matched).
-      const prefix = opts.pathPrefix;
-      const upper =
-        prefix.slice(0, -1) +
-        String.fromCharCode(prefix.charCodeAt(prefix.length - 1) + 1);
-      conds.push(gte(memories.path, prefix));
-      conds.push(lt(memories.path, upper));
+      const ranges = memoryPathSpellings(opts.pathPrefix).map((prefix) => {
+        const upper =
+          prefix.slice(0, -1) +
+          String.fromCharCode(prefix.charCodeAt(prefix.length - 1) + 1);
+        return and(gte(memories.path, prefix), lt(memories.path, upper));
+      });
+      conds.push(or(...ranges)!);
     }
     const rows = await getAll<typeof memories.$inferSelect>(
       this.db.select().from(memories).where(and(...conds)).orderBy(asc(memories.path)),
@@ -132,16 +138,19 @@ export class SqlMemoryRepo implements MemoryRepo {
     content: string;
     memoryId?: string;
   }): Promise<{ wrote: boolean; row: MemoryRow | null }> {
-    const existing = await this.findByPath(input.storeId, input.path);
-
-    // Dedupe: same etag = same R2 object = same logical write. R2 events are
-    // at-least-once; this guards against double-insert on redelivery.
-    if (existing && existing.etag === input.etag) {
-      return { wrote: false, row: existing };
-    }
-
-    if (existing) {
-      const row = await this.updateWithVersion(
+    const rows = await this.findAllByPath(input.storeId, input.path);
+    let wrote = false;
+    for (const existing of rows) {
+      // Dedupe: same etag = same R2 object = same logical write. R2 events are
+      // at-least-once; this guards against double-insert on redelivery.
+      if (existing.etag === input.etag) continue;
+      if (existing.content_sha256 === input.contentSha256) {
+        await runOnce(
+          this.db.update(memories).set({ etag: input.etag }).where(eq(memories.id, existing.id)),
+        );
+        continue;
+      }
+      await this.updateWithVersion(
         existing.id,
         {
           contentSha256: input.contentSha256,
@@ -150,11 +159,11 @@ export class SqlMemoryRepo implements MemoryRepo {
           updatedAt: input.nowMs,
         },
         {
-          id: input.versionId,
+          id: wrote ? generateMemoryVersionId() : input.versionId,
           memoryId: existing.id,
           storeId: input.storeId,
           operation: "modified",
-          path: input.path,
+          path: existing.path,
           content: input.content,
           contentSha256: input.contentSha256,
           sizeBytes: input.sizeBytes,
@@ -162,8 +171,9 @@ export class SqlMemoryRepo implements MemoryRepo {
           createdAt: input.nowMs,
         },
       );
-      return { wrote: true, row };
+      wrote = true;
     }
+    if (rows.length > 0) return { wrote, row: await this.findById(input.storeId, rows[0].id) };
 
     const memoryId = input.memoryId ?? generateMemoryId();
     const row = await this.createWithVersion(
@@ -196,25 +206,37 @@ export class SqlMemoryRepo implements MemoryRepo {
   async deleteFromEvent(input: {
     storeId: string;
     path: string;
+    observed?: MemoryRow[];
     actor: Actor;
     nowMs: number;
     versionId: string;
   }): Promise<{ wrote: boolean }> {
-    const existing = await this.findByPath(input.storeId, input.path);
-    if (!existing) return { wrote: false };
-    await this.deleteWithVersion(existing.id, {
-      id: input.versionId,
-      memoryId: existing.id,
-      storeId: input.storeId,
-      operation: "deleted",
-      path: input.path,
-      content: "",
-      contentSha256: existing.content_sha256,
-      sizeBytes: existing.size_bytes,
-      actor: input.actor,
-      createdAt: input.nowMs,
-    });
-    return { wrote: true };
+    let wrote = false;
+    for (const row of input.observed ?? (await this.findAllByPath(input.storeId, input.path))) {
+      const current = await this.findById(input.storeId, row.id);
+      if (current?.etag !== row.etag) continue;
+      await atomicWrite(this.db, [
+        // The etag again in SQL: the note may be rewritten right now. Null on
+        // rows from before the column existed, which toRow reads as "".
+        this.db
+          .delete(memories)
+          .where(and(eq(memories.id, row.id), sql`coalesce(${memories.etag}, '') = ${row.etag}`)),
+        versionInsertQuery(this.db, {
+          id: wrote ? generateMemoryVersionId() : input.versionId,
+          memoryId: row.id,
+          storeId: input.storeId,
+          operation: "deleted",
+          path: row.path,
+          content: "",
+          contentSha256: row.content_sha256,
+          sizeBytes: row.size_bytes,
+          actor: input.actor,
+          createdAt: input.nowMs,
+        }),
+      ]);
+      wrote = true;
+    }
+    return { wrote };
   }
 }
 

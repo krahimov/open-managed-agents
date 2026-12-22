@@ -2,17 +2,19 @@
 // memory-store content with a directory tree on the host instead of R2/S3.
 //
 // File layout: <baseDir>/<key> with parents auto-created. Each file holds
-// the memory's text content; sidecar `.meta.json` holds custom metadata
-// (actor_type / actor_id) the queue consumer reads after R2 events. Etag is
-// the sha256 hex of content — same byte-for-byte across runtimes so the CAS
-// preconditions are interchangeable with R2 etags.
+// the memory's text content and nothing else is stored next to it: any
+// sibling name is a valid memory path. Etag is the sha256 hex of content.
+//
+// Writes go to a temporary file that is renamed into place, so readers never
+// see half a note. The precondition check and the rename run under a per-file
+// lock. The lock is per process: replicas sharing one directory still race.
 //
 // SECURITY: this adapter has no isolation between memory stores beyond
 // directory paths. Multi-tenant deployments must scope baseDir per tenant
 // or use a real S3-backed adapter. Local dev / single-tenant only.
 
 import { promises as fs } from "node:fs";
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { dirname, join, resolve } from "node:path";
 import type {
   BlobMetadata,
@@ -26,9 +28,18 @@ export interface LocalFsBlobStoreOptions {
   baseDir: string;
 }
 
-interface SidecarMeta {
-  actor_type?: string;
-  actor_id?: string;
+/** Tail of the pending writes per absolute path, shared by all instances. */
+const writeLocks = new Map<string, Promise<unknown>>();
+
+async function withWriteLock<T>(path: string, fn: () => Promise<T>): Promise<T> {
+  const run = (writeLocks.get(path) ?? Promise.resolve()).then(fn);
+  const tail = run.catch(() => {});
+  writeLocks.set(path, tail);
+  try {
+    return await run;
+  } finally {
+    if (writeLocks.get(path) === tail) writeLocks.delete(path);
+  }
 }
 
 export class LocalFsBlobStore implements BlobStore {
@@ -79,33 +90,34 @@ export class LocalFsBlobStore implements BlobStore {
     },
   ): Promise<BlobMetadata | null> {
     const path = this.pathFor(key);
-    const existing = await this.head(key);
+    return withWriteLock(path, async () => {
+      const existing = opts?.precondition ? await this.head(key) : null;
+      if (opts?.precondition?.type === "ifNoneMatch") {
+        if (existing) return null; // create-only and key already present
+      } else if (opts?.precondition?.type === "ifMatch") {
+        if (!existing || existing.etag !== opts.precondition.etag) return null;
+      }
 
-    if (opts?.precondition?.type === "ifNoneMatch") {
-      if (existing) return null; // create-only and key already present
-    } else if (opts?.precondition?.type === "ifMatch") {
-      if (!existing || existing.etag !== opts.precondition.etag) return null;
-    }
-
-    await fs.mkdir(dirname(path), { recursive: true });
-    const buf = Buffer.from(body, "utf8");
-    await fs.writeFile(path, buf);
-
-    if (opts?.actorMetadata) {
-      const meta: SidecarMeta = {
-        actor_type: opts.actorMetadata.actor_type,
-        actor_id: opts.actorMetadata.actor_id,
-      };
-      await fs.writeFile(`${path}.meta.json`, JSON.stringify(meta));
-    }
-
-    return { etag: sha256Hex(buf), size: buf.byteLength };
+      const buf = Buffer.from(body, "utf8");
+      // Outside every store directory, and with the suffix the directory
+      // watchers skip, so no agent or index ever sees it.
+      const tmp = join(this.baseDir, ".tmp", `${randomUUID()}.meta.json`);
+      await fs.mkdir(dirname(tmp), { recursive: true });
+      await fs.mkdir(dirname(path), { recursive: true });
+      try {
+        await fs.writeFile(tmp, buf);
+        await fs.rename(tmp, path);
+      } catch (err) {
+        await fs.rm(tmp, { force: true });
+        throw err;
+      }
+      return { etag: sha256Hex(buf), size: buf.byteLength };
+    });
   }
 
   async delete(key: string): Promise<void> {
     const path = this.pathFor(key);
-    await fs.rm(path, { force: true });
-    await fs.rm(`${path}.meta.json`, { force: true });
+    await withWriteLock(path, () => fs.rm(path, { force: true }));
   }
 
   // ── helpers ──────────────────────────────────────────────────────────────
