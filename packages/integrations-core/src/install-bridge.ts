@@ -115,7 +115,9 @@ export interface StartInstallationArgs {
     | "handoff-link"
     | "personal-token"
     | "create-publication"
-    | "submit-credentials-pub";
+    | "submit-credentials-pub"
+    /** Resume an unfinished install; body carries publicationId + userId. */
+    | "form-token";
   /** Parsed JSON body from the originating route. Provider-specific shape;
    *  the bridge passes it through to provider.startInstall /
    *  provider.continueInstall / provider.installPersonalToken without

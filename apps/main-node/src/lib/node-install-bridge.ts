@@ -59,6 +59,7 @@ import {
   SqlSlackWebhookEventStore,
   SqlSlackSetupLinkRepo,
 } from "@open-managed-agents/integrations-adapters-node";
+import type { InstallProxyForwarder } from "@open-managed-agents/http-routes";
 import type { SqlClient } from "@open-managed-agents/sql-client";
 import type { OmaDb } from "@open-managed-agents/db-schema";
 import type { VaultService } from "@open-managed-agents/vaults-store";
@@ -209,7 +210,11 @@ export class NodeInstallBridge implements InstallBridge {
     });
     if (result.kind !== "complete") throw new Error("unexpected install result");
     const statePayload = await jwt.verify<{ returnUrl: string }>(stateRaw);
-    return { publicationId: result.publicationId, returnUrl: statePayload.returnUrl };
+    return {
+      publicationId: result.publicationId,
+      returnUrl: statePayload.returnUrl,
+      ...(result.capabilityProbe ? { capabilityProbe: result.capabilityProbe } : {}),
+    };
   }
 
   async refreshGithubVault(
@@ -415,17 +420,44 @@ export class NodeInstallBridge implements InstallBridge {
           },
           returnUrl: body.returnUrl as string,
         });
-        return jsonResp(200, {
-          publication_id: r.publicationId,
-          callback_url: r.callbackUrl,
-          webhook_url: r.webhookUrl,
-          suggested_app_name: r.suggestedAppName,
-          suggested_avatar_url: r.suggestedAvatarUrl,
-          return_url: r.returnUrl,
-        });
+        return jsonResp(200, publicationShellBody(r));
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
         return jsonResp(400, { error: "create_publication_failed", details: msg });
+      }
+    }
+
+    // Resume an unfinished install on its existing row. The route has already
+    // checked who owns it; the provider checks again.
+    if (args.mode === "form-token") {
+      if (!body.publicationId || !body.userId) {
+        return jsonResp(400, { error: "publicationId, userId required" });
+      }
+      try {
+        if (args.provider === "linear") {
+          const r = await providers.linear.resumePublication({
+            publicationId: body.publicationId as string,
+            userId: body.userId as string,
+            returnUrl: (body.returnUrl as string | undefined) ?? "",
+          });
+          return jsonResp(200, publicationShellBody(r));
+        }
+        const result = await provider.continueInstall({
+          publicationId: null,
+          payload: {
+            kind: "reissue_form_token",
+            publicationId: body.publicationId,
+            userId: body.userId,
+            returnUrl: body.returnUrl ?? "",
+          },
+        });
+        if (result.kind !== "step" || result.step !== "credentials_form") {
+          return jsonResp(500, { error: "unexpected reissue result", result });
+        }
+        return jsonResp(200, result.data);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        return jsonResp(400, { error: "reissue_failed", details: msg });
       }
     }
 
@@ -771,6 +803,88 @@ export function buildNodeProvidersForRequest(
   };
 }
 
+/**
+ * In-process forwarder for the package's `installProxy` deps. Each subpath
+ * (e.g. "linear/publications/start-a1") routes to bridge.startInstallation.
+ * Mirrors apps/main/src/routes/integrations.ts but skips the
+ * INTEGRATIONS.fetch hop.
+ *
+ * Linear's publication-first endpoints use distinct subpath shapes:
+ *   - POST  linear/publications                       → mode='create-publication'
+ *   - PATCH linear/publications/<id>/credentials      → mode='submit-credentials-pub'
+ * Resuming an unfinished install, any provider:
+ *   - POST  <provider>/publications/<id>/form-token    → mode='form-token'
+ * Slack/GitHub continue using the legacy /start-a1, /credentials,
+ * /handoff-link variants until they ship their own publication-first
+ * refactors.
+ */
+export function bridgeAsInstallProxy(bridge: NodeInstallBridge): InstallProxyForwarder {
+  return {
+    // Callers leave the method out for a POST (see InstallProxyForwarder).
+    async forward({ subpath, body, method = "POST" }) {
+      // Linear publication-first endpoints first — they share a subpath
+      // prefix with the legacy ones so order matters.
+      const newPub = /^linear\/publications$/.exec(subpath);
+      if (newPub && method === "POST") {
+        const result = await bridge.startInstallation({
+          provider: "linear",
+          mode: "create-publication",
+          body: (body ?? {}) as Record<string, unknown>,
+        });
+        return new Response(JSON.stringify(result.body), {
+          status: result.status,
+          headers: { "content-type": "application/json" },
+        });
+      }
+      const newCreds = /^linear\/publications\/([^/]+)\/credentials$/.exec(subpath);
+      if (newCreds && (method === "PATCH" || method === "POST")) {
+        const result = await bridge.startInstallation({
+          provider: "linear",
+          mode: "submit-credentials-pub",
+          body: { ...(body ?? {}), publicationId: newCreds[1] } as Record<string, unknown>,
+        });
+        return new Response(JSON.stringify(result.body), {
+          status: result.status,
+          headers: { "content-type": "application/json" },
+        });
+      }
+
+      const formToken = /^(linear|github|slack)\/publications\/([^/]+)\/form-token$/.exec(subpath);
+      if (formToken && method === "POST") {
+        const result = await bridge.startInstallation({
+          provider: formToken[1] as "linear" | "github" | "slack",
+          mode: "form-token",
+          body: { ...(body ?? {}), publicationId: decodeURIComponent(formToken[2]) } as Record<string, unknown>,
+        });
+        return new Response(JSON.stringify(result.body), {
+          status: result.status,
+          headers: { "content-type": "application/json" },
+        });
+      }
+
+      const m = /^([^/]+)\/publications\/(start-a1|credentials|handoff-link|personal-token)$/.exec(
+        subpath,
+      );
+      if (!m) {
+        return new Response(
+          JSON.stringify({ error: `unsupported install proxy subpath: ${subpath}` }),
+          { status: 400, headers: { "content-type": "application/json" } },
+        );
+      }
+      const [, provider, mode] = m;
+      const result = await bridge.startInstallation({
+        provider: provider as "linear" | "github" | "slack",
+        mode: mode as "start-a1" | "credentials" | "handoff-link" | "personal-token",
+        body: (body ?? {}) as Record<string, unknown>,
+      });
+      return new Response(JSON.stringify(result.body), {
+        status: result.status,
+        headers: { "content-type": "application/json" },
+      });
+    },
+  };
+}
+
 // ─── Wire-shape helpers ────────────────────────────────────────────────
 //
 // Replicate apps/integrations/src/routes/{linear,github,slack}/publications.ts
@@ -778,6 +892,24 @@ export function buildNodeProvidersForRequest(
 
 function jsonResp(status: number, body: Record<string, unknown>): StartInstallationResult {
   return { status, body };
+}
+
+function publicationShellBody(r: {
+  publicationId: string;
+  callbackUrl: string;
+  webhookUrl: string;
+  suggestedAppName: string;
+  suggestedAvatarUrl: string | null;
+  returnUrl: string;
+}): Record<string, unknown> {
+  return {
+    publication_id: r.publicationId,
+    callback_url: r.callbackUrl,
+    webhook_url: r.webhookUrl,
+    suggested_app_name: r.suggestedAppName,
+    suggested_avatar_url: r.suggestedAvatarUrl,
+    return_url: r.returnUrl,
+  };
 }
 
 function requiredCredentialsKeys(provider: string): string[] {

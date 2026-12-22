@@ -156,7 +156,6 @@ import {
   type ApiKeyStorage,
   type ApiKeyMeta,
   type ApiKeyRecord,
-  type InstallProxyForwarder,
   mintApiKeyOnStorage,
   sha256Hex,
   handleFileUpload,
@@ -174,6 +173,7 @@ import {
 } from "@open-managed-agents/integrations-adapters-node";
 import {
   NodeInstallBridge,
+  bridgeAsInstallProxy,
   buildNodeProvidersForRequest,
 } from "./lib/node-install-bridge.js";
 import { OmaVaultResolver } from "@open-managed-agents/oma-cap-adapter";
@@ -5350,72 +5350,6 @@ function randomFallback(): string {
   return Array.from(crypto.getRandomValues(new Uint8Array(32)))
     .map((b) => b.toString(16).padStart(2, "0"))
     .join("");
-}
-
-/**
- * In-process forwarder for the package's `installProxy` deps. Each subpath
- * (e.g. "linear/publications/start-a1") routes to bridge.startInstallation.
- * Mirrors apps/main/src/routes/integrations.ts but skips the
- * INTEGRATIONS.fetch hop.
- *
- * Linear's publication-first endpoints use distinct subpath shapes:
- *   - POST  linear/publications                       → mode='create-publication'
- *   - PATCH linear/publications/<id>/credentials      → mode='submit-credentials-pub'
- * Slack/GitHub continue using the legacy /start-a1, /credentials,
- * /handoff-link variants until they ship their own publication-first
- * refactors.
- */
-function bridgeAsInstallProxy(bridge: NodeInstallBridge): InstallProxyForwarder {
-  return {
-    async forward({ subpath, body, method }) {
-      // Linear publication-first endpoints first — they share a subpath
-      // prefix with the legacy ones so order matters.
-      const newPub = /^linear\/publications$/.exec(subpath);
-      if (newPub && method === "POST") {
-        const result = await bridge.startInstallation!({
-          provider: "linear",
-          mode: "create-publication",
-          body: (body ?? {}) as Record<string, unknown>,
-        });
-        return new Response(JSON.stringify(result.body), {
-          status: result.status,
-          headers: { "content-type": "application/json" },
-        });
-      }
-      const newCreds = /^linear\/publications\/([^/]+)\/credentials$/.exec(subpath);
-      if (newCreds && (method === "PATCH" || method === "POST")) {
-        const result = await bridge.startInstallation!({
-          provider: "linear",
-          mode: "submit-credentials-pub",
-          body: { ...(body ?? {}), publicationId: newCreds[1] } as Record<string, unknown>,
-        });
-        return new Response(JSON.stringify(result.body), {
-          status: result.status,
-          headers: { "content-type": "application/json" },
-        });
-      }
-
-      const m = /^([^/]+)\/publications\/(start-a1|credentials|handoff-link|personal-token)$/.exec(
-        subpath,
-      );
-      if (!m) {
-        return new Response(
-          JSON.stringify({ error: `unsupported install proxy subpath: ${subpath}` }),
-          { status: 400, headers: { "content-type": "application/json" } },
-        );
-      }
-      const [, provider, mode] = m;
-      const result = await bridge.startInstallation!({
-        provider: provider as "linear" | "github" | "slack",
-        mode: mode as "start-a1" | "credentials" | "handoff-link" | "personal-token",
-        body: (body ?? {}) as Record<string, unknown>,
-      });
-      return new Response(JSON.stringify(result.body), {
-        status: result.status,
-        headers: { "content-type": "application/json" },
-      });
-    },
-  };
 }
 
 /**

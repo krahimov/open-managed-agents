@@ -306,7 +306,7 @@ export function buildIntegrationsRoutes(deps: IntegrationsRoutesDeps) {
       }
       return proxy.forward({
         subpath: `${provider}/publications/${encodeURIComponent(id)}/form-token`,
-        body: { userId, ...(await c.req.json().catch(() => ({}))) },
+        body: { ...(await c.req.json().catch(() => ({}))), userId },
         needsInternalSecret: true,
       });
     });
