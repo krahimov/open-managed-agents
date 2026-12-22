@@ -287,7 +287,14 @@ export function ContextPanel({
                     {formatCost(cost)}
                   </Fact>
                 )}
-                {usage.modelCalls > 0 && <Fact label="Model calls">{usage.modelCalls.toLocaleString()}</Fact>}
+                {usage.modelCalls > 0 && (
+                  <Fact label="Model calls">
+                    {usage.modelCalls.toLocaleString()}
+                    {state !== "running" && usage.openModelCalls > 0 && (
+                      <span className="text-fg-subtle"> · {usage.openModelCalls} cut off</span>
+                    )}
+                  </Fact>
+                )}
                 <Fact label="Tool calls">
                   {toolCalls.toLocaleString()}
                   {toolErrors > 0 && <span className="text-danger"> · {toolErrors} failed</span>}
