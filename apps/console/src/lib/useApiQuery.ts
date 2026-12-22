@@ -110,6 +110,10 @@ export interface ApiQueryOpts<T> {
    *  and return every row in `data`. The server caps a page at 100 whatever
    *  `limit` asks for. Callers sharing a path and params must agree on it. */
   allPages?: boolean;
+  /** What to send instead of `params`, read as each request goes out. For a
+   *  window that moves ("the last 24 hours"): `params` names it and stays the
+   *  cache identity, so a poll or a refresh asks for the window as it is now. */
+  requestParams?: () => Record<string, string | undefined>;
 }
 
 /** Stops a server that keeps answering with a cursor. */
@@ -139,13 +143,14 @@ export function useApiQuery<T>(
       // `enabled: false` already short-circuits TQ; this guard is just a
       // safety net for the type system since `path` may be nullable.
       if (!path) throw new Error("useApiQuery: path is required");
+      const sent = opts.requestParams?.() ?? normalizedParams;
       try {
-        const first = await api<T>(buildUrl(path, normalizedParams), { signal, silentErrors: true });
+        const first = await api<T>(buildUrl(path, sent), { signal, silentErrors: true });
         if (!opts.allPages) return first;
         const rows = [...((first as PageResponse<unknown>).data ?? [])];
         let cursor = (first as PageResponse<unknown>).next_cursor;
         for (let page = 1; cursor && page < MAX_PAGES; page += 1) {
-          const next: PageResponse<unknown> = await api(buildUrl(path, normalizedParams, { cursor }), { signal, silentErrors: true });
+          const next: PageResponse<unknown> = await api(buildUrl(path, sent, { cursor }), { signal, silentErrors: true });
           rows.push(...next.data);
           cursor = next.next_cursor;
         }
