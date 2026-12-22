@@ -9,8 +9,11 @@ import {
   MemoryNotFoundError,
   MemoryPreconditionFailedError,
   MemoryStoreNotFoundError,
+  MemoryValidationError,
 } from "./errors";
+import { r2Key } from "./paths";
 import type {
+  BlobMetadata,
   BlobStore,
   Clock,
   IdGenerator,
@@ -178,7 +181,7 @@ export class MemoryStoreService {
       const memos = await this.memoryRepo.list(opts.storeId, {});
       for (const m of memos) {
         try {
-          await this.blobs.delete(r2Key(opts.storeId, m.path));
+          await this.deleteBlob(opts.storeId, m.path);
         } catch (err) {
           this.logger.warn("R2 delete failed during store delete (orphan left)", {
             store_id: opts.storeId,
@@ -207,7 +210,8 @@ export class MemoryStoreService {
    *   1. Validate (size, store exists, precondition).
    *   2. R2 conditional PUT:
    *      - precondition: not_exists       → If-None-Match: *
-   *      - precondition: content_sha256   → If-Match: <existing etag from D1>
+   *      - precondition: content_sha256   → If-Match: <existing etag from D1>;
+   *        fails when there is no memory to match
    *      - no precondition + new path     → If-None-Match: *  (defensive)
    *      - no precondition + existing     → unconditional PUT
    *   3. D1 batch [INSERT/UPDATE memories index, INSERT memory_versions] atomically.
@@ -231,12 +235,12 @@ export class MemoryStoreService {
     if (opts.precondition?.type === "not_exists" && existing) {
       throw new MemoryPreconditionFailedError("memory exists at path");
     }
-    if (
-      opts.precondition?.type === "content_sha256" &&
-      existing &&
-      existing.content_sha256 !== opts.precondition.content_sha256
-    ) {
-      throw new MemoryPreconditionFailedError("content_sha256 mismatch");
+    if (opts.precondition?.type === "content_sha256") {
+      // An edit of a note that was deleted meanwhile must not bring it back.
+      if (!existing) throw new MemoryPreconditionFailedError("no memory exists at path");
+      if (existing.content_sha256 !== opts.precondition.content_sha256) {
+        throw new MemoryPreconditionFailedError("content_sha256 mismatch");
+      }
     }
 
     const sha = await sha256Hex(opts.content);
@@ -245,12 +249,12 @@ export class MemoryStoreService {
 
     let blob;
     try {
-      blob = await this.blobs.put(key, opts.content, {
-        precondition: existing
-          ? { type: "ifMatch", etag: existing.etag }
-          : { type: "ifNoneMatch", value: "*" },
-        actorMetadata: { actor_type: opts.actor.type, actor_id: opts.actor.id },
-      });
+      blob = existing
+        ? await this.replaceBlob(key, existing, opts.content, opts.actor)
+        : await this.blobs.put(key, opts.content, {
+            precondition: { type: "ifNoneMatch", value: "*" },
+            actorMetadata: { actor_type: opts.actor.type, actor_id: opts.actor.id },
+          });
     } catch (err) {
       throw new MemoryBlobStoreError(err);
     }
@@ -277,7 +281,7 @@ export class MemoryStoreService {
           memoryId: existing.id,
           storeId: opts.storeId,
           operation: "modified",
-          path: opts.path,
+          path: existing.path,
           content: opts.content,
           contentSha256: sha,
           sizeBytes,
@@ -364,7 +368,6 @@ export class MemoryStoreService {
       // existing key's etag. If path is also changing, we PUT the new key
       // create-only then DELETE the old key.
       const targetKey = r2Key(opts.storeId, newPath);
-      const oldKey = r2Key(opts.storeId, existing.path);
 
       let blob;
       try {
@@ -374,10 +377,7 @@ export class MemoryStoreService {
             actorMetadata: { actor_type: opts.actor.type, actor_id: opts.actor.id },
           });
         } else {
-          blob = await this.blobs.put(targetKey, newContent, {
-            precondition: { type: "ifMatch", etag: existing.etag },
-            actorMetadata: { actor_type: opts.actor.type, actor_id: opts.actor.id },
-          });
+          blob = await this.replaceBlob(targetKey, existing, newContent, opts.actor);
         }
       } catch (err) {
         throw new MemoryBlobStoreError(err);
@@ -394,7 +394,7 @@ export class MemoryStoreService {
         // If this fails the audit row still records the rename; an orphan R2
         // object remains until the next store-delete or a manual cleanup.
         try {
-          await this.blobs.delete(oldKey);
+          await this.deleteBlob(opts.storeId, existing.path);
         } catch (err) {
           this.logger.warn("R2 delete of old key after rename failed", {
             store_id: opts.storeId,
@@ -427,7 +427,7 @@ export class MemoryStoreService {
       if (!blob) throw new MemoryPreconditionFailedError("target path occupied");
       newEtag = blob.etag;
       try {
-        await this.blobs.delete(r2Key(opts.storeId, existing.path));
+        await this.deleteBlob(opts.storeId, existing.path);
       } catch (err) {
         this.logger.warn("R2 delete of old key after rename failed", {
           store_id: opts.storeId,
@@ -478,12 +478,18 @@ export class MemoryStoreService {
       throw new MemoryPreconditionFailedError("content_sha256 mismatch");
     }
 
+    // Older indexes list some notes under a second spelling of the path. The
+    // object is one, so those rows go with it.
+    const twins = (await this.memoryRepo.findAllByPath(opts.storeId, existing.path)).filter(
+      (row) => row.id !== existing.id,
+    );
+
     // Snapshot content for the version row before R2 delete.
     const snapshot = await this.blobs.getText(r2Key(opts.storeId, existing.path));
     const snapshotContent = snapshot?.text ?? "";
 
     try {
-      await this.blobs.delete(r2Key(opts.storeId, existing.path));
+      await this.deleteBlob(opts.storeId, existing.path);
     } catch (err) {
       throw new MemoryBlobStoreError(err);
     }
@@ -501,6 +507,16 @@ export class MemoryStoreService {
       actor: opts.actor,
       createdAt: now,
     });
+    if (twins.length > 0) {
+      await this.memoryRepo.deleteFromEvent({
+        storeId: opts.storeId,
+        path: existing.path,
+        observed: twins,
+        actor: opts.actor,
+        nowMs: now,
+        versionId: this.ids.versionId(),
+      });
+    }
   }
 
   // ============================================================
@@ -617,6 +633,49 @@ export class MemoryStoreService {
     return row;
   }
 
+  /** Overwrite the object `row` describes. Null when it holds other content. */
+  private async replaceBlob(
+    key: string,
+    row: MemoryRow,
+    content: string,
+    actor: Actor,
+  ): Promise<BlobMetadata | null> {
+    const put = (etag: string) =>
+      this.blobs.put(key, content, {
+        precondition: { type: "ifMatch", etag },
+        actorMetadata: { actor_type: actor.type, actor_id: actor.id },
+      });
+    const written = await put(row.etag);
+    if (written) return written;
+    // The S3 poller used to index the content hash in place of the object's
+    // ETag. The hash still proves which content this write replaces.
+    const live = await this.blobs.getText(key);
+    if (!live || live.etag === row.etag || (await sha256Hex(live.text)) !== row.content_sha256) {
+      return null;
+    }
+    return put(live.etag);
+  }
+
+  /** Delete a memory's object, plus the `<key>.meta.json` that blob stores
+   *  used to write next to it. That name is also a valid memory path, so it
+   *  goes only if it is not indexed and holds exactly what we used to write. */
+  private async deleteBlob(storeId: string, path: string): Promise<void> {
+    const key = r2Key(storeId, path);
+    await this.blobs.delete(key);
+    try {
+      const sidecar = await this.blobs.getText(`${key}.meta.json`);
+      if (!sidecar || !/^\{"actor_type":"[^"]*","actor_id":"[^"]*"\}$/.test(sidecar.text)) return;
+      if (await this.memoryRepo.findByPath(storeId, `${path}.meta.json`)) return;
+      await this.blobs.delete(`${key}.meta.json`);
+    } catch (err) {
+      this.logger.warn("metadata sidecar cleanup failed (orphan left)", {
+        store_id: storeId,
+        path,
+        err: errToString(err),
+      });
+    }
+  }
+
   private assertContentSize(content: string): void {
     if (byteLength(content) > MEMORY_CONTENT_MAX_BYTES) {
       throw new MemoryContentTooLargeError(MEMORY_CONTENT_MAX_BYTES);
@@ -665,25 +724,7 @@ const consoleLogger: Logger = {
 // utilities (exported for adapters/queue consumer reuse)
 // ============================================================
 
-/**
- * Compute the R2 object key for a memory. Anthropic paths typically lead with
- * "/" (e.g. "/preferences/formatting.md"). We strip a leading "/" before
- * concatenating to avoid R2 keys with double slashes that confuse `list`.
- */
-export function r2Key(storeId: string, memoryPath: string): string {
-  const p = memoryPath.startsWith("/") ? memoryPath.slice(1) : memoryPath;
-  return `${storeId}/${p}`;
-}
-
-/** Reverse of `r2Key`. Returns null if the key isn't <store_id>/<path>. */
-export function parseR2Key(key: string): { storeId: string; memoryPath: string } | null {
-  const slash = key.indexOf("/");
-  if (slash <= 0 || slash === key.length - 1) return null;
-  return {
-    storeId: key.slice(0, slash),
-    memoryPath: "/" + key.slice(slash + 1),
-  };
-}
+export { r2Key, parseR2Key } from "./paths";
 
 export function byteLength(s: string): number {
   return new TextEncoder().encode(s).length;
@@ -711,15 +752,15 @@ function errToString(err: unknown): string {
  * filesystem path: forward slash, NUL, and control chars.
  */
 function assertValidStoreName(name: string): void {
-  if (!name || name.length === 0) {
-    throw new Error("memory store name cannot be empty");
+  if (typeof name !== "string" || name.length === 0) {
+    throw new MemoryValidationError("memory store name cannot be empty");
   }
   if (name.length > 255) {
-    throw new Error("memory store name too long (>255 chars)");
+    throw new MemoryValidationError("memory store name too long (>255 chars)");
   }
   // eslint-disable-next-line no-control-regex
   if (/[\x00-\x1f/\\]/.test(name)) {
-    throw new Error("memory store name contains forbidden characters");
+    throw new MemoryValidationError("memory store name contains forbidden characters");
   }
 }
 
@@ -729,19 +770,19 @@ function assertValidStoreName(name: string): void {
  * relative-traversal segments.
  */
 function assertValidMemoryPath(path: string): void {
-  if (!path || path.length === 0) {
-    throw new Error("memory path cannot be empty");
+  if (typeof path !== "string" || path.length === 0) {
+    throw new MemoryValidationError("memory path cannot be empty");
   }
   if (path.length > 1024) {
-    throw new Error("memory path too long (>1024 chars)");
+    throw new MemoryValidationError("memory path too long (>1024 chars)");
   }
   // eslint-disable-next-line no-control-regex
   if (/[\x00-\x1f\\]/.test(path)) {
-    throw new Error("memory path contains forbidden characters");
+    throw new MemoryValidationError("memory path contains forbidden characters");
   }
   for (const segment of path.split("/")) {
     if (segment === ".." || segment === ".") {
-      throw new Error("memory path cannot contain '.' or '..' segments");
+      throw new MemoryValidationError("memory path cannot contain '.' or '..' segments");
     }
   }
 }

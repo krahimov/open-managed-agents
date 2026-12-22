@@ -7,7 +7,7 @@
  * after (CAS-guarded, fail-closed on conflict).
  */
 
-import { mkdir, writeFile, readFile, readdir } from "node:fs/promises";
+import { mkdir, writeFile, readFile, readdir, rm } from "node:fs/promises";
 import { createHash } from "node:crypto";
 import path from "node:path";
 import { memoryGuidance as sharedMemoryGuidance } from "@open-managed-agents/agent/harness/platform-guidance";
@@ -23,6 +23,9 @@ export interface SdkMemoryPort {
       name: string;
       access: "read_write" | "read_only";
       memories: Array<{ path: string; content: string }>;
+      /** The store could not be listed: `memories` says nothing about which
+       *  notes exist. */
+      unlisted?: boolean;
     }>
   >;
   /** Persist one file back. baseSha256=null asserts not_exists (new file);
@@ -73,9 +76,10 @@ export function createSdkMemoryPort(deps: SdkMemoryPortDeps): SdkMemoryPort {
           .getStore({ tenantId, storeId: binding.storeId })
           .catch(() => null);
         if (!store) continue;
-        const metas = await deps.memoryService
+        const listed = await deps.memoryService
           .listMemories({ tenantId, storeId: binding.storeId })
-          .catch(() => []);
+          .catch(() => null);
+        const metas = listed ?? [];
         const memories: Array<{ path: string; content: string }> = [];
         for (const m of metas) {
           const full = await deps.memoryService
@@ -88,6 +92,7 @@ export function createSdkMemoryPort(deps: SdkMemoryPortDeps): SdkMemoryPort {
           name: store.name,
           access: binding.access === "read_only" ? "read_only" : "read_write",
           memories,
+          ...(listed ? {} : { unlisted: true }),
         });
       }
       return out;
@@ -108,7 +113,7 @@ export function createSdkMemoryPort(deps: SdkMemoryPortDeps): SdkMemoryPort {
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
         const conflict =
-          (err as { name?: string })?.name === "MemoryPreconditionFailedError" ||
+          (err as { code?: string })?.code === "memory_precondition_failed" ||
           /precondition|sha256|exists/i.test(msg);
         return { ok: false, conflict, error: msg };
       }
@@ -135,6 +140,24 @@ export interface MaterializedMemory {
   guidance: string;
 }
 
+/** Files under <cwd>/memory that are copies of stored notes, as a JSON list of
+ *  relative paths. The directory outlives the turn, so without it a note
+ *  deleted between turns looks like one the agent just created. */
+const SYNCED_FILE = ".oma-memory-synced.json";
+
+async function readSynced(cwd: string): Promise<string[]> {
+  try {
+    const parsed: unknown = JSON.parse(await readFile(path.join(cwd, SYNCED_FILE), "utf8"));
+    return Array.isArray(parsed) ? parsed.filter((p): p is string => typeof p === "string") : [];
+  } catch {
+    return []; // first turn in this directory
+  }
+}
+
+async function writeSynced(cwd: string, files: Iterable<string>): Promise<void> {
+  await writeFile(path.join(cwd, SYNCED_FILE), JSON.stringify([...new Set(files)]), "utf8");
+}
+
 /** Materialize the session's attached stores into <cwd>/memory/<name>/<path>.
  *  Throws on resolve failure — callers treat memory as best-effort and must
  *  not let it block the turn. */
@@ -148,6 +171,21 @@ export async function materializeMemory(
   const storeByName = new Map<string, { storeId: string; access: "read_write" | "read_only" }>();
   const stores = await port.resolve(tenantId, sessionId);
   const lines: string[] = [];
+  const memRoot = path.join(cwd, "memory");
+  const current = new Set(
+    stores.flatMap((s) => s.memories.map((m) => path.join(memRoot, s.name, m.path))),
+  );
+  const unlisted = stores.filter((s) => s.unlisted).map((s) => path.join(memRoot, s.name) + path.sep);
+  const kept: string[] = [];
+  for (const rel of await readSynced(cwd)) {
+    const abs = path.join(memRoot, rel);
+    // The agent can edit the list; it must not reach outside memory/.
+    if (current.has(abs) || !abs.startsWith(memRoot + path.sep)) continue;
+    if (unlisted.some((dir) => abs.startsWith(dir))) kept.push(rel);
+    else await rm(abs, { force: true });
+  }
+  await mkdir(cwd, { recursive: true });
+  await writeSynced(cwd, [...kept, ...[...current].map((abs) => path.relative(memRoot, abs))]);
   for (const store of stores) {
     storeByName.set(store.name, { storeId: store.storeId, access: store.access });
     const storeDir = path.join(cwd, "memory", store.name);
@@ -199,12 +237,13 @@ export async function writeBackMemory(
   const files = await walkFiles(memRoot).catch(() => [] as string[]);
   let saved = 0;
   const conflicts: string[] = [];
+  const created: string[] = [];
   for (const abs of files) {
     const rel = path.relative(memRoot, abs); // "<storeName>/<memPath...>"
     const segs = rel.split(path.sep);
     if (segs.length < 2) continue; // stray file directly under memory/
     const storeName = segs[0];
-    const memPath = segs.slice(1).join("/");
+    const relPath = segs.slice(1).join("/");
     const store = storeByName.get(storeName);
     if (!store || store.access !== "read_write") continue;
 
@@ -221,13 +260,16 @@ export async function writeBackMemory(
       tenantId,
       sessionId,
       storeId: store.storeId,
-      path: memPath,
+      path: prior?.memPath ?? `/${relPath}`,
       content,
       baseSha256: prior ? prior.sha256 : null,
     });
-    if (res.ok) saved++;
-    else if (res.conflict) conflicts.push(`${storeName}/${memPath}`);
+    if (res.ok) {
+      saved++;
+      if (!prior) created.push(rel);
+    } else if (res.conflict) conflicts.push(`${storeName}/${relPath}`);
   }
+  if (created.length > 0) await writeSynced(cwd, [...(await readSynced(cwd)), ...created]);
   return { saved, conflicts };
 }
 

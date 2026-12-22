@@ -129,8 +129,14 @@ export interface MemoryRepo {
   /** Delete the index row + write a version atomically. */
   deleteWithVersion(memoryId: string, version: NewMemoryVersionInput): Promise<void>;
 
-  /** Index lookup by path. Returns metadata only — content is in R2. */
+  /** Index lookup by path. Returns metadata only — content is in R2.
+   *  "/a.md" and "a.md" name the same object, so either finds the note;
+   *  the exact spelling wins when an older index holds both. */
   findByPath(storeId: string, path: string): Promise<MemoryRow | null>;
+  /** Every index row of the object at `path` (see findByPath), exact
+   *  spelling first. More than one only on indexes written before lookups
+   *  ignored the leading slash. */
+  findAllByPath(storeId: string, path: string): Promise<MemoryRow[]>;
   /** Index lookup by id. Returns metadata only — content is in R2. */
   findById(storeId: string, memoryId: string): Promise<MemoryRow | null>;
   /** List memories in a store, optionally filtered by path prefix. Metadata only. */
@@ -142,6 +148,9 @@ export interface MemoryRepo {
    *   - If a row exists at the path with a different etag, update etag/sha/size +
    *     insert a `modified` version.
    *   - If etag matches the existing row, no-op (R2 event re-delivery dedupe).
+   *   - If only the etag differs and the content is the same, refresh the etag
+   *     without a version: nothing was edited.
+   *   - Every row of the object is brought up to date (see findAllByPath).
    *
    * Returns true if a write occurred, false on dedupe.
    */
@@ -165,11 +174,16 @@ export interface MemoryRepo {
    *   - If a row exists at (store_id, path), delete it + insert a `deleted` version.
    *   - If no row exists, no-op (dedupe).
    *
+   * Delete notices arrive late and out of order. Callers pass the rows they
+   * read BEFORE checking that the object is gone as `observed`; a row that
+   * changed since then belongs to a note written again and is left alone.
+   *
    * Returns true if a delete occurred, false on dedupe.
    */
   deleteFromEvent(input: {
     storeId: string;
     path: string;
+    observed?: MemoryRow[];
     actor: Actor;
     nowMs: number;
     versionId: string;

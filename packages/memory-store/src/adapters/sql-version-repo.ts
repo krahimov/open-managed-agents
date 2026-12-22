@@ -52,14 +52,16 @@ export class SqlMemoryVersionRepo implements MemoryVersionRepo {
   }
 
   async redact(storeId: string, versionId: string): Promise<MemoryVersionRow> {
+    // Blanks rather than nulls: the self-host schemas declare these columns
+    // NOT NULL. toRow reports them as null for a redacted row either way.
     await runOnce(
       this.db
         .update(memory_versions)
         .set({
-          path: null,
-          content: null,
-          content_sha256: null,
-          size_bytes: null,
+          path: "",
+          content: "",
+          content_sha256: "",
+          size_bytes: 0,
           redacted: 1,
         })
         .where(and(eq(memory_versions.id, versionId), eq(memory_versions.store_id, storeId))),
@@ -126,19 +128,20 @@ export class SqlMemoryVersionRepo implements MemoryVersionRepo {
 }
 
 function toRow(r: typeof memory_versions.$inferSelect): MemoryVersionRow {
+  const redacted = r.redacted === 1;
   return {
     id: r.id,
     memory_id: r.memory_id,
     store_id: r.store_id,
     operation: r.operation as MemoryVersionRow["operation"],
-    path: r.path,
-    content: r.content,
-    content_sha256: r.content_sha256,
-    size_bytes: r.size_bytes,
+    path: redacted ? null : r.path,
+    content: redacted ? null : r.content,
+    content_sha256: redacted ? null : r.content_sha256,
+    size_bytes: redacted ? null : r.size_bytes,
     actor_type: r.actor_type as Actor["type"],
     actor_id: r.actor_id,
     created_at: msToIso(r.created_at),
-    redacted: r.redacted === 1,
+    redacted,
   };
 }
 
