@@ -245,6 +245,8 @@ export function composioLogoUrl(entry: Pick<ComposioIntegrationEntry, "slug" | "
 
 export function composioEntriesFromCatalog(
   catalog: ComposioToolkitCatalogResponse | null | undefined,
+  /** Apps to list even when the catalog did not send them. */
+  own: ComposioIntegrationEntry[] = COMPOSIO_MANAGED_AGENT_INTEGRATIONS,
 ): ComposioIntegrationEntry[] {
   const dynamic = (catalog?.items ?? [])
     .filter((toolkit) => toolkit.slug)
@@ -260,7 +262,7 @@ export function composioEntriesFromCatalog(
     }));
 
   const bySlug = new Map<string, ComposioIntegrationEntry>();
-  for (const entry of [...dynamic, ...COMPOSIO_MANAGED_AGENT_INTEGRATIONS]) {
+  for (const entry of [...dynamic, ...own]) {
     if (!bySlug.has(entry.slug)) bySlug.set(entry.slug, entry);
   }
   return [...bySlug.values()];
