@@ -1,5 +1,13 @@
 # @openma/cli
 
+## 0.5.1
+
+### Patch Changes
+
+- [#13](https://github.com/krahimov/open-managed-agents/pull/13) [`8c005cb`](https://github.com/krahimov/open-managed-agents/commit/8c005cba1d0a718ebad7657aaedb8d5289a9398b) Thanks [@krahimov](https://github.com/krahimov)! - Add agent manifest plan/apply commands, JSON file creation support, automatic Harness Studio CLI sign-in handoff, and Composio auth handoff for manifest apps.
+
+- [#70](https://github.com/krahimov/open-managed-agents/pull/70) [`ba523c5`](https://github.com/krahimov/open-managed-agents/commit/ba523c582b362d92fe56503f5e724b44ec00b6ca) Thanks [@krahimov](https://github.com/krahimov)! - Match the shapes the API returns: sessions carry `agent_id`, stored events carry `data`, every list exposes `next_page`, and `agents.list({ archived })` filters. Session `status` is now typed as `idle | running | rescheduling | terminated` and `title` may be null. `oma sessions list` shows the agent again.
+
 ## 0.5.0
 
 ### Minor Changes
