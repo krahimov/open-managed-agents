@@ -290,6 +290,52 @@ describe("service-level arming (dormant-rule fix)", () => {
 });
 
 describe("vault MCP injection", () => {
+  describe("editing the trigger of an armed rule", () => {
+    const armed = async (config: Record<string, unknown> = { cron: "0 0 1 1 *", timezone: "UTC", prompt: "old" }) => {
+      const h = build();
+      const rule = await h.ambientRules.create({
+        tenantId: TENANT,
+        agentId: "agent_1",
+        input: { name: "r", trigger: { source: "schedule", config } },
+      });
+      const update = (input: Parameters<typeof h.ambientRules.update>[0]["input"]) =>
+        h.ambientRules.update({ tenantId: TENANT, agentId: "agent_1", ruleId: rule.id, input });
+      return { rule, update };
+    };
+    const schedule = (config: Record<string, unknown>) => ({ trigger: { source: "schedule" as const, config } });
+
+    it("a new cron moves the next run", async () => {
+      const { rule, update } = await armed();
+      expect(rule.next_wake_at).toBe("2027-01-01T00:00:00.000Z");
+      const row = await update(schedule({ cron: "0 8 * * *", timezone: "UTC" }));
+      expect(row.next_wake_at).toBe("2026-07-03T08:00:00.000Z");
+    });
+
+    it("a new time zone moves the next run", async () => {
+      const { update } = await armed({ cron: "0 8 * * *", timezone: "UTC" });
+      const row = await update(schedule({ cron: "0 8 * * *", timezone: "America/New_York" }));
+      expect(row.next_wake_at).toBe("2026-07-02T12:00:00.000Z");
+    });
+
+    it("a rule that stops being a schedule, or is off, has no next run", async () => {
+      const a = await armed();
+      expect((await a.update({ trigger: { source: "webhook", config: {} } })).next_wake_at).toBeUndefined();
+      const b = await armed();
+      expect(
+        (await b.update({ ...schedule({ cron: "0 8 * * *" }), enabled: false })).next_wake_at,
+      ).toBeUndefined();
+    });
+
+    it("keeps an explicit first run, and the wake when only the prompt changes", async () => {
+      const first = "2026-09-01T00:00:00.000Z";
+      const { update } = await armed();
+      const set = await update({ ...schedule({ cron: "0 8 * * *", timezone: "UTC" }), next_wake_at: first });
+      expect(set.next_wake_at).toBe(first);
+      const prompt = await update(schedule({ cron: "0 8 * * *", timezone: "UTC", prompt: "new" }));
+      expect(prompt.next_wake_at).toBe(first);
+    });
+  });
+
   it("merges vault-derived servers into the spawned snapshot for vault_mcp_servers: all", async () => {
     const { service: ambientRules } = createInMemoryAmbientRuleService({ clock: { nowMs: () => T0 } });
     const created: Array<{ agentSnapshot?: { mcp_servers?: unknown } }> = [];
