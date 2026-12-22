@@ -3785,7 +3785,8 @@ if (platformRootSecret) {
     agents: policyAgents,
     attachAgentMemory: attachAgentMemoryQuietly,
     prepareAgentSnapshot: prepareVaultSessionSnapshot,
-    resolveTenantId: async (userId) => {
+    resolveTenantId: async (userId, tenantId) => {
+      if (tenantId) return (await channelMembership(userId, tenantId)) ? tenantId : null;
       const row = await sql
         .prepare(
           `SELECT tenant_id FROM membership WHERE user_id = ? ORDER BY created_at ASC, tenant_id ASC LIMIT 1`,

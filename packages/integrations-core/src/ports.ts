@@ -100,6 +100,10 @@ export interface HttpClient {
  */
 export interface CreateSessionInput {
   userId: UserId;
+  /** Workspace the publication belongs to. Hosts whose users can be in more
+   *  than one workspace need it; without it they fall back to the user's
+   *  first one. */
+  tenantId?: string;
   agentId: AgentId;
   /** OMA environment the session runs in. Required by the main worker. */
   environmentId: string;
@@ -163,6 +167,8 @@ export interface SessionCreator {
  */
 export interface CreateCredentialInput {
   userId: UserId;
+  /** See CreateSessionInput.tenantId. */
+  tenantId?: string;
   /** Human-readable vault name shown in OMA Console. */
   vaultName: string;
   /** Display label for the credential row. */
@@ -182,6 +188,8 @@ export interface CreateCredentialInput {
 
 export interface CreateCapCliInput {
   userId: UserId;
+  /** See CreateSessionInput.tenantId. */
+  tenantId?: string;
   /** Existing vault id to attach the credential to. Pass null to create a fresh vault. */
   vaultId: string | null;
   vaultName: string;
@@ -246,6 +254,7 @@ export interface VaultManager {
    */
   rotateBearerToken(input: {
     userId: UserId;
+    tenantId?: string;
     vaultId: string;
     newBearerToken: string;
   }): Promise<boolean>;
@@ -257,6 +266,7 @@ export interface VaultManager {
    */
   rotateCapCliToken(input: {
     userId: UserId;
+    tenantId?: string;
     vaultId: string;
     cliId: string;
     newToken: string;

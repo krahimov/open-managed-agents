@@ -252,7 +252,7 @@ export class SlackProvider implements IntegrationProvider {
     // INSERT the publication shell up-front. Doing this here (vs. a separate
     // route handler) keeps the provider as the single source of truth for
     // "what state is a half-finished install in".
-    const tenantId = await this.container.tenants.resolveByUserId(input.userId);
+    const tenantId = input.tenantId ?? (await this.container.tenants.resolveByUserId(input.userId));
     const publication = await this.container.publications.insertShell({
       tenantId,
       userId: input.userId,
@@ -643,6 +643,7 @@ export class SlackProvider implements IntegrationProvider {
     // rejects bot tokens; user token inherits the installer's permissions).
     const { vaultId: userVaultId } = await this.container.vaults.createCredentialForUser({
       userId: state.userId,
+      tenantId: pub.tenantId,
       vaultName: `Slack · ${token.team.name} · ${pub.persona.name} (user)`,
       displayName: `Slack MCP user token (${pub.persona.name})`,
       mcpServerUrl: SLACK_MCP_URL,
@@ -654,6 +655,7 @@ export class SlackProvider implements IntegrationProvider {
     // calls Web API methods directly without going through MCP.
     const { vaultId: botVaultId } = await this.container.vaults.createCredentialForUser({
       userId: state.userId,
+      tenantId: pub.tenantId,
       vaultName: `Slack · ${token.team.name} · ${pub.persona.name} (bot)`,
       displayName: `Slack bot token (${pub.persona.name})`,
       mcpServerUrl: SLACK_API_URL,
@@ -1233,6 +1235,7 @@ export class SlackProvider implements IntegrationProvider {
       }
       const created = await this.container.sessions.create({
         userId: publication.userId,
+        tenantId: publication.tenantId,
         agentId: publication.agentId,
         environmentId: publication.environmentId,
         vaultIds,
@@ -1280,6 +1283,7 @@ export class SlackProvider implements IntegrationProvider {
     // per_event (or per_thread without a scopeKey): always fresh session.
     const created = await this.container.sessions.create({
       userId: publication.userId,
+      tenantId: publication.tenantId,
       agentId: publication.agentId,
       environmentId: publication.environmentId,
       vaultIds,
@@ -1343,6 +1347,7 @@ export class SlackProvider implements IntegrationProvider {
       try {
         created = await this.container.sessions.create({
           userId: publication.userId,
+          tenantId: publication.tenantId,
           agentId: publication.agentId,
           environmentId: publication.environmentId,
           vaultIds,
@@ -1434,6 +1439,7 @@ export class SlackProvider implements IntegrationProvider {
     // a session and atomically reassign the row.
     const created = await this.container.sessions.create({
       userId: publication.userId,
+      tenantId: publication.tenantId,
       agentId: publication.agentId,
       environmentId: publication.environmentId,
       vaultIds,

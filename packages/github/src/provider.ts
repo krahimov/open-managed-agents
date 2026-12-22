@@ -281,7 +281,7 @@ export class GitHubProvider implements IntegrationProvider {
    * GitHub's App registration form.
    */
   private async startPublication(input: StartInstallInput): Promise<InstallStep> {
-    const tenantId = await this.container.tenants.resolveByUserId(input.userId);
+    const tenantId = input.tenantId ?? (await this.container.tenants.resolveByUserId(input.userId));
     const { publication, appOmaId } = await this.container.publications.insertShell({
       tenantId,
       userId: input.userId,
@@ -594,6 +594,7 @@ export class GitHubProvider implements IntegrationProvider {
     //      agent runs `gh` / `git`. Token never enters sandbox process env.
     const { vaultId } = await this.container.vaults.createCredentialForUser({
       userId: state.userId,
+      tenantId: pub.tenantId,
       vaultName: `GitHub · ${installDetail.account.login} · ${pub.persona.name}`,
       displayName: `GitHub MCP token (${pub.persona.name})`,
       mcpServerUrl: this.config.mcpServerUrl,
@@ -602,6 +603,7 @@ export class GitHubProvider implements IntegrationProvider {
     });
     await this.container.vaults.addCapCliCredential({
       userId: state.userId,
+      tenantId: pub.tenantId,
       vaultId,
       vaultName: `GitHub · ${installDetail.account.login} · ${pub.persona.name}`,
       displayName: `GitHub CLI token (${pub.persona.name})`,
@@ -1140,6 +1142,7 @@ export class GitHubProvider implements IntegrationProvider {
       try {
         const created = await this.container.sessions.create({
           userId: publication.userId,
+          tenantId: publication.tenantId,
           agentId: publication.agentId,
           environmentId: publication.environmentId,
           vaultIds,
@@ -1174,6 +1177,7 @@ export class GitHubProvider implements IntegrationProvider {
 
     const created = await this.container.sessions.create({
       userId: publication.userId,
+      tenantId: publication.tenantId,
       agentId: publication.agentId,
       environmentId: publication.environmentId,
       vaultIds,
@@ -1243,6 +1247,7 @@ export class GitHubProvider implements IntegrationProvider {
   private async refreshInstallationToken(installation: {
     id: string;
     userId: string;
+    tenantId: string;
     workspaceId: string;
     appId: string | null;
     vaultId: string | null;
@@ -1279,11 +1284,13 @@ export class GitHubProvider implements IntegrationProvider {
 
     await this.container.vaults.rotateBearerToken({
       userId: installation.userId,
+      tenantId: installation.tenantId,
       vaultId: installation.vaultId,
       newBearerToken: fresh.token,
     });
     await this.container.vaults.rotateCapCliToken({
       userId: installation.userId,
+      tenantId: installation.tenantId,
       vaultId: installation.vaultId,
       cliId: "gh",
       newToken: fresh.token,

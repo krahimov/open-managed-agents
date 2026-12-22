@@ -175,6 +175,8 @@ export class LinearProvider implements IntegrationProvider {
    */
   async installPersonalToken(input: {
     userId: string;
+    /** See StartInstallInput.tenantId. */
+    tenantId?: string;
     agentId: string;
     environmentId: string;
     persona: Persona;
@@ -202,7 +204,7 @@ export class LinearProvider implements IntegrationProvider {
       );
     }
 
-    const tenantId = await this.container.tenants.resolveByUserId(input.userId);
+    const tenantId = input.tenantId ?? (await this.container.tenants.resolveByUserId(input.userId));
 
     // Reject conflicting active install (same workspace + same install_kind).
     // Two PAT installs of the same workspace by the same OMA tenant would
@@ -235,6 +237,7 @@ export class LinearProvider implements IntegrationProvider {
 
     const { vaultId } = await this.container.vaults.createCredentialForUser({
       userId: input.userId,
+      tenantId,
       vaultName: `Linear · ${organization.name} · ${input.persona.name} (PAT)`,
       displayName: `Linear PAT (${input.persona.name})`,
       mcpServerUrl: LINEAR_MCP_URL,
@@ -284,6 +287,8 @@ export class LinearProvider implements IntegrationProvider {
    */
   async startPublication(input: {
     userId: string;
+    /** See StartInstallInput.tenantId. */
+    tenantId?: string;
     agentId: string;
     environmentId: string;
     persona: Persona;
@@ -303,7 +308,7 @@ export class LinearProvider implements IntegrationProvider {
     }
     if (!input.persona?.name) throw new Error("startPublication: persona.name required");
 
-    const tenantId = await this.container.tenants.resolveByUserId(input.userId);
+    const tenantId = input.tenantId ?? (await this.container.tenants.resolveByUserId(input.userId));
     const publication = await this.container.publications.insertShell({
       tenantId,
       userId: input.userId,
@@ -564,6 +569,7 @@ export class LinearProvider implements IntegrationProvider {
     // Vault for outbound token injection.
     const { vaultId } = await this.container.vaults.createCredentialForUser({
       userId: pub.userId,
+      tenantId: pub.tenantId,
       vaultName: `Linear · ${organization.name} · ${pub.persona.name}`,
       displayName: `Linear MCP token (${pub.persona.name})`,
       mcpServerUrl: LINEAR_MCP_URL,
@@ -967,6 +973,7 @@ export class LinearProvider implements IntegrationProvider {
       try {
         const created = await this.container.sessions.create({
           userId: publication.userId,
+          tenantId: publication.tenantId,
           agentId: publication.agentId,
           environmentId: publication.environmentId,
           vaultIds,
@@ -1005,6 +1012,7 @@ export class LinearProvider implements IntegrationProvider {
     // per_event (or per_issue without an issue id): always fresh session.
     const created = await this.container.sessions.create({
       userId: publication.userId,
+      tenantId: publication.tenantId,
       agentId: publication.agentId,
       environmentId: publication.environmentId,
       vaultIds,
@@ -1189,6 +1197,7 @@ export class LinearProvider implements IntegrationProvider {
     if (installation.vaultId) {
       await this.container.vaults.rotateBearerToken({
         userId: installation.userId,
+        tenantId: installation.tenantId,
         vaultId: installation.vaultId,
         newBearerToken: fresh.access_token,
       });
@@ -1354,6 +1363,7 @@ export class LinearProvider implements IntegrationProvider {
     if (inst.vaultId) {
       await this.container.vaults.rotateBearerToken({
         userId: inst.userId,
+        tenantId: inst.tenantId,
         vaultId: inst.vaultId,
         newBearerToken: token.access_token,
       });
@@ -1584,6 +1594,7 @@ export class LinearProvider implements IntegrationProvider {
       };
       const created = await this.container.sessions.create({
         userId: publication.userId,
+        tenantId: publication.tenantId,
         agentId: publication.agentId,
         environmentId: publication.environmentId,
         vaultIds: installation.vaultId ? [installation.vaultId] : [],

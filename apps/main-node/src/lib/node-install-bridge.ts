@@ -97,8 +97,9 @@ export interface NodeInstallBridgeOpts {
   agents: AgentService;
   /** Look up the OMA tenantId for a userId. main-node uses the membership
    *  table for this; we accept it as a callback so the bridge stays
-   *  agnostic to better-auth wiring. */
-  resolveTenantId: (userId: string) => Promise<string | null>;
+   *  agnostic to better-auth wiring. With `tenantId`, return it only while
+   *  the user is a member of that workspace. */
+  resolveTenantId: (userId: string, tenantId?: string) => Promise<string | null>;
   /** Optional: append a webhook-driven event onto a session, new or existing.
    *  When unset the event is only logged (older callers don't depend on it;
    *  main-node wires it). */
@@ -112,12 +113,41 @@ export interface NodeInstallBridgeOpts {
   prepareAgentSnapshot?: <A extends Record<string, unknown>>(tenantId: string, vaultIds: string[], agent: A) => Promise<A>;
 }
 
+/** The workspace an integration acts in. Rows written before publications
+ *  recorded one fall back to the user's first workspace. */
+async function workspaceFor(
+  opts: NodeInstallBridgeOpts,
+  input: { userId: string; tenantId?: string },
+): Promise<string> {
+  const resolved = await opts.resolveTenantId(input.userId, input.tenantId || undefined);
+  if (resolved) return resolved;
+  throw new Error(
+    input.tenantId ? "the publisher is no longer a member of this workspace" : "user has no tenant",
+  );
+}
+
 export class NodeInstallBridge implements InstallBridge {
   constructor(private readonly opts: NodeInstallBridgeOpts) {}
+
+  /** The callback only carries the signed state, and the publisher may have
+   *  left the workspace since. Check before the provider hands out a token. */
+  private async assertPublisherIsMember(
+    provider: "linear" | "github" | "slack",
+    state: string,
+    containers: ReturnType<NodeInstallBridge["buildContainers"]>,
+  ): Promise<void> {
+    // A bad state is the provider's to report.
+    const { publicationId } = await containers.linear.jwt
+      .verify<{ publicationId?: string }>(state)
+      .catch(() => ({ publicationId: undefined }));
+    const pub = publicationId ? await containers[provider].publications.get(publicationId) : null;
+    if (pub) await workspaceFor(this.opts, pub);
+  }
 
   async continueInstall(args: ContinueInstallArgs): Promise<ContinueInstallResult> {
     const containers = this.buildContainers();
     const { jwt } = containers.linear;
+    await this.assertPublisherIsMember(args.provider, args.state ?? "", containers);
 
     if (args.provider === "linear") {
       const provider = new LinearProvider(containers.linear, {
@@ -245,11 +275,13 @@ export class NodeInstallBridge implements InstallBridge {
     const fresh = parseInstallationTokenResponse(tokRes.body);
     await container.vaults.rotateBearerToken({
       userId: args.userId,
+      tenantId: installation.tenantId,
       vaultId: args.vaultId,
       newBearerToken: fresh.token,
     });
     await container.vaults.rotateCapCliToken({
       userId: args.userId,
+      tenantId: installation.tenantId,
       vaultId: args.vaultId,
       cliId: "gh",
       newToken: fresh.token,
@@ -338,6 +370,7 @@ export class NodeInstallBridge implements InstallBridge {
       }
       const result = await provider.startInstall({
         userId: body.userId as string,
+        tenantId: body.tenantId as string | undefined,
         agentId: body.agentId as string,
         environmentId: body.environmentId as string,
         mode: "full",
@@ -414,6 +447,7 @@ export class NodeInstallBridge implements InstallBridge {
       try {
         const r = await providers.linear.startPublication({
           userId: body.userId as string,
+          tenantId: body.tenantId as string | undefined,
           agentId: body.agentId as string,
           environmentId: body.environmentId as string,
           persona: {
@@ -512,6 +546,7 @@ export class NodeInstallBridge implements InstallBridge {
       try {
         const r = await providers.linear.installPersonalToken({
           userId: body.userId as string,
+          tenantId: body.tenantId as string | undefined,
           agentId: body.agentId as string,
           environmentId: body.environmentId as string,
           persona: {
@@ -592,8 +627,7 @@ class InProcessSessionCreator implements SessionCreator {
   constructor(private readonly opts: NodeInstallBridgeOpts) {}
 
   async create(input: CreateSessionInput): Promise<{ sessionId: SessionId }> {
-    const tenantId = await this.opts.resolveTenantId(input.userId);
-    if (!tenantId) throw new Error("user has no tenant");
+    const tenantId = await workspaceFor(this.opts, input);
     const agentRow = await this.opts.agents.get({ tenantId, agentId: input.agentId });
     if (!agentRow) throw new Error("agent not found in tenant");
     // Strip tenant_id like internal.ts does so the snapshot shape matches.
@@ -725,8 +759,7 @@ class InProcessVaultManager implements VaultManager {
   async createCredentialForUser(
     input: CreateCredentialInput,
   ): Promise<{ vaultId: string; credentialId: string }> {
-    const tenantId = await this.opts.resolveTenantId(input.userId);
-    if (!tenantId) throw new Error("user has no tenant");
+    const tenantId = await workspaceFor(this.opts, input);
     const vault = await this.opts.vaults.create({ tenantId, name: input.vaultName });
     const cred = await this.opts.credentials.create({
       tenantId,
@@ -745,8 +778,7 @@ class InProcessVaultManager implements VaultManager {
   async addCapCliCredential(
     input: CreateCapCliInput,
   ): Promise<{ vaultId: string; credentialId: string }> {
-    const tenantId = await this.opts.resolveTenantId(input.userId);
-    if (!tenantId) throw new Error("user has no tenant");
+    const tenantId = await workspaceFor(this.opts, input);
     let vaultId = input.vaultId;
     if (!vaultId) {
       const v = await this.opts.vaults.create({ tenantId, name: input.vaultName });
@@ -771,10 +803,11 @@ class InProcessVaultManager implements VaultManager {
 
   async rotateBearerToken(input: {
     userId: string;
+    tenantId?: string;
     vaultId: string;
     newBearerToken: string;
   }): Promise<boolean> {
-    const tenantId = await this.opts.resolveTenantId(input.userId);
+    const tenantId = await this.opts.resolveTenantId(input.userId, input.tenantId || undefined);
     if (!tenantId) return false;
     const list = await this.opts.credentials.list({ tenantId, vaultId: input.vaultId });
     const target = list.find((c) => c.auth?.type === "static_bearer");
@@ -790,11 +823,12 @@ class InProcessVaultManager implements VaultManager {
 
   async rotateCapCliToken(input: {
     userId: string;
+    tenantId?: string;
     vaultId: string;
     cliId: string;
     newToken: string;
   }): Promise<boolean> {
-    const tenantId = await this.opts.resolveTenantId(input.userId);
+    const tenantId = await this.opts.resolveTenantId(input.userId, input.tenantId || undefined);
     if (!tenantId) return false;
     const list = await this.opts.credentials.list({ tenantId, vaultId: input.vaultId });
     const target = list.find(

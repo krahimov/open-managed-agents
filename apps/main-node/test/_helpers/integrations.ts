@@ -2,6 +2,7 @@
 // forwarder and HTTP routes over a throwaway SQLite, with every provider call
 // answered by a fake fetch.
 
+import { generateKeyPairSync } from "node:crypto";
 import { Hono } from "hono";
 import { vi } from "vitest";
 import { createSqliteAgentService } from "@open-managed-agents/agents-store";
@@ -58,10 +59,12 @@ export async function integrationsHarness(overrides: Partial<NodeInstallBridgeOp
     credentials,
     sessions,
     agents,
-    resolveTenantId: async (userId) =>
+    resolveTenantId: async (userId, tenantId) =>
       (await sql
-        .prepare(`SELECT tenant_id FROM membership WHERE user_id = ? ORDER BY created_at ASC LIMIT 1`)
-        .bind(userId)
+        .prepare(
+          `SELECT tenant_id FROM membership WHERE user_id = ? AND tenant_id = COALESCE(?, tenant_id) ORDER BY created_at ASC LIMIT 1`,
+        )
+        .bind(userId, tenantId ?? null)
         .first<{ tenant_id: string }>())?.tenant_id ?? null,
     appendUserEvent: async (sessionId, tenantId, _agentId, event) => {
       appended.push({ sessionId, tenantId, event: event as never });
@@ -153,12 +156,18 @@ export const slackToken = (over: Record<string, unknown> = {}) => ({
 });
 
 /** Start a Slack install and paste credentials; returns the OAuth state. */
-export async function slackInstallUpToOAuth(h: Harness, tenant: string, agentId: string) {
+export async function slackInstallUpToOAuth(
+  h: Harness,
+  tenant: string,
+  agentId: string,
+  extra: Record<string, unknown> = {},
+) {
   const start = await h.api(tenant)("POST", "/slack/start-a1", {
     agentId,
     environmentId: "env_local",
     personaName: "Bot",
     returnUrl: RETURN_URL,
+    ...extra,
   });
   if (start.status !== 200) throw new Error(`start failed: ${JSON.stringify(start.body)}`);
   const creds = await h.api(tenant)("POST", "/slack/credentials", {
@@ -172,5 +181,87 @@ export async function slackInstallUpToOAuth(h: Harness, tenant: string, agentId:
     publicationId: start.body.publicationId as string,
     formToken: start.body.formToken as string,
     state: new URL(creds.body.url as string).searchParams.get("state")!,
+  };
+}
+
+export type Provider = "slack" | "github" | "linear";
+
+const PEM = generateKeyPairSync("rsa", { modulusLength: 2048 }).privateKey.export({
+  type: "pkcs8",
+  format: "pem",
+}) as string;
+
+/** Every provider endpoint an install touches. `onExchange` runs while the
+ *  provider is answering the token exchange. */
+export function fakeProviders(
+  onExchange: () => Promise<unknown> = async () => undefined,
+  { githubToken = "ghs_fake" } = {},
+) {
+  const exchanged = (body: unknown) => async () => {
+    await onExchange();
+    return body;
+  };
+  return fakeFetch([
+    ["https://slack.com/api/oauth.v2.access", exchanged(slackToken())],
+    ["https://slack.com/api/auth.test", () => ({ ok: true })],
+    ["https://mcp.slack.com/", () => ({})],
+    [/api\.github\.com\/app$/, () => ({ id: 42, slug: "bot-app", name: "Bot", owner: { login: "acme" } })],
+    [/access_tokens$/, exchanged({ token: githubToken, expires_at: "2099-01-01T00:00:00Z", permissions: {} })],
+    [
+      /app\/installations\/77$/,
+      () => ({ id: 77, account: { login: "acme", id: 1, type: "Organization" }, permissions: { issues: "write" }, events: [] }),
+    ],
+    [
+      "https://api.linear.app/oauth/token",
+      exchanged({ access_token: "lin_fake", token_type: "Bearer", expires_in: 3600, scope: "read", refresh_token: "r" }),
+    ],
+    [
+      "https://api.linear.app/graphql",
+      () => ({ data: { viewer: { id: "U_LIN", name: "Bot" }, organization: { id: "ORG", name: "Acme", urlKey: "acme" } } }),
+    ],
+  ]);
+}
+
+/** Walk an install up to the provider's redirect; returns the callback URL. */
+export async function readyToCallBack(
+  h: Harness,
+  provider: Provider,
+  tenant = HOME,
+  extra: Record<string, unknown> = {},
+) {
+  const agent = await h.createAgent(tenant);
+  const api = h.api(tenant);
+  const start = { agentId: agent.id, environmentId: "env_local", personaName: "Bot", returnUrl: RETURN_URL, ...extra };
+  if (provider === "slack") {
+    const { publicationId, state } = await slackInstallUpToOAuth(h, tenant, agent.id, extra);
+    return { agentId: agent.id, publicationId, url: `/slack/oauth/pub/${publicationId}/callback?code=c&state=${encodeURIComponent(state)}` };
+  }
+  if (provider === "github") {
+    const { body } = await api("POST", "/github/start-a1", start);
+    const creds = await api("POST", "/github/credentials", {
+      formToken: body.formToken,
+      appId: "42",
+      privateKey: PEM,
+      webhookSecret: "whs",
+    });
+    const state = new URL(creds.body.url).searchParams.get("state")!;
+    return {
+      agentId: agent.id,
+      publicationId: body.publicationId as string,
+      url: `/github/oauth/pub/${body.publicationId}/callback?installation_id=77&state=${encodeURIComponent(state)}`,
+    };
+  }
+  const { body } = await api("POST", "/linear/publications", start);
+  const creds = await api("PATCH", `/linear/publications/${body.publication_id}/credentials`, {
+    clientId: "cid",
+    clientSecret: "csec",
+    webhookSecret: "whs",
+    returnUrl: RETURN_URL,
+  });
+  const state = new URL(creds.body.install_url).searchParams.get("state")!;
+  return {
+    agentId: agent.id,
+    publicationId: body.publication_id as string,
+    url: `/linear/oauth/pub/${body.publication_id}/callback?code=c&state=${encodeURIComponent(state)}`,
   };
 }

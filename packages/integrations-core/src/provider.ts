@@ -48,6 +48,9 @@ export type McpToolResult =
 /** Hint for which install flow to run. */
 export interface StartInstallInput {
   userId: UserId;
+  /** Workspace the install was started in, taken from the authenticated
+   *  request (never from the browser's body). See CreateSessionInput.tenantId. */
+  tenantId?: string;
   agentId: AgentId;
   /** OMA environment the agent will use when triggered. */
   environmentId: string;
