@@ -266,8 +266,8 @@ export interface SessionSummary {
   id: string;
   agent_id: string;
   environment_id: string;
-  title: string;
-  status: "idle" | "running" | "error";
+  title: string | null;
+  status: "idle" | "running" | "rescheduling" | "terminated";
   created_at: string;
   updated_at?: string | null;
   archived_at?: string | null;
@@ -286,7 +286,15 @@ export interface EnvironmentSummary {
 export interface PaginatedResponse<T> {
   data: T[];
   has_more?: boolean;
+  /** Pass back as `cursor` for the next page; absent on the last one. */
   next_page?: string | null;
+}
+
+/** Some lists call the cursor `next_cursor`; expose it under one name. */
+export function withNextPage<T>(
+  page: PaginatedResponse<T> & { next_cursor?: string | null },
+): PaginatedResponse<T> {
+  return { ...page, next_page: page.next_page ?? page.next_cursor ?? null };
 }
 
 export interface StoredEvent {

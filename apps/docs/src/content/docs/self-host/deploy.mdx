@@ -101,7 +101,7 @@ npx wrangler deploy --config apps/main/wrangler.jsonc --env staging
 
 ### Multi-shard scaling
 
-The default deployment is single-D1: every tenant lives in one `openma-auth` D1. Code auto-detects this via the absence of `AUTH_DB_01` binding and skips the shard router entirely. If you need horizontal scaling later (10K+ tenants), the multi-shard mode lives in `env.production` overlay — see [Operations → Multi-shard](/self-host/operations/#multi-shard).
+The default deployment is single-D1: every tenant lives in one `openma-auth` D1. Code auto-detects this via the absence of `AUTH_DB_01` binding and skips the shard router entirely. If you need horizontal scaling later (10K+ tenants), the multi-shard mode lives in `env.production` overlay — see [Operations → Multi-shard](/self-host/operations/#multi-shard-scaling).
 
 ## Redeploy after code changes
 

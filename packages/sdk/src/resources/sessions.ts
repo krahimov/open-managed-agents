@@ -1,5 +1,6 @@
 import type { Client } from "../client.js";
 import { parseSSE } from "../sse.js";
+import { withNextPage } from "../types.js";
 import type {
   ContentBlock,
   PaginatedResponse,
@@ -18,7 +19,7 @@ export interface CreateSessionInput {
 
 export interface ListSessionsOptions {
   agent_id?: string;
-  status?: "idle" | "running" | "error";
+  status?: "idle" | "running" | "rescheduling" | "terminated";
   limit?: number;
   cursor?: string;
 }
@@ -73,6 +74,19 @@ export interface ListEventsOptions {
   after_seq?: number;
 }
 
+/** The API nests the agent; `agent_id` is this SDK's flat name for it. */
+function toSessionSummary(session: SessionSummary & { agent?: { id?: string } }): SessionSummary {
+  return { ...session, agent_id: session.agent_id ?? session.agent?.id ?? "" };
+}
+
+/** Self-hosted servers return the event itself with a `seq` on it; hosted ones
+ *  wrap it in `data`. Callers always get `data`. */
+function toStoredEvent(row: StoredEvent): StoredEvent {
+  if (row.data !== undefined) return row;
+  const { seq: _seq, ...event } = row as StoredEvent & Record<string, unknown>;
+  return { ...row, data: event as unknown as SessionEvent };
+}
+
 /**
  * `oma.sessions` — create, list, drive, and read sessions.
  *
@@ -89,19 +103,24 @@ export class SessionsResource {
   constructor(private readonly client: Client) {}
 
   async list(opts: ListSessionsOptions = {}): Promise<PaginatedResponse<SessionSummary>> {
-    return this.client.request<PaginatedResponse<SessionSummary>>(
+    const page = await this.client.request<PaginatedResponse<SessionSummary>>(
       "GET",
       "/v1/sessions",
       { query: opts as Record<string, string | number | boolean | undefined> },
     );
+    return { ...withNextPage(page), data: page.data.map(toSessionSummary) };
   }
 
   async get(sessionId: string): Promise<SessionSummary> {
-    return this.client.request<SessionSummary>("GET", `/v1/sessions/${sessionId}`);
+    return toSessionSummary(
+      await this.client.request<SessionSummary>("GET", `/v1/sessions/${sessionId}`),
+    );
   }
 
   async create(input: CreateSessionInput): Promise<SessionSummary> {
-    return this.client.request<SessionSummary>("POST", "/v1/sessions", { body: input });
+    return toSessionSummary(
+      await this.client.request<SessionSummary>("POST", "/v1/sessions", { body: input }),
+    );
   }
 
   async archive(sessionId: string): Promise<void> {
@@ -114,11 +133,12 @@ export class SessionsResource {
 
   /** Paginated JSON event log. Use `chat` / `tail` for live streams. */
   async events(sessionId: string, opts: ListEventsOptions = {}): Promise<PaginatedResponse<StoredEvent>> {
-    return this.client.request<PaginatedResponse<StoredEvent>>(
+    const page = await this.client.request<PaginatedResponse<StoredEvent>>(
       "GET",
       `/v1/sessions/${sessionId}/events`,
       { query: { limit: opts.limit ?? 100, order: opts.order ?? "asc", after_seq: opts.after_seq } },
     );
+    return { ...page, data: page.data.map(toStoredEvent) };
   }
 
   /**
