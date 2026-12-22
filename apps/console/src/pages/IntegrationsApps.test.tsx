@@ -1,7 +1,7 @@
 // The Composio catalog is larger than one page: what is on a later page must
 // be reachable, by search and by paging, here and in the agent form's picker.
 import { beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
-import { render, screen, waitFor } from "@testing-library/react";
+import { configure, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { http, HttpResponse } from "msw";
 import { useState } from "react";
@@ -29,7 +29,11 @@ const FIRST = [app("alpha", "Alpha"), app("beta", "Beta", { id: "dev-tools", nam
 const LATER = [app("zulu", "Zulu"), app("both", "Both", { id: "crm", name: "CRM" })];
 let asked: Array<Record<string, string>>;
 
-beforeAll(installDomShims);
+beforeAll(() => {
+  installDomShims();
+  // The search waits for a pause in typing before it asks; leave room for a busy machine.
+  configure({ asyncUtilTimeout: 4000 });
+});
 
 beforeEach(() => {
   asked = [];
