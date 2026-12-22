@@ -205,10 +205,26 @@ function ShellPanel() {
   }, [title]);
 
   // Scroll state drives the header's blurred background + hairline.
-  // `<main>` remounts on route change (key), which rebinds the listener.
-  const mainRef = useRef<HTMLElement | null>(null);
+  // `<main>` remounts on route change (key), which rebinds the listener. The
+  // ref is stable: a new function each render would bind one more every time
+  // `scrolled` flips.
   const panelRef = useRef<HTMLDivElement | null>(null);
   const [scrolled, setScrolled] = useState(false);
+  const bindMain = useCallback((el: HTMLElement | null) => {
+    if (!el) return;
+    const onScroll = () => {
+      setScrolled(el.scrollTop > 4);
+      // <Wash> reads this to recede as content scrolls over it.
+      panelRef.current?.style.setProperty("--scroll-y", String(Math.round(el.scrollTop)));
+    };
+    onScroll();
+    el.addEventListener("scroll", onScroll, { passive: true });
+    return () => {
+      el.removeEventListener("scroll", onScroll);
+      setScrolled(false);
+      panelRef.current?.style.setProperty("--scroll-y", "0");
+    };
+  }, []);
 
   // Collapsed, the sidebar is still there as a rail of icons. Only a phone
   // hides it (it becomes a sheet), and then the top bar carries its controls.
@@ -314,21 +330,7 @@ function ShellPanel() {
         </div>
 
         <main
-          ref={(el) => {
-            mainRef.current = el;
-            if (!el) {
-              setScrolled(false);
-              panelRef.current?.style.setProperty("--scroll-y", "0");
-              return;
-            }
-            const onScroll = () => {
-              setScrolled(el.scrollTop > 4);
-              // <Wash> reads this to recede as content scrolls over it.
-              panelRef.current?.style.setProperty("--scroll-y", String(Math.round(el.scrollTop)));
-            };
-            onScroll();
-            el.addEventListener("scroll", onScroll, { passive: true });
-          }}
+          ref={bindMain}
           key={pathname}
           className="no-scrollbar relative min-h-0 flex-1 overflow-y-auto"
         >
