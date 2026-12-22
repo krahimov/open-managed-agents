@@ -76,7 +76,7 @@ export type TrajectoryOutcome =
   | "success"          // session.status_idle 且无错
   | "failure"          // session.error 或 supervisor 失败
   | "timeout"          // 触达墙钟或回合上限
-  | "interrupted"      // user.interrupt
+  | "interrupted"      // user.interrupt，之后会话转为 idle 时也算
   | "running";         // 还没结束
 
 export interface TrajectorySummary {
