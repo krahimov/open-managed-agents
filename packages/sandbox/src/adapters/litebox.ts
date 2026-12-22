@@ -23,7 +23,7 @@
 // the first exec/readFile/writeFile call. We track this via `created` —
 // once true, mutating ops that affect ctor opts throw.
 
-import type { ProcessHandle, SandboxExecutor, SandboxFactory } from "../ports";
+import type { ProcessHandle, SandboxExecResult, SandboxExecutor, SandboxFactory } from "../ports";
 import { promises as fs, mkdirSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { tmpdir } from "node:os";
@@ -92,6 +92,16 @@ export class LiteBoxSandbox implements SandboxExecutor {
   }
 
   async exec(command: string, timeout?: number): Promise<string> {
+    const r = await this.run(command, timeout);
+    return r.failed || r.exitCode === 0 ? r.output : `${r.output}\n[exit ${r.exitCode}]`;
+  }
+
+  async execWithStatus(command: string, timeout?: number): Promise<SandboxExecResult> {
+    const { exitCode, output } = await this.run(command, timeout);
+    return { exitCode, output };
+  }
+
+  private async run(command: string, timeout?: number): Promise<SandboxExecResult & { failed?: boolean }> {
     const box = await this.ensureBox();
     const env = this.buildEnv(command);
     const timeoutMs = timeout ?? this.opts.defaultTimeoutMs ?? 120_000;
@@ -99,12 +109,12 @@ export class LiteBoxSandbox implements SandboxExecutor {
       const r = await box.exec("sh", ["-c", command], env, {
         timeoutSecs: Math.max(1, Math.ceil(timeoutMs / 1000)),
       });
-      const combined =
-        (r.stdout + (r.stderr ? `\n${r.stderr}` : "")).replace(/\s+$/, "") +
-        (r.exitCode !== 0 ? `\n[exit ${r.exitCode}]` : "");
-      return combined;
+      return {
+        exitCode: r.exitCode,
+        output: (r.stdout + (r.stderr ? `\n${r.stderr}` : "")).replace(/\s+$/, ""),
+      };
     } catch (err) {
-      return `[error: ${(err as Error).message}]`;
+      return { exitCode: 1, output: `[error: ${(err as Error).message}]`, failed: true };
     }
   }
 

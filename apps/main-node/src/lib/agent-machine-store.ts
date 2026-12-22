@@ -17,8 +17,11 @@
 //   - lifecycle lease: `tryAcquireLock` wins when the row is unlocked, the
 //     lease expired, or the caller already holds it (re-entrant); renew /
 //     release are guarded by owner.
-//   - attachments: one row per session, liveness = heartbeat_at within
-//     `staleMs` (90 s default; heartbeats every 30 s).
+//   - attachments: one row per session and worker, liveness = heartbeat_at
+//     within `staleMs` (90 s default; heartbeats every 30 s). The primary key
+//     column `session_id` holds `<session>@<worker>`; processes from before
+//     that key write the bare session id. Keeping the table lets both kinds
+//     see each other's activity while a deploy overlaps them.
 // All of these are single-statement so they are atomic on both engines
 // without explicit transactions. `delete` uses `batch` (one transaction)
 // to drop the row together with its attachments.
@@ -43,6 +46,7 @@ import {
   DEFAULT_ATTACHMENT_STALE_MS,
   DEFAULT_EVENT_LIST_LIMIT,
   RUNNING_LIKE_STATES,
+  attachmentKey,
   newAgentMachineRow,
   normalizeExpectedStates,
 } from "@open-managed-agents/sandbox/machines";
@@ -314,7 +318,7 @@ export class NodeAgentMachineStore implements AgentMachineStore {
 
   async upsertAttachment(a: AgentMachineAttachmentInput): Promise<void> {
     // `attached_at` survives a re-upsert for the same machine (heartbeat /
-    // worker / generation refresh); it resets when the session moves to a
+    // generation refresh); it resets when the session moves to a
     // different machine row (after a reset).
     await this.sql
       .prepare(
@@ -336,7 +340,7 @@ export class NodeAgentMachineStore implements AgentMachineStore {
            heartbeat_at = excluded.heartbeat_at`,
       )
       .bind(
-        a.sessionId,
+        attachmentKey(a.sessionId, a.workerId),
         a.machineId,
         a.tenantId,
         a.workerId,
@@ -352,8 +356,8 @@ export class NodeAgentMachineStore implements AgentMachineStore {
 
   async heartbeat(sessionId: string, now: number): Promise<void> {
     await this.sql
-      .prepare(`UPDATE agent_machine_sessions SET heartbeat_at = ? WHERE session_id = ?`)
-      .bind(now, sessionId)
+      .prepare(`UPDATE agent_machine_sessions SET heartbeat_at = ? WHERE ${OF_SESSION}`)
+      .bind(now, sessionId, sessionId)
       .run();
   }
 
@@ -380,16 +384,21 @@ export class NodeAgentMachineStore implements AgentMachineStore {
     sets.push("heartbeat_at = ?");
     params.push(now);
     await this.sql
-      .prepare(`UPDATE agent_machine_sessions SET ${sets.join(", ")} WHERE session_id = ?`)
-      .bind(...params, sessionId)
+      .prepare(`UPDATE agent_machine_sessions SET ${sets.join(", ")} WHERE ${OF_SESSION}`)
+      .bind(...params, sessionId, sessionId)
       .run();
   }
 
-  async detach(sessionId: string): Promise<void> {
-    await this.sql
-      .prepare(`DELETE FROM agent_machine_sessions WHERE session_id = ?`)
-      .bind(sessionId)
-      .run();
+  async detach(sessionId: string, workerId?: string): Promise<void> {
+    const stmt =
+      workerId === undefined
+        ? this.sql
+            .prepare(`DELETE FROM agent_machine_sessions WHERE ${OF_SESSION}`)
+            .bind(sessionId, sessionId)
+        : this.sql
+            .prepare(`DELETE FROM agent_machine_sessions WHERE session_id = ?`)
+            .bind(attachmentKey(sessionId, workerId));
+    await stmt.run();
   }
 
   async liveAttachments(
@@ -486,6 +495,9 @@ const MACHINE_COLUMNS = `id, tenant_id, agent_id, provider, provider_ref, state,
 
 const ATTACHMENT_COLUMNS = `session_id, machine_id, tenant_id, worker_id, generation, turn_active,
   bg_processes, viewers, attached_at, heartbeat_at`;
+
+/** Every worker's attachment of one session; binds the session id twice. */
+const OF_SESSION = `(session_id = ? OR session_id = ? || '@' || worker_id)`;
 
 interface MachineDbRow {
   id: string;
@@ -588,8 +600,9 @@ function parseSpec(json: string, machineId: string): AgentMachineSpec {
 }
 
 function toAttachment(r: AttachmentDbRow): AgentMachineAttachment {
+  const suffix = attachmentKey("", r.worker_id);
   return {
-    sessionId: r.session_id,
+    sessionId: r.session_id.endsWith(suffix) ? r.session_id.slice(0, -suffix.length) : r.session_id,
     machineId: r.machine_id,
     tenantId: r.tenant_id,
     workerId: r.worker_id,

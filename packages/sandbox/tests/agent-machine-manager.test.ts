@@ -218,6 +218,30 @@ describe("persistent agent machines", () => {
     await expect(manager.stop("tenant-a", "agent-a")).rejects.toBeInstanceOf(MachineBusyError);
   });
 
+  it("does not stop a computer another server process is running a turn on", async () => {
+    const { provider, makeManager, manager, store, fake } = fixture();
+    // Both processes hold the same session, as during a deploy.
+    const other = makeManager();
+    const idle = provider("sess-a", other);
+    await idle.acquire();
+    const active = provider("sess-a", manager);
+    await active.setTurnActive(true);
+
+    await expect(other.stop("tenant-a", "agent-a")).rejects.toBeInstanceOf(MachineBusyError);
+    const row = (await manager.get("tenant-a", "agent-a"))!;
+    expect(fake.sandboxes.get(row.providerRef!)?.state).toBe("started");
+
+    // The idle process letting go of the session must not hide the turn.
+    await idle.release();
+    expect((await store.liveAttachments(row.id, Date.now())).map((a) => [a.sessionId, a.workerId, a.turnActive])).toEqual([
+      ["sess-a", manager.workerId, true],
+    ]);
+    await expect(other.stop("tenant-a", "agent-a")).rejects.toBeInstanceOf(MachineBusyError);
+
+    await active.setTurnActive(false);
+    expect((await other.stop("tenant-a", "agent-a"))?.state).toBe("stopped");
+  });
+
   it("keeps orphan remote processes running beyond the idle deadline", async () => {
     let now = 1_000_000;
     const { provider, manager, fake } = fixture(() => now);

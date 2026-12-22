@@ -393,9 +393,9 @@ describe.each(IMPLEMENTATIONS)("AgentMachineStore contract — %s", (_name, buil
     });
 
     // Re-upsert for the same machine keeps attached_at, refreshes the rest.
-    await store.upsertAttachment({ ...base, sessionId: "sess-1", workerId: "node_2", generation: 2, now: T0 + 120 * SEC });
+    await store.upsertAttachment({ ...base, sessionId: "sess-1", generation: 2, now: T0 + 120 * SEC });
     const s1 = (await store.liveAttachments("m1", T0 + 120 * SEC)).find((a) => a.sessionId === "sess-1")!;
-    expect(s1).toMatchObject({ workerId: "node_2", generation: 2, attachedAt: T0, heartbeatAt: T0 + 120 * SEC });
+    expect(s1).toMatchObject({ workerId: "node_1", generation: 2, attachedAt: T0, heartbeatAt: T0 + 120 * SEC });
 
     // Moving a session to another machine resets attached_at and leaves m1.
     await store.insertIfAbsent(insertInput({ id: "m2", agentId: "agent-2" }));
@@ -418,6 +418,23 @@ describe.each(IMPLEMENTATIONS)("AgentMachineStore contract — %s", (_name, buil
     await store.heartbeat("sess-1", T0 + 200 * SEC);
     await store.setAttachmentFlags("sess-1", { viewers: 3 }, T0 + 200 * SEC);
     expect(await store.liveAttachments("m2", T0 + 200 * SEC)).toEqual([]);
+  });
+
+  it("attachments of one session are kept per worker", async () => {
+    await store.insertIfAbsent(insertInput({ id: "m1" }));
+    const base = { sessionId: "sess-1", machineId: "m1", tenantId: "tenant-a", generation: 1, bgProcesses: 0, viewers: 0 };
+    await store.upsertAttachment({ ...base, workerId: "node_1", turnActive: true, now: T0 });
+    await store.upsertAttachment({ ...base, workerId: "node_2", turnActive: false, now: T0 + 1 });
+    const live = async () => (await store.liveAttachments("m1", T0 + 60 * SEC)).map((a) => [a.sessionId, a.workerId, a.turnActive]);
+    expect(await live()).toEqual([["sess-1", "node_1", true], ["sess-1", "node_2", false]]);
+
+    await store.detach("sess-1", "node_2");
+    expect(await live()).toEqual([["sess-1", "node_1", true]]);
+    await store.upsertAttachment({ ...base, workerId: "node_2", turnActive: false, now: T0 + 2 });
+    await store.heartbeat("sess-1", T0 + 100 * SEC);
+    expect(await store.liveAttachments("m1", T0 + 150 * SEC)).toHaveLength(2);
+    await store.detach("sess-1");
+    expect(await live()).toEqual([]);
   });
 
   // ─── countRunning ───────────────────────────────────────────────
@@ -540,6 +557,32 @@ describe("agent machine errors", () => {
   });
 });
 
+describe("NodeAgentMachineStore — rolling deploy", () => {
+  it("shares attachment activity with a process that still writes bare session ids", async () => {
+    const sql = new BetterSqlite3SqlClient(new Database(":memory:"));
+    const store = new NodeAgentMachineStore({ sql, dialect: "sqlite" });
+    await store.ensureSchema();
+    // The statement of the previous release, word for word in its key.
+    const previousRelease = (turnActive: number) => sql.prepare(
+      `INSERT INTO agent_machine_sessions
+         (session_id, machine_id, tenant_id, worker_id, generation, turn_active, bg_processes, viewers, attached_at, heartbeat_at)
+       VALUES ('sess-1', 'm1', 'tenant-a', 'old', 1, ?, 0, 0, ?, ?)
+       ON CONFLICT (session_id) DO UPDATE SET worker_id = excluded.worker_id, turn_active = excluded.turn_active, heartbeat_at = excluded.heartbeat_at`,
+    ).bind(turnActive, T0, T0).run();
+    await previousRelease(1);
+    const base = { sessionId: "sess-1", machineId: "m1", tenantId: "tenant-a", workerId: "new", generation: 1, bgProcesses: 0, viewers: 0, now: T0 + 1 };
+    await store.upsertAttachment({ ...base, turnActive: false });
+    expect((await store.liveAttachments("m1", T0 + SEC)).map((a) => [a.sessionId, a.workerId, a.turnActive])).toEqual([
+      ["sess-1", "old", true], ["sess-1", "new", false],
+    ]);
+    await store.upsertAttachment({ ...base, turnActive: true });
+    await previousRelease(0);
+    // The previous release reads by machine_id only, so it sees both rows.
+    const seen = await sql.prepare(`SELECT turn_active FROM agent_machine_sessions WHERE machine_id = 'm1' ORDER BY attached_at`).all<{ turn_active: number }>();
+    expect((seen.results ?? []).map((r) => r.turn_active)).toEqual([0, 1]);
+  });
+});
+
 // ─── postgres (gated) ─────────────────────────────────────────────
 //
 // Skipped unless PG_TEST_URL is set (typical local: postgres://oma:oma@
@@ -627,9 +670,15 @@ dpg("NodeAgentMachineStore — postgres", () => {
       turnActive: false, bgProcesses: 1, viewers: 0, now: T0 + SEC,
     });
     expect(await pgStore.liveAttachments(row.id, T0 + SEC)).toMatchObject([
-      { sessionId: sid, workerId: "w2", turnActive: false, bgProcesses: 1, attachedAt: T0, heartbeatAt: T0 + SEC },
+      { sessionId: sid, workerId: "w", turnActive: true, attachedAt: T0, heartbeatAt: T0 },
+      { sessionId: sid, workerId: "w2", turnActive: false, bgProcesses: 1, attachedAt: T0 + SEC, heartbeatAt: T0 + SEC },
     ]);
-    expect(await pgStore.deleteStaleAttachments(T0 + SEC + 90 * SEC, 90 * SEC)).toBe(1);
+    await pgStore.detach(sid, "w2");
+    await pgStore.heartbeat(sid, T0 + SEC);
+    await pgStore.setAttachmentFlags(sid, { viewers: 1 }, T0 + SEC);
+    expect(await pgStore.liveAttachments(row.id, T0 + SEC)).toMatchObject([{ workerId: "w", viewers: 1, heartbeatAt: T0 + SEC }]);
+    await pgStore.detach(sid);
+    expect(await pgStore.liveAttachments(row.id, T0 + SEC)).toEqual([]);
 
     await pgStore.addEvent({ machineId: row.id, tenantId: PG_TENANT, kind: "created", detail: { a: 1 }, now: T0 });
     await pgStore.addEvent({ machineId: row.id, tenantId: PG_TENANT, kind: "started", now: T0 + SEC });

@@ -33,8 +33,19 @@ export interface SandboxExecOptions {
   signal?: AbortSignal;
 }
 
+/** A finished command with its status kept apart from what it printed. */
+export interface SandboxExecResult {
+  /** 0 only when the command ran and succeeded. A signal is 128 + its
+   *  number (143 for a timeout); a provider failure is 1. */
+  exitCode: number;
+  output: string;
+}
+
 export interface SandboxExecutor {
   exec(command: string, timeout?: number, opts?: SandboxExecOptions): Promise<string>;
+  /** `exec` for hosts that report the status themselves. The text `exec`
+   *  returns cannot carry it: a command may print the same markers. */
+  execWithStatus?(command: string, timeout?: number, opts?: SandboxExecOptions): Promise<SandboxExecResult>;
   /** Start a process without blocking. Returns handle for kill/status/logs. */
   startProcess?(command: string): Promise<ProcessHandle | null>;
   /** Set global environment variables for all subsequent exec calls. */

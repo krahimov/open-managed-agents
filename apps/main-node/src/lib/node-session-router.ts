@@ -4,6 +4,7 @@
 // /v1/sessions/* paths the CF worker mounts, sharing one source of
 // route handlers across runtimes.
 
+import { constants as osConstants } from "node:os";
 import type { SqlClient } from "@open-managed-agents/sql-client";
 import { SqlEventLog } from "@open-managed-agents/event-log/sql";
 import type {
@@ -436,9 +437,6 @@ export class NodeSessionRouter implements SessionRouter {
     sessionId: string,
     body: { command: string; timeout_ms?: number },
   ): Promise<SessionExecResult> {
-    // Reach into the registry for the active sandbox. Adapters historically
-    // returned either "exit=N\n<output>" or "<output>\n[exit N]"; normalize
-    // both shapes for the HTTP exec route.
     const row = await this.deps.sql
       .prepare(`SELECT tenant_id FROM sessions WHERE id = ?`)
       .bind(sessionId)
@@ -447,19 +445,28 @@ export class NodeSessionRouter implements SessionRouter {
       return { exit_code: 1, output: "session not found", truncated: false };
     }
     const entry = await this.deps.registry.getOrCreate(sessionId, row.tenant_id);
-    const out = await entry.sandbox.exec(body.command, body.timeout_ms ?? 60_000);
-    const prefix = /^exit=(-?\d+)\n([\s\S]*)$/.exec(out);
+    const timeoutMs = body.timeout_ms ?? 60_000;
+    if (entry.sandbox.execWithStatus) {
+      const r = await entry.sandbox.execWithStatus(body.command, timeoutMs);
+      return { exit_code: r.exitCode, output: r.output, truncated: false };
+    }
+    // A sandbox that only has the text form: "exit=N\n<output>" or
+    // "<output>\n[exit N]", and "[error: ...]" when it could not run it.
+    const out = await entry.sandbox.exec(body.command, timeoutMs);
+    const prefix = /^exit=(-?\d+|\?)\n([\s\S]*)$/.exec(out);
     if (prefix) {
       return {
-        exit_code: parseInt(prefix[1], 10),
+        exit_code: prefix[1] === "?" ? 1 : parseInt(prefix[1], 10),
         output: prefix[2],
         truncated: false,
       };
     }
-    const suffix = /(?:^|\n)\[exit (?:exit=)?(-?\d+)\]\s*$/.exec(out);
+    if (/^\[error: [\s\S]*\]$/.test(out)) return { exit_code: 1, output: out, truncated: false };
+    const suffix = /(?:^|\n)\[exit (?:(?:exit=)?(-?\d+)|signal=(\w+))\]\s*$/.exec(out);
     if (!suffix) return { exit_code: 0, output: out, truncated: false };
+    const signal = suffix[2] as keyof typeof osConstants.signals | undefined;
     return {
-      exit_code: parseInt(suffix[1], 10),
+      exit_code: signal ? 128 + (osConstants.signals[signal] ?? 0) : parseInt(suffix[1], 10),
       output: out.slice(0, suffix.index).replace(/\s+$/, ""),
       truncated: false,
     };

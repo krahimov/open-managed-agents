@@ -190,6 +190,11 @@ export const RUNNING_LIKE_STATES: readonly AgentMachineState[] = [
   "recreating",
 ];
 
+/** Storage key of an attachment. Session ids never contain "@". */
+export function attachmentKey(sessionId: string, workerId: string): string {
+  return `${sessionId}@${workerId}`;
+}
+
 // ─── Store port ─────────────────────────────────────────────────────
 
 export interface AgentMachineStore {
@@ -225,10 +230,14 @@ export interface AgentMachineStore {
    *  until `purgeEvents` retention removes them. */
   delete(id: string): Promise<void>;
 
+  /** One attachment per session AND worker: during a deploy two server
+   *  processes can hold the same session, and an idle one must not overwrite
+   *  the activity the other published. */
   upsertAttachment(a: AgentMachineAttachmentInput): Promise<void>;
   heartbeat(sessionId: string, now: number): Promise<void>;
   setAttachmentFlags(sessionId: string, flags: AgentMachineAttachmentFlags, now: number): Promise<void>;
-  detach(sessionId: string): Promise<void>;
+  /** Without `workerId`, removes the session's attachments of every worker. */
+  detach(sessionId: string, workerId?: string): Promise<void>;
   liveAttachments(machineId: string, now: number, staleMs?: number): Promise<AgentMachineAttachment[]>;
   /** Delete attachments whose heartbeat is stale; returns how many. */
   deleteStaleAttachments(now: number, staleMs: number): Promise<number>;
@@ -476,15 +485,16 @@ export class InMemoryAgentMachineStore implements AgentMachineStore {
 
   async delete(id: string): Promise<void> {
     this.machines.delete(id);
-    for (const [sid, a] of this.attachments) {
-      if (a.machineId === id) this.attachments.delete(sid);
+    for (const [key, a] of this.attachments) {
+      if (a.machineId === id) this.attachments.delete(key);
     }
   }
 
   async upsertAttachment(a: AgentMachineAttachmentInput): Promise<void> {
-    const prev = this.attachments.get(a.sessionId);
+    const key = attachmentKey(a.sessionId, a.workerId);
+    const prev = this.attachments.get(key);
     const attachedAt = prev && prev.machineId === a.machineId ? prev.attachedAt : a.now;
-    this.attachments.set(a.sessionId, {
+    this.attachments.set(key, {
       sessionId: a.sessionId,
       machineId: a.machineId,
       tenantId: a.tenantId,
@@ -499,8 +509,9 @@ export class InMemoryAgentMachineStore implements AgentMachineStore {
   }
 
   async heartbeat(sessionId: string, now: number): Promise<void> {
-    const a = this.attachments.get(sessionId);
-    if (a) a.heartbeatAt = now;
+    for (const a of this.attachments.values()) {
+      if (a.sessionId === sessionId) a.heartbeatAt = now;
+    }
   }
 
   async setAttachmentFlags(
@@ -508,16 +519,21 @@ export class InMemoryAgentMachineStore implements AgentMachineStore {
     flags: AgentMachineAttachmentFlags,
     now: number,
   ): Promise<void> {
-    const a = this.attachments.get(sessionId);
-    if (!a) return;
-    if (flags.turnActive !== undefined) a.turnActive = flags.turnActive;
-    if (flags.bgProcesses !== undefined) a.bgProcesses = flags.bgProcesses;
-    if (flags.viewers !== undefined) a.viewers = flags.viewers;
-    a.heartbeatAt = now;
+    for (const a of this.attachments.values()) {
+      if (a.sessionId !== sessionId) continue;
+      if (flags.turnActive !== undefined) a.turnActive = flags.turnActive;
+      if (flags.bgProcesses !== undefined) a.bgProcesses = flags.bgProcesses;
+      if (flags.viewers !== undefined) a.viewers = flags.viewers;
+      a.heartbeatAt = now;
+    }
   }
 
-  async detach(sessionId: string): Promise<void> {
-    this.attachments.delete(sessionId);
+  async detach(sessionId: string, workerId?: string): Promise<void> {
+    for (const [key, a] of this.attachments) {
+      if (a.sessionId === sessionId && (workerId === undefined || a.workerId === workerId)) {
+        this.attachments.delete(key);
+      }
+    }
   }
 
   async liveAttachments(
@@ -535,9 +551,9 @@ export class InMemoryAgentMachineStore implements AgentMachineStore {
   async deleteStaleAttachments(now: number, staleMs: number): Promise<number> {
     const cutoff = now - staleMs;
     let n = 0;
-    for (const [sid, a] of this.attachments) {
+    for (const [key, a] of this.attachments) {
       if (a.heartbeatAt <= cutoff) {
-        this.attachments.delete(sid);
+        this.attachments.delete(key);
         n++;
       }
     }

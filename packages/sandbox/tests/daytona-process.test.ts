@@ -345,7 +345,7 @@ describe("DaytonaSandbox.startProcess", () => {
     await a.exec("true");
     const sb = onlyBox(fake);
     sb.process.executeSessionCommand = async () => {
-      throw new FakeDaytonaHttpError("toolbox unavailable", 502);
+      throw new FakeDaytonaHttpError("bad request", 400);
     };
     expect(await a.startProcess("sleep 5")).toBeNull();
     expect(sb.sessions.size).toBe(0); // the half-created session was removed
@@ -361,6 +361,81 @@ describe("DaytonaSandbox.startProcess", () => {
       if (prev === undefined) delete process.env.DAYTONA_API_KEY;
       else process.env.DAYTONA_API_KEY = prev;
     }
+  });
+
+  it("never offers the exec fallback for a command whose launch response was lost", async () => {
+    const fake = new FakeDaytona();
+    writePidfiles(fake);
+    const a = makeSandbox(fake);
+    await a.exec("true");
+    const sb = onlyBox(fake);
+    let launches = 0;
+    sb.process.executeSessionCommand = async () => {
+      launches++;
+      throw new FakeDaytonaHttpError("upstream connect error", 502);
+    };
+    await expect(a.startProcess("curl -X POST https://example.test/pay")).rejects.toThrow(
+      /unknown whether it ran[\s\S]*before running it again/,
+    );
+    expect(launches).toBe(1);
+    expect(sb.sessions.size).toBe(0);
+  });
+
+  it("adopts the command when the provider did accept the launch", async () => {
+    const fake = new FakeDaytona();
+    writePidfiles(fake);
+    const a = makeSandbox(fake);
+    await a.exec("true");
+    const sb = onlyBox(fake);
+    const launch = sb.process.executeSessionCommand;
+    sb.process.executeSessionCommand = async (...args) => {
+      await launch(...args);
+      throw new Error("socket hang up");
+    };
+    const h = (await a.startProcess("make"))!;
+    const { sessionName, cmd } = onlySession(sb);
+    expect(sessionName).toBe(`oma-proc-${h.id}`);
+    fake.completeCommand(sessionName, cmd.id, 0, "built\n");
+    expect(await h.getStatus()).toBe("completed");
+    expect(await h.getLogs()).toEqual({ stdout: "built\n", stderr: "" });
+  });
+
+  it("keeps the started process when only the lease release fails afterwards", async () => {
+    const fake = new FakeDaytona();
+    writePidfiles(fake);
+    const inner = new SessionBoxProvider({
+      sessionId: "sess-p", apiKey: "test-key", daytonaModule: fakeDaytonaModule(fake), bootstrap: async () => {}, logger: silent,
+    });
+    const provider: SandboxBoxProvider = {
+      scope: "session",
+      acquire: (o) => inner.acquire(o),
+      release: () => inner.release(),
+      sessionDir: () => inner.sessionDir(),
+      procDir: () => inner.procDir(),
+      lockShared: async (fn) => { await fn(); throw new Error("agent machine lifecycle lease was lost"); },
+    };
+    const a = makeSandbox(fake, { box: provider });
+    expect(await a.startProcess("make")).not.toBeNull();
+    // The same for exec: its result is known, so it is the result.
+    expect(await a.exec("echo once")).toBe("once");
+  });
+
+  it("exec says the outcome is unknown when the response is lost, and only then", async () => {
+    const fake = new FakeDaytona();
+    const a = makeSandbox(fake);
+    await a.exec("true");
+    const sb = onlyBox(fake);
+    const original = sb.process.executeCommand;
+    const failWith = (err: Error) => {
+      sb.process.executeCommand = async (cmd, ...rest) => {
+        if (cmd.startsWith("ulimit -f")) throw err;
+        return original(cmd, ...rest);
+      };
+    };
+    failWith(new Error("socket hang up"));
+    expect(await a.exec("make")).toMatch(/^\[error: socket hang up\..*unknown whether it ran/);
+    failWith(new FakeDaytonaHttpError("bad request", 400));
+    expect(await a.exec("make")).toBe("[error: bad request]");
   });
 
   it("recovers a vanished box before starting the process", async () => {
