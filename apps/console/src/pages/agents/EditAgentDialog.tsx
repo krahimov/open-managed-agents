@@ -8,7 +8,7 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Textarea } from "@/components/ui/textarea";
 import { FACE_METADATA_KEY, formatFace, parseFace } from "@/lib/agent-face";
-import { useApi } from "@/lib/api";
+import { ApiError, useApi } from "@/lib/api";
 import { describeModel } from "@/lib/models";
 import { useApiQuery } from "@/lib/useApiQuery";
 import { inlineLink } from "@/lib/links";
@@ -62,9 +62,23 @@ export function EditAgentDialog({
   }, [open]);
   if (!open) return null;
   if (full) return <FullEdit agent={agent} onClose={onClose} onOpenSetup={onOpenSetup} />;
-  // Remount on open so the form always starts from the agent as it is now.
+  return <QuickEdit key={agent.id} agent={agent} onClose={onClose} onAllSettings={() => setFull(true)} />;
+}
+
+/** The short form, on the version it was opened on. The record behind it is
+ *  read again now and then (on focus, after the setup chat saved): a form with
+ *  nothing typed follows it, one with changes keeps them and offers it. */
+function QuickEdit({ agent, onClose, onAllSettings }: { agent: Agent; onClose: () => void; onAllSettings: () => void }) {
+  const [opened, setOpened] = useState(agent);
   return (
-    <EditAgentForm key={`${agent.id}:${agent.version}`} agent={agent} onClose={onClose} onAllSettings={() => setFull(true)} />
+    <EditAgentForm
+      key={opened.version}
+      agent={opened}
+      newer={agent.version > opened.version ? agent : null}
+      onLoadNewer={() => setOpened(agent)}
+      onClose={onClose}
+      onAllSettings={onAllSettings}
+    />
   );
 }
 
@@ -93,7 +107,20 @@ function FullEdit({ agent, onClose, onOpenSetup }: { agent: Agent; onClose: () =
   );
 }
 
-function EditAgentForm({ agent, onClose, onAllSettings }: { agent: Agent; onClose: () => void; onAllSettings: () => void }) {
+function EditAgentForm({
+  agent,
+  newer,
+  onLoadNewer,
+  onClose,
+  onAllSettings,
+}: {
+  agent: Agent;
+  /** A version saved since this form was opened. */
+  newer: Agent | null;
+  onLoadNewer: () => void;
+  onClose: () => void;
+  onAllSettings: () => void;
+}) {
   const { api } = useApi();
   const qc = useQueryClient();
   const { data: skillsRes, isLoading: skillsLoading } = useApiQuery<{
@@ -151,6 +178,9 @@ function EditAgentForm({ agent, onClose, onAllSettings }: { agent: Agent; onClos
     memoryMode !== initialMemory ||
     memoryChosen ||
     skillsChanged;
+  useEffect(() => {
+    if (newer && !dirty) onLoadNewer();
+  }, [newer, dirty, onLoadNewer]);
   /** Escape, the close button, the scrim and Cancel: ask first when there
    *  is something to lose. */
   const leave = () => {
@@ -213,6 +243,10 @@ function EditAgentForm({ agent, onClose, onAllSettings }: { agent: Agent; onClos
       void qc.invalidateQueries({ queryKey: ["/v1/agents"] });
       onClose();
     } catch (e) {
+      // Someone else saved a version first: fetch it, so it can be loaded.
+      if (e instanceof ApiError && e.status === 409) {
+        void qc.invalidateQueries({ queryKey: [`/v1/agents/${agent.id}`] });
+      }
       setErr(e instanceof Error ? e.message : "Save failed");
     } finally {
       setSaving(false);
@@ -271,6 +305,20 @@ function EditAgentForm({ agent, onClose, onAllSettings }: { agent: Agent; onClos
         {err && (
           <Callout tone="danger" title="The agent was not saved">
             {err}
+          </Callout>
+        )}
+        {newer && dirty && !saving && (
+          <Callout
+            tone="warning"
+            title={`Version ${newer.version} was saved while you were editing`}
+            action={
+              <Button variant="outline" size="sm" onClick={onLoadNewer}>
+                Load version {newer.version}
+              </Button>
+            }
+          >
+            Your changes started from version {agent.version}, so they cannot be saved over it. Loading the new version
+            discards them.
           </Callout>
         )}
 
