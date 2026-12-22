@@ -1,7 +1,7 @@
 // The built-in agent tools against sandboxes that time out, lose their box or
 // hand back bytes. Local subprocesses and fakes only.
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { existsSync, mkdtempSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { LocalSubprocessSandbox } from "@open-managed-agents/sandbox/adapters/local-subprocess";
@@ -149,5 +149,36 @@ describe("tool selection", () => {
     expect([...getEnabledTools(off as never, { browserByDefault: true })]).toEqual([]);
     const on = [{ type: "agent_toolset_20260401", default_config: { enabled: true } }];
     expect(getEnabledTools(on as never).has("bash")).toBe(true);
+  });
+});
+
+describe("glob and grep", () => {
+  it("grep says whether something matched, on a sandbox without the exit= prefix", async () => {
+    const { dir, sandbox } = localSandbox();
+    writeFileSync(join(dir, "a.txt"), "one needle\nneedle two\n");
+    writeFileSync(join(dir, "b.txt"), "nothing\n");
+    const { grep } = await toolsFor(sandbox);
+    expect(await grep.execute({ pattern: "needle", path: dir })).toBe(`Found 1 file\n${dir}/a.txt`);
+    expect(await grep.execute({ pattern: "absent", path: dir })).toBe("No matches found");
+    expect(await grep.execute({ pattern: "needle", path: dir, output_mode: "content" })).toBe(
+      `${dir}/a.txt:1:one needle\n${dir}/a.txt:2:needle two`,
+    );
+    expect(await grep.execute({ pattern: "needle", path: `${dir}/missing` })).toMatch(/^Error: grep exited with code 2/);
+  });
+
+  it("does not report a sandbox that could not run grep as no matches", async () => {
+    const { grep } = await toolsFor({
+      exec: async () => "grep",
+      execWithStatus: async () => ({ exitCode: 1, output: "[error: provider unavailable]" }),
+    });
+    expect(await grep.execute({ pattern: "x" })).toContain("provider unavailable");
+  });
+
+  it("glob counts its files and says when there are none", async () => {
+    let output = "src/a.ts\nsrc/b.ts\n";
+    const { glob } = await toolsFor({ exec: async () => output, execWithStatus: async () => ({ exitCode: 0, output }) });
+    expect(await glob.execute({ pattern: "**/*.ts" })).toBe("Found 2 files\nsrc/a.ts\nsrc/b.ts");
+    output = "";
+    expect(await glob.execute({ pattern: "**/*.ts" })).toBe("No files matched the pattern");
   });
 });

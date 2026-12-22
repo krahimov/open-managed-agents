@@ -409,6 +409,18 @@ async function stampMcpIdempotencyKey(req: Request, pendingKeys: Map<string, str
   });
 }
 
+/** Run a command and get its exit code apart from its output. Adapters differ
+ *  in how `exec` writes the code into the text; `execWithStatus` does not. */
+async function execForStatus(sandbox: SandboxExecutor, command: string): Promise<{ code: number; out: string }> {
+  if (sandbox.execWithStatus) {
+    const { exitCode, output } = await sandbox.execWithStatus(command);
+    return { code: exitCode, out: output.trimEnd() };
+  }
+  const raw = await sandbox.exec(command);
+  const m = raw.match(/^exit=(-?\d+)\n([\s\S]*)$/);
+  return m ? { code: parseInt(m[1], 10), out: m[2].trimEnd() } : { code: 0, out: raw.trimEnd() };
+}
+
 /** Shell-quote an argument safely (POSIX single-quote escaping). */
 function shellQuote(s: string): string {
   return `'${s.replace(/'/g, "'\\''")}'`;
@@ -1077,11 +1089,7 @@ export async function buildTools(
         const cmd =
           `cd ${shellQuote(dir)} 2>/dev/null && ` +
           `bash -O globstar -O nullglob -c ${shellQuote(`for f in ${pattern}; do printf '%s\\t%s\\n' "$(stat -c %Y "$f" 2>/dev/null || stat -f %m "$f" 2>/dev/null || echo 0)" "$f"; done | sort -rn | head -n 250 | cut -f2-`)}`;
-        const raw = await sandbox.exec(cmd);
-        const m = raw.match(/^exit=(-?\d+)\n([\s\S]*)$/);
-        if (!m) return raw;
-        const code = parseInt(m[1], 10);
-        const out = m[2].trimEnd();
+        const { code, out } = await execForStatus(sandbox, cmd);
         if (code !== 0) return truncateResult(`Error: glob exited with code ${code}\n${out}`);
         if (!out) return "No files matched the pattern";
         const files = out.split("\n").filter(Boolean);
@@ -1153,17 +1161,15 @@ export async function buildTools(
           flags.push("-r"); // grep needs explicit recursive
         }
 
+        // Probed in a subshell: some versions of dash end the whole command on
+        // an option they do not know.
+        const pipefail = "(set -o pipefail) 2>/dev/null && set -o pipefail; ";
         const limitPipe = headLimit > 0 ? ` | head -n ${headLimit}` : "";
         const cmd = useRg
-          ? `set -o pipefail; rg ${flags.join(" ")} ${shellQuote(pattern)} ${shellQuote(dir)}${limitPipe}`
-          : `set -o pipefail; grep ${flags.join(" ")} ${shellQuote(pattern)} ${shellQuote(dir)}${limitPipe}`;
+          ? `${pipefail}rg ${flags.join(" ")} ${shellQuote(pattern)} ${shellQuote(dir)}${limitPipe}`
+          : `${pipefail}grep ${flags.join(" ")} ${shellQuote(pattern)} ${shellQuote(dir)}${limitPipe}`;
 
-        const raw = await sandbox.exec(cmd);
-        // raw format: "exit=N\n<stdout>"
-        const m = raw.match(/^exit=(-?\d+)\n([\s\S]*)$/);
-        if (!m) return raw;
-        const code = parseInt(m[1], 10);
-        const out = m[2].trimEnd();
+        const { code, out } = await execForStatus(sandbox, cmd);
 
         // Semantic translation aligned with Agent SDK Grep:
         //   exit 0  → matches found (rg/grep convention)
@@ -1172,8 +1178,8 @@ export async function buildTools(
         // SIGPIPE from `head` cutting off rg/grep early shows up as 141 — treat as success.
         if (code === 0 || code === 141) {
           if (!out) {
-            // exit 0 with empty body is rare but possible (binary files, --quiet etc.)
-            return mode === "count" ? "0\n" : "(matches found, but result body is empty)";
+            // Without pipefail the exit code is head's, so only the output tells.
+            return mode === "count" ? "0\n" : "No matches found";
           }
           if (mode === "files_with_matches") {
             const files = out.split("\n").filter(Boolean);
@@ -1192,7 +1198,8 @@ export async function buildTools(
           // content mode
           return truncateResult(out);
         }
-        if (code === 1) {
+        // Code 1 with "[error: ...]" is the sandbox saying it could not run it.
+        if (code === 1 && !out.startsWith("[error: ")) {
           return "No matches found";
         }
         // Real error
