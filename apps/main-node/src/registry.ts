@@ -661,9 +661,10 @@ export class SessionRegistry {
           }
         };
         const beginTurn = adapter.beginTurn.bind(adapter);
-        adapter.beginTurn = async (sid, turnId) => {
-          await beginTurn(sid, turnId);
-          tap("session.status_running");
+        adapter.beginTurn = async (sid, turnId, guard) => {
+          const began = await beginTurn(sid, turnId, guard);
+          if (began) tap("session.status_running");
+          return began;
         };
         const endTurn = adapter.endTurn.bind(adapter);
         adapter.endTurn = async (sid, turnId, status) => {

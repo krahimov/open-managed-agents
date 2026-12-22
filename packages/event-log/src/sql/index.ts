@@ -11,7 +11,7 @@
 
 import type { SessionEvent } from "@open-managed-agents/shared";
 import type { SqlClient } from "@open-managed-agents/sql-client";
-import type { EventLogRepo, StreamRepo, StreamRow } from "../ports";
+import type { EventLogRepo, StreamRepo, StreamRow, WriteGuard } from "../ports";
 
 export type SqlDialect = "sqlite" | "postgres";
 
@@ -61,10 +61,7 @@ function isUniqueViolation(err: unknown): boolean {
  * `clause` is a complete SELECT (e.g. `SELECT 1 FROM t WHERE id = ? AND
  * epoch = ?`); `params` binds its placeholders in order.
  */
-export interface AppendGuard {
-  clause: string;
-  params: unknown[];
-}
+export type AppendGuard = WriteGuard;
 
 /**
  * Thrown by a guarded append whose guard no longer holds (the writer lost
@@ -133,6 +130,10 @@ export class SqlEventLog implements EventLogRepo {
     private stamp: (e: SessionEvent) => void,
     private guard: AppendGuard | null = null,
   ) {}
+
+  get writeGuard(): AppendGuard | null {
+    return this.guard;
+  }
 
   /** Same log, with every write fenced behind `guard` (see AppendGuard). */
   withGuard(guard: AppendGuard | null): SqlEventLog {

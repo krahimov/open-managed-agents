@@ -348,30 +348,34 @@ export class NodeSessionWorkQueue {
     runningCount: number;
   }> {
     const now = Date.now();
-    const cancelledRows = await this.deps.sql
+    // One statement for both states: a row a sweep moves running → pending
+    // between two statements would be missed by both.
+    const res = await this.deps.sql
       .prepare(
         `UPDATE session_work_items
-            SET status='cancelled', updated_at=?, processed_at=?
-          WHERE session_id = ? AND status='pending'
-          RETURNING event_id, event_json, pending_seq, created_at`,
+            SET cancel_requested_at=?, updated_at=?,
+                processed_at=CASE WHEN status='pending' THEN ? ELSE processed_at END,
+                status=CASE WHEN status='pending' THEN 'cancelled' ELSE status END
+          WHERE session_id = ? AND status IN ('pending', 'running')
+          RETURNING event_id, event_json, pending_seq, created_at, status`,
       )
-      .bind(now, now, sessionId)
-      .all<{ event_id: string; event_json: string; pending_seq: number | null; created_at: number }>();
-    const flagged = await this.deps.sql
-      .prepare(
-        `UPDATE session_work_items
-            SET cancel_requested_at=?, updated_at=?
-          WHERE session_id = ? AND status='running'`,
-      )
-      .bind(now, now, sessionId)
-      .run();
+      .bind(now, now, now, sessionId)
+      .all<{
+        event_id: string;
+        event_json: string;
+        pending_seq: number | null;
+        created_at: number;
+        status: string;
+      }>();
+    const rows = res.results ?? [];
     const local = this.running.get(sessionId);
     if (local) local.abort({ kind: "user_interrupt" } satisfies TurnAbortReason);
     return {
-      cancelled: (cancelledRows.results ?? []).map((r) =>
-        toPendingRow({ ...r, status: "cancelled", updated_at: now }),
-      ),
-      runningCount: flagged.meta.changes ?? 0,
+      cancelled: rows
+        .filter((r) => r.status === "cancelled")
+        .map((r) => toPendingRow({ ...r, updated_at: now }))
+        .sort((a, b) => a.pending_seq - b.pending_seq || a.enqueued_at - b.enqueued_at),
+      runningCount: rows.filter((r) => r.status === "running").length,
     };
   }
 
@@ -508,6 +512,9 @@ export class NodeSessionWorkQueue {
    *   - interrupted rows whose owner died → cancelled (the user asked to stop)
    *   - rows at the attempt cap → dead
    *   - the rest → pending (re-run by the next claim)
+   * Interrupted rows go last and the others skip them, so an interrupt that
+   * lands between these statements is still honoured. A pending row that
+   * carries the flag was put back by a process without that rule.
    */
   private async reclaimStale(sessionId: string | null): Promise<void> {
     const now = Date.now();
@@ -515,24 +522,13 @@ export class NodeSessionWorkQueue {
     const scope = sessionId ? " AND session_id = ?" : "";
     const scoped = (...params: unknown[]) => (sessionId ? [...params, sessionId] : params);
 
-    const cancelled = await this.deps.sql
-      .prepare(
-        `UPDATE session_work_items
-            SET status='cancelled', locked_by=NULL, locked_at=NULL, updated_at=?, processed_at=?,
-                last_error='owner died after user.interrupt'
-          WHERE status='running' AND locked_at IS NOT NULL AND locked_at < ?
-            AND cancel_requested_at IS NOT NULL${scope}
-          RETURNING ${ITEM_COLUMNS}`,
-      )
-      .bind(...scoped(now, now, staleBefore))
-      .all<WorkItemRow>();
     const dead = await this.deps.sql
       .prepare(
         `UPDATE session_work_items
             SET status='dead', locked_by=NULL, locked_at=NULL, updated_at=?, processed_at=?,
                 last_error=?
           WHERE status='running' AND locked_at IS NOT NULL AND locked_at < ?
-            AND attempts >= ?${scope}
+            AND cancel_requested_at IS NULL AND attempts >= ?${scope}
           RETURNING ${ITEM_COLUMNS}`,
       )
       .bind(
@@ -543,10 +539,23 @@ export class NodeSessionWorkQueue {
       .prepare(
         `UPDATE session_work_items
             SET status='pending', locked_by=NULL, locked_at=NULL, updated_at=?
-          WHERE status='running' AND locked_at IS NOT NULL AND locked_at < ?${scope}`,
+          WHERE status='running' AND locked_at IS NOT NULL AND locked_at < ?
+            AND cancel_requested_at IS NULL${scope}`,
       )
       .bind(...scoped(now, staleBefore))
       .run();
+    const cancelled = await this.deps.sql
+      .prepare(
+        `UPDATE session_work_items
+            SET status='cancelled', locked_by=NULL, locked_at=NULL, updated_at=?, processed_at=?,
+                last_error='owner died after user.interrupt'
+          WHERE cancel_requested_at IS NOT NULL
+            AND (status='pending'
+              OR (status='running' AND locked_at IS NOT NULL AND locked_at < ?))${scope}
+          RETURNING ${ITEM_COLUMNS}`,
+      )
+      .bind(...scoped(now, now, staleBefore))
+      .all<WorkItemRow>();
 
     for (const row of cancelled.results ?? []) await this.abandon(toWorkItem(row), "cancelled");
     for (const row of dead.results ?? []) await this.abandon(toWorkItem(row), "dead");
@@ -611,8 +620,8 @@ export class NodeSessionWorkQueue {
           .prepare(
             `UPDATE session_work_items
                 SET status='running', attempts=attempts + 1, lease_epoch=lease_epoch + 1,
-                    locked_by=?, locked_at=?, updated_at=?, cancel_requested_at=NULL
-              WHERE id = ? AND status='pending'
+                    locked_by=?, locked_at=?, updated_at=?
+              WHERE id = ? AND status='pending' AND cancel_requested_at IS NULL
                 AND NOT EXISTS (
                   SELECT 1 FROM session_work_items other
                    WHERE other.session_id = ? AND other.status = 'running' AND other.id <> ?

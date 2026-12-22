@@ -1,4 +1,5 @@
 export type {
+  WriteGuard,
   EventLogRepo,
   PendingQueueRepo,
   PendingRow,

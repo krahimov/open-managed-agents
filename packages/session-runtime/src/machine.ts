@@ -413,7 +413,21 @@ export class SessionStateMachine {
     else opts.signal?.addEventListener("abort", onExternalAbort, { once: true });
     this.activeTurnId = turnId;
     this.activeController = controller;
-    await this.deps.adapter.beginTurn(this.deps.sessionId, turnId);
+    // Loading the agent can outlast the lease. Without the fence this would
+    // mark a session running that the next owner already finished.
+    let began: boolean | void = false;
+    try {
+      began = await this.deps.adapter.beginTurn(this.deps.sessionId, turnId, log.writeGuard);
+    } finally {
+      if (began === false) {
+        opts.signal?.removeEventListener("abort", onExternalAbort);
+        this.activeTurnId = null;
+        if (this.activeController === controller) this.activeController = null;
+      }
+    }
+    if (began === false) {
+      throw new TurnLeaseLostError("turn not started: its lease or session is gone");
+    }
     this.deps.adapter.hintTurnInFlight?.(this.deps.sessionId, turnId);
 
     const threadId = (event as { session_thread_id?: string }).session_thread_id;

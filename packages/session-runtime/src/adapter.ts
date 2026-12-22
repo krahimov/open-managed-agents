@@ -10,7 +10,7 @@
 // platform.
 
 import type { SqlClient } from "@open-managed-agents/sql-client";
-import type { EventLogRepo, StreamRepo } from "@open-managed-agents/event-log";
+import type { EventLogRepo, StreamRepo, WriteGuard } from "@open-managed-agents/event-log";
 import type { SandboxExecutor } from "@open-managed-agents/sandbox";
 import type { OrphanTurn, RuntimeAdapter, TurnId } from "./ports";
 
@@ -51,16 +51,17 @@ export class RuntimeAdapterImpl implements RuntimeAdapter {
     this.onTurnEnded = opts.onTurnEnded;
   }
 
-  async beginTurn(sessionId: string, turnId: TurnId): Promise<void> {
+  async beginTurn(sessionId: string, turnId: TurnId, guard?: WriteGuard | null): Promise<boolean> {
     const now = Date.now();
-    await this.sql
+    const res = await this.sql
       .prepare(
         `UPDATE sessions
             SET status='running', turn_id=?, turn_started_at=?, updated_at=?
-          WHERE id=?`,
+          WHERE id=?${guard ? ` AND EXISTS (${guard.clause})` : ""}`,
       )
-      .bind(turnId, now, now, sessionId)
+      .bind(turnId, now, now, sessionId, ...(guard?.params ?? []))
       .run();
+    return (res.meta?.changes ?? 0) > 0;
   }
 
   async endTurn(

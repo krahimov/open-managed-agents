@@ -14,7 +14,7 @@
 // design rationale (one adapter, two thin shells).
 
 import type { SqlClient } from "@open-managed-agents/sql-client";
-import type { EventLogRepo, StreamRepo } from "@open-managed-agents/event-log";
+import type { EventLogRepo, StreamRepo, WriteGuard } from "@open-managed-agents/event-log";
 import type { SandboxExecutor } from "@open-managed-agents/sandbox";
 
 /** Opaque per-turn id (nanoid). Stored on the sessions row while a turn is
@@ -60,9 +60,12 @@ export interface RuntimeAdapter {
    * concurrent reads via listOrphanTurns. Implementation:
    *   UPDATE sessions
    *      SET status='running', turn_id=?, turn_started_at=?
-   *    WHERE id=?
+   *    WHERE id=? [AND EXISTS (<guard>)]
+   *
+   * Resolves false when no row was marked: the session is gone, or `guard`
+   * (the work item's lease) no longer holds. The caller must not start.
    */
-  beginTurn(sessionId: string, turnId: TurnId): Promise<void>;
+  beginTurn(sessionId: string, turnId: TurnId, guard?: WriteGuard | null): Promise<boolean | void>;
 
   /**
    * Mark a turn complete (status='idle') or the whole session destroyed.
