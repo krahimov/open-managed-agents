@@ -297,7 +297,12 @@ export function useSessionOptions(
     // Only send environment_id when one applies. For local-runtime agents
     // there is none and the server picks its fallback.
     if (environmentId) body.environment_id = environmentId;
-    if (vaultIds.length > 0) body.vault_ids = vaultIds;
+    // The server adds the agent's default vaults to `vault_ids`, unless told
+    // that this list is the whole of it: an unchecked one stays out.
+    if (defaultVaultIds.some((id) => !vaultIds.includes(id))) {
+      body.include_default_vaults = false;
+      body.vault_ids = vaultIds;
+    } else if (vaultIds.length > 0) body.vault_ids = vaultIds;
     const mounted = resourcesForRequest(v.resources);
     if (mounted.length > 0) body.resources = mounted;
     if (v.title.trim()) body.title = v.title.trim();

@@ -57,6 +57,33 @@ export const HOST_ENGINES = {
 
 type Env = Record<string, string | undefined>;
 
+/**
+ * What an environment's `networking` and `packages` amount to on this server,
+ * so the console does not promise what nothing here applies. The same for
+ * every sandbox provider: none of the adapters (subprocess, litebox, boxrun,
+ * daytona, e2b) receives either block.
+ *
+ *   limited_networking
+ *     "proxy"      every adapter points HTTP(S)_PROXY at oma-vault, which
+ *                  holds the session to its allow-list. A program that
+ *                  ignores the proxy settings still connects directly.
+ *     "web_fetch"  no oma-vault: only the web_fetch tool reads the list.
+ *   packages       `config.packages` is installed on Cloudflare only. (Daytona
+ *                  has its own `sandbox.bootstrap_apt_packages`.)
+ *
+ * The Cloudflare server has no /v1/server_features and applies both.
+ */
+function environmentSupport(env: Env): EnvironmentSupport {
+  // The two variables the adapters' setOutboundContext needs.
+  const proxied = !!env.OMA_VAULT_PROXY_URL && !!env.OMA_VAULT_CA_CERT;
+  return { limited_networking: proxied ? "proxy" : "web_fetch", packages: false };
+}
+
+export interface EnvironmentSupport {
+  limited_networking: "proxy" | "web_fetch";
+  packages: boolean;
+}
+
 export function serverFeaturesBody(
   env: Env = process.env,
   tenantId?: string,
@@ -65,6 +92,7 @@ export function serverFeaturesBody(
   ambient_trigger_sources: string[];
   engines: string[];
   engine_agents: Record<string, string[]>;
+  environment_support: EnvironmentSupport;
 } {
   const engines: string[] = [];
   const engineAgents: Record<string, string[]> = {};
@@ -79,5 +107,6 @@ export function serverFeaturesBody(
     ambient_trigger_sources: [...AMBIENT_TRIGGER_SOURCES],
     engines,
     engine_agents: engineAgents,
+    environment_support: environmentSupport(env),
   };
 }

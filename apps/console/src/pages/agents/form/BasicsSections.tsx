@@ -25,6 +25,7 @@ import {
 } from "../../../components/kit";
 import { MemoryModeControl } from "../../../components/MemoryModeControl";
 import {
+  DEFAULT_MODEL,
   cardSupportsReasoningLevel,
   engineLabel,
   isSubscriptionHarness,
@@ -234,7 +235,7 @@ export function ModelSection({
               </Button>
             }
           >
-            The managed loop needs a provider key to call a model.
+            Until you add one, this agent runs on {form.model || DEFAULT_MODEL} with the server's own key, if it has one.
           </Callout>
         ) : (
           <>

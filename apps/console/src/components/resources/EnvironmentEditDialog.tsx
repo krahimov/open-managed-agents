@@ -3,6 +3,7 @@ import { toast } from "sonner";
 import { PlusIcon, XIcon } from "lucide-react";
 
 import { useApi } from "@/lib/api";
+import { useEnvironmentSupport } from "@/lib/server-features";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Switch } from "@/components/ui/switch";
@@ -38,18 +39,27 @@ export type EnvironmentEditTab = "details" | "sandbox" | "packages" | "network" 
 const NAME_MAX = 50;
 const MONO = "font-mono text-small-size md:text-small-size";
 
+/** What "Limited" does, by who enforces it on this server. */
+const LIMITED_HINT = {
+  sandbox: "Only the hosts you list can be reached.",
+  proxy: "Proxied traffic only reaches the hosts you list.",
+  web_fetch: "Only the web_fetch tool keeps to the hosts you list.",
+} as const;
+
 /** A switch with its explanation: one setting inside the dialog. */
 function ToggleRow({
   id,
   label,
   description,
   checked,
+  disabled,
   onChange,
 }: {
   id: string;
   label: string;
   description: string;
   checked: boolean;
+  disabled?: boolean;
   onChange: (value: boolean) => void;
 }) {
   return (
@@ -60,7 +70,7 @@ function ToggleRow({
         </label>
         <p className="mt-0.5 text-xs text-fg-muted">{description}</p>
       </div>
-      <Switch id={id} checked={checked} onCheckedChange={onChange} />
+      <Switch id={id} checked={checked} disabled={disabled} onCheckedChange={onChange} />
     </div>
   );
 }
@@ -89,6 +99,9 @@ export function EnvironmentEditDialog({
   onSaved: (updated: Environment) => void;
 }) {
   const { api } = useApi();
+  const support = useEnvironmentSupport();
+  /** Nothing here holds the sandbox to a limited network. */
+  const networkOpen = support.limitedNetworking === "web_fetch";
   const [tab, setTab] = useState<EnvironmentEditTab>(initialTab);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -147,10 +160,10 @@ export function EnvironmentEditDialog({
         method: "PUT",
         body: JSON.stringify({
           name: name.trim(),
-          description: description.trim() || undefined,
+          // null clears it; left out, the old description would stay.
+          description: description.trim() || null,
           config,
-          // Not parsed by the PUT route yet; sent so the field is there once it is.
-          metadata: rowsToMetadata(metadataRows),
+          metadata: rowsToMetadata(metadataRows, env.metadata),
         }),
         silentErrors: true,
       });
@@ -292,10 +305,17 @@ export function EnvironmentEditDialog({
         </TabsContent>
 
         <TabsContent value="packages" className="min-h-[340px] space-y-4">
-          <p className="text-small text-fg-muted">
-            Installed when the sandbox is built. One row per package manager; separate packages with spaces and pin
-            versions the way that manager does.
-          </p>
+          {support.packages ? (
+            <p className="text-small text-fg-muted">
+              Installed when the sandbox is built. One row per package manager; separate packages with spaces and pin
+              versions the way that manager does.
+            </p>
+          ) : (
+            <Callout tone="warning" title="This server does not install these packages">
+              The list is only kept with the environment. Use an image that already has them, or have the agent install
+              them. On Daytona, apt packages can go under Sandbox, in Bootstrap apt packages.
+            </Callout>
+          )}
           {packageRows.length === 0 ? (
             <div className="rounded-lg border border-dashed border-border-strong px-4 py-8 text-center">
               <p className="text-small-size font-medium text-fg">No packages</p>
@@ -347,6 +367,7 @@ export function EnvironmentEditDialog({
             variant="ghost"
             size="sm"
             className="-ml-2"
+            disabled={!support.packages}
             onClick={() => setPackageRows((rows) => [...rows, { manager: "pip", packages: "" }])}
           >
             <PlusIcon data-icon="inline-start" />
@@ -368,11 +389,23 @@ export function EnvironmentEditDialog({
               value={networking.type}
               onChange={(type) => setNetworking({ ...networking, type })}
               options={[
-                { value: "limited", label: "Limited", description: "Only the hosts you list can be reached." },
+                { value: "limited", label: "Limited", description: LIMITED_HINT[support.limitedNetworking] },
                 { value: "unrestricted", label: "Unrestricted", description: "The sandbox can reach the open internet." },
               ]}
             />
           </div>
+          {networking.type === "limited" && networkOpen && (
+            <Callout tone="warning" title="This server does not limit the sandbox's network">
+              Only the web_fetch tool keeps to these hosts. Shell commands, code and the browser can still reach any
+              host.
+            </Callout>
+          )}
+          {networking.type === "limited" && support.limitedNetworking === "proxy" && (
+            <Callout tone="warning" title="The limit covers traffic that uses the proxy">
+              Sandboxes are set up to go through this server's proxy, which blocks other hosts. A program that ignores
+              the proxy settings can still connect directly.
+            </Callout>
+          )}
           {networking.type === "limited" && (
             <Field label="Allowed hosts" hint="One per line, or separated by commas.">
               <Textarea
@@ -389,14 +422,24 @@ export function EnvironmentEditDialog({
             <ToggleRow
               id="env-allow-mcp"
               label="Allow MCP server network access"
-              description="Let the sandbox reach the MCP servers attached to an agent."
+              description={
+                networkOpen
+                  ? "No effect on this server: the sandbox is not limited."
+                  : "Let the sandbox reach the MCP servers attached to an agent."
+              }
+              disabled={networkOpen}
               checked={!!networking.allow_mcp_servers}
               onChange={(v) => setNetworking({ ...networking, allow_mcp_servers: v })}
             />
             <ToggleRow
               id="env-allow-pm"
               label="Allow package manager network access"
-              description="Let the sandbox reach package registries, so installs work at run time."
+              description={
+                networkOpen
+                  ? "No effect on this server: the sandbox is not limited."
+                  : "Let the sandbox reach package registries, so installs work at run time."
+              }
+              disabled={networkOpen}
               checked={!!networking.allow_package_managers}
               onChange={(v) => setNetworking({ ...networking, allow_package_managers: v })}
             />

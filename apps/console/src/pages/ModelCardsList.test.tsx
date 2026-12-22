@@ -100,4 +100,67 @@ describe("Models", () => {
     expect(await screen.findByText("Used by")).toBeInTheDocument();
     await waitFor(() => expect(asked).toContain("/v1/usage"));
   });
+
+  describe("editing where a model is served from", () => {
+    const GATEWAY = {
+      ...CARD,
+      provider: "oai-compatible",
+      model_id: "my-handle",
+      model: "example-model",
+      base_url: "https://proxy.example.com",
+      custom_headers: { "X-Color": "red" },
+    };
+    /** Opens the card's edit dialog; `save` answers what was posted. */
+    const edit = async (card: Record<string, unknown>) => {
+      workspace([card]);
+      const sent: Array<Record<string, unknown>> = [];
+      server.use(
+        http.post("*/v1/model_cards/mc_0", async ({ request }) => {
+          sent.push((await request.json()) as Record<string, unknown>);
+          return HttpResponse.json({});
+        }),
+      );
+      show();
+      fireEvent.click(await screen.findByText("my-handle"));
+      await screen.findByRole("button", { name: "Save model" });
+      return async () => {
+        fireEvent.click(screen.getByRole("button", { name: "Save model" }));
+        await waitFor(() => expect(sent).toHaveLength(1));
+        return sent[0];
+      };
+    };
+
+    it("a cleared base URL and last header are removed, and the key is left alone", async () => {
+      const save = await edit(GATEWAY);
+      fireEvent.change(screen.getByDisplayValue("https://proxy.example.com"), { target: { value: "" } });
+      fireEvent.change(screen.getByDisplayValue("red"), { target: { value: "" } });
+      const body = await save();
+      expect(body).toMatchObject({ base_url: null, custom_headers: null });
+      expect(body).not.toHaveProperty("api_key");
+    });
+
+    it("choosing a direct provider stops routing through the old proxy", async () => {
+      const save = await edit(GATEWAY);
+      fireEvent.click(screen.getByRole("radio", { name: /direct from OpenAI/ }));
+      expect(await save()).toMatchObject({ provider: "oai", base_url: null, custom_headers: null });
+    });
+
+    it("trying another provider and coming back keeps the endpoint", async () => {
+      const save = await edit(GATEWAY);
+      fireEvent.click(screen.getByRole("radio", { name: /direct from OpenAI/ }));
+      fireEvent.click(screen.getByRole("radio", { name: /DeepSeek, Groq/ }));
+      expect(await save()).toMatchObject({
+        model: "example-model",
+        base_url: "https://proxy.example.com",
+        custom_headers: { "X-Color": "red" },
+      });
+    });
+
+    it("shows an endpoint still stored on a direct provider, and keeps it until someone clears it", async () => {
+      // What switching to OpenAI used to leave behind.
+      const save = await edit({ ...GATEWAY, provider: "oai" });
+      expect(screen.getByRole("textbox", { name: "Base URL" })).toHaveValue("https://proxy.example.com");
+      expect(await save()).toMatchObject({ base_url: "https://proxy.example.com", custom_headers: { "X-Color": "red" } });
+    });
+  });
 });
