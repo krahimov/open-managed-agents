@@ -39,6 +39,7 @@
 import type { ProcessHandle, SandboxExecResult, SandboxExecutor, SandboxFactory, SandboxProcessInfo } from "../ports";
 import type { AgentMachineManager } from "../machines/manager";
 import { readS3MemoryBucket } from "../ports";
+import { createHash } from "node:crypto";
 import { promises as fs } from "node:fs";
 import { nanoid } from "nanoid";
 import { getLogger } from "@open-managed-agents/observability";
@@ -164,6 +165,15 @@ interface MountedMemoryStore {
   mountPoint: string;
 }
 
+/** The stored version a box holds a copy of. */
+interface MemoryFileVersion {
+  etag?: string;
+  hash: string;
+}
+
+/** Path in the memory store -> version last pulled or written by the box. */
+type MemoryManifest = Map<string, MemoryFileVersion>;
+
 interface MountedOutputs {
   tenantId: string;
   sessionId: string;
@@ -192,6 +202,9 @@ export class DaytonaSandbox implements SandboxExecutor {
   private maxFileBytes: number;
   private s3RuntimePromise: Promise<S3Runtime> | null = null;
   private mountedMemoryStores = new Map<string, MountedMemoryStore>();
+  /** Session scope only, see loadManifest. */
+  private memoryManifests = new Map<string, MemoryManifest>();
+  private memorySyncTail: Promise<unknown> = Promise.resolve();
   private mountedOutputs: MountedOutputs | null = null;
   /** Generation of the box `sandboxPromise` currently resolves to. */
   private currentGeneration: number | null = null;
@@ -500,9 +513,7 @@ export class DaytonaSandbox implements SandboxExecutor {
     const target = this.normalise(path);
     this.assertAllowedWrite(target, Buffer.byteLength(content, "utf8"));
     return this.withSandboxRecovery("writeFile", async (sb) => {
-      const body = Buffer.from(content, "utf8");
-      await this.upload(sb, body, target);
-      await this.syncAfterMutation(sb, target, body);
+      await this.uploadAndSync(sb, target, Buffer.from(content, "utf8"));
       return target;
     });
   }
@@ -511,11 +522,47 @@ export class DaytonaSandbox implements SandboxExecutor {
     const target = this.normalise(path);
     this.assertAllowedWrite(target, bytes.byteLength);
     return this.withSandboxRecovery("writeFileBytes", async (sb) => {
-      const body = Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-      await this.upload(sb, body, target);
-      await this.syncAfterMutation(sb, target, body);
+      await this.uploadAndSync(sb, target, Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength));
       return target;
     });
+  }
+
+  private async uploadAndSync(sb: DaytonaSandboxInstance, target: string, body: Buffer): Promise<void> {
+    const resolved = resolveDotSegments(target);
+    const mount = [...this.mountedMemoryStores.values()]
+      .find((m) => !m.readOnly && resolved.startsWith(`${m.mountPoint}/`));
+    const rel = mount ? safeRelativePath(resolved.slice(mount.mountPoint.length + 1)) : null;
+    if (!mount || !rel || !this.opts.memoryBucket) {
+      await this.upload(sb, body, target);
+      await this.syncAfterMutation(sb, target, body);
+      return;
+    }
+    const conflict = await this.memorySync(async () => {
+      let manifest: MemoryManifest | null = null;
+      try {
+        manifest = await this.loadManifest(sb, mount) ?? await this.syncMemoryStoreFromS3(sb, mount);
+      } catch (err) {
+        if (this.isSandboxGone(err)) throw err;
+        this.logger.warn(`memory sync before file write failed: ${(err as Error).message}`);
+      }
+      await this.upload(sb, body, target);
+      if (!manifest) return null;
+      let lost: "changed" | "deleted" | null = null;
+      try {
+        lost = await this.putMemoryFile(sb, mount, manifest, rel, body);
+        await this.saveManifest(sb, mount, manifest);
+      } catch (err) {
+        // The next exec or destroy resync still carries the file.
+        this.logger.warn(`resource sync after file write failed: ${(err as Error).message}`);
+      }
+      return lost;
+    });
+    if (conflict) {
+      throw new Error(
+        `${target} was ${conflict} elsewhere since this sandbox last saw it, so this write was not saved. ` +
+        (conflict === "changed" ? "Read it again and reapply your change." : "Write it again only if it should exist."),
+      );
+    }
   }
 
   /**
@@ -637,8 +684,9 @@ export class DaytonaSandbox implements SandboxExecutor {
       );
       const mount = { ...opts, mountPoint };
       this.mountedMemoryStores.set(opts.storeId, mount);
+      this.memoryManifests.delete(opts.storeId);
       this.mountedGeneration = this.currentGeneration;
-      await this.syncMemoryStoreFromS3(sb, mount);
+      await this.memorySync(() => this.syncMemoryStoreFromS3(sb, mount));
       this.logger.log(`mounted memory store ${opts.storeName} at ${mountPoint} ${opts.readOnly ? "(ro)" : ""}`);
     });
   }
@@ -762,6 +810,7 @@ export class DaytonaSandbox implements SandboxExecutor {
 
   private async replayMounts(sb: DaytonaSandboxInstance): Promise<void> {
     this.mountedGeneration = this.currentGeneration;
+    this.memoryManifests.clear();
     for (const mount of this.mountedMemoryStores.values()) {
       await this.runSetup(
         sb,
@@ -880,14 +929,14 @@ export class DaytonaSandbox implements SandboxExecutor {
 
   private async syncMountedResourcesFromS3(sb: DaytonaSandboxInstance): Promise<void> {
     for (const mount of this.mountedMemoryStores.values()) {
-      await this.syncMemoryStoreFromS3(sb, mount);
+      await this.memorySync(() => this.syncMemoryStoreFromS3(sb, mount));
     }
   }
 
   private async syncMountedResourcesToS3(sb: DaytonaSandboxInstance): Promise<void> {
     if (!this.opts.memoryBucket) return;
     for (const mount of this.mountedMemoryStores.values()) {
-      if (!mount.readOnly) await this.syncDirectoryToS3(sb, mount.mountPoint, `${mount.storeId}/`);
+      if (!mount.readOnly) await this.memorySync(() => this.syncMemoryStoreToS3(sb, mount));
     }
     if (this.mountedOutputs) {
       await this.syncDirectoryToS3(
@@ -898,16 +947,145 @@ export class DaytonaSandbox implements SandboxExecutor {
     }
   }
 
+  /** One sync of the memory mounts at a time: parallel tool calls would act
+   *  on each other's half-updated manifest. */
+  private memorySync<T>(fn: () => Promise<T>): Promise<T> {
+    const run = this.memorySyncTail.then(fn);
+    this.memorySyncTail = run.catch(() => { /* reported to its caller */ });
+    return run;
+  }
+
+  /**
+   * What the box last saw of the store in `mount`, or null when nothing is
+   * known (first use, another store was mounted there, or the files come from
+   * a release that kept no record). Agent scope keeps it on the box, next to
+   * the files it describes: both outlive this process and are shared by every
+   * session on that computer.
+   */
+  private async loadManifest(sb: DaytonaSandboxInstance, mount: MountedMemoryStore): Promise<MemoryManifest | null> {
+    if (this.box.scope === "session") return this.memoryManifests.get(mount.storeId) ?? null;
+    let text: string;
+    try {
+      text = (await sb.fs.downloadFile(memoryManifestPath(mount), 60)).toString("utf8");
+    } catch (err) {
+      if (this.isSandboxGone(err) || !isMissingPathError(err)) throw err;
+      return null;
+    }
+    try {
+      const parsed = JSON.parse(text) as { storeId?: unknown; files?: Record<string, MemoryFileVersion> };
+      if (parsed.storeId !== mount.storeId || !parsed.files) return null;
+      // The agent can write this file; a path in it must stay in the mount.
+      return new Map(Object.entries(parsed.files).filter(([path]) => safeRelativePath(path) === path));
+    } catch {
+      return null;
+    }
+  }
+
+  private async saveManifest(sb: DaytonaSandboxInstance, mount: MountedMemoryStore, manifest: MemoryManifest): Promise<void> {
+    if (this.box.scope === "session") {
+      this.memoryManifests.set(mount.storeId, manifest);
+      return;
+    }
+    const path = memoryManifestPath(mount);
+    const tmp = `${path}.${nanoid(6)}`;
+    await this.runSetup(sb, `mkdir -p ${shellEscape(remoteDirname(path))}`, "create memory record dir");
+    await sb.fs.uploadFile(
+      Buffer.from(JSON.stringify({ storeId: mount.storeId, files: Object.fromEntries(manifest) })),
+      tmp,
+    );
+    await this.runSetup(sb, `mv -f ${shellEscape(tmp)} ${shellEscape(path)}`, "save memory record");
+  }
+
+  /** Bring the mount up to date with the store. Files whose stored version
+   *  did not change are left alone, so an edit not written back yet stays. */
   private async syncMemoryStoreFromS3(
     sb: DaytonaSandboxInstance,
     mount: MountedMemoryStore,
-  ): Promise<void> {
+  ): Promise<MemoryManifest> {
+    const cfg = this.opts.memoryBucket;
+    if (!cfg) throw new Error("DaytonaSandbox: memoryBucket config missing");
     await this.runSetup(
       sb,
       `mkdir -p ${shellEscape(mount.mountPoint)} && chmod -R u+w ${shellEscape(mount.mountPoint)} 2>/dev/null || true`,
       `prepare memory mount ${mount.storeName}`,
     );
-    await this.syncS3PrefixToDirectory(sb, `${mount.storeId}/`, mount.mountPoint);
+    const known = await this.loadManifest(sb, mount);
+    const manifest: MemoryManifest = known ?? new Map();
+    const local = new Set((await this.listSandboxFiles(sb, mount.mountPoint)).map((file) => file.path));
+    const stored = new Set<string>();
+    const s3 = await this.ensureS3Runtime();
+    const prefix = `${mount.storeId}/`;
+    let changed = !known;
+    let complete = false;
+    try {
+      let continuationToken: string | undefined;
+      do {
+        const page = await s3.client.send(new s3.ListObjectsV2Command({
+          Bucket: cfg.bucketName,
+          Prefix: prefix,
+          ContinuationToken: continuationToken,
+        })) as {
+          Contents?: Array<{ Key?: string; Size?: number; ETag?: string }>;
+          IsTruncated?: boolean;
+          NextContinuationToken?: string;
+        };
+        for (const obj of page.Contents ?? []) {
+          if (!obj.Key || obj.Key === prefix || obj.Key.endsWith("/")) continue;
+          const rel = safeRelativePath(obj.Key.slice(prefix.length));
+          if (!rel) continue;
+          stored.add(rel);
+          if (obj.Size !== undefined && obj.Size > this.maxFileBytes) {
+            this.logger.warn(`skipping oversized S3 object ${obj.Key} (${obj.Size} bytes)`);
+            continue;
+          }
+          const seen = manifest.get(rel);
+          // Read-only mounts are always restored: nothing local may stay.
+          if (!mount.readOnly && seen?.etag && seen.etag === obj.ETag && local.has(rel)) continue;
+          const got = await this.getMemoryObject(obj.Key);
+          if (!got) {
+            stored.delete(rel); // deleted since the listing
+            continue;
+          }
+          if (got.body.byteLength > this.maxFileBytes) {
+            this.logger.warn(`skipping oversized S3 object ${obj.Key} (${got.body.byteLength} bytes)`);
+            continue;
+          }
+          await this.placeMemoryFile(sb, mount, rel, got.body);
+          if (seen?.etag !== got.etag || seen?.hash !== sha256(got.body)) {
+            manifest.set(rel, { etag: got.etag, hash: sha256(got.body) });
+            changed = true;
+          }
+        }
+        continuationToken = page.IsTruncated ? page.NextContinuationToken : undefined;
+      } while (continuationToken);
+
+      for (const rel of [...manifest.keys()]) {
+        if (stored.has(rel)) continue;
+        // Deleted elsewhere since this box saw it.
+        if (local.has(rel)) await this.removeMemoryFile(sb, mount, rel);
+        manifest.delete(rel);
+        changed = true;
+      }
+      if (!known) {
+        // Without a record these could be new or deleted elsewhere. Writing
+        // them back could undo a delete, so they are kept outside the mount.
+        for (const rel of local) {
+          if (stored.has(rel)) continue;
+          const aside = remoteJoin(`/var/lib/oma/memory-set-aside/${encodeURIComponent(mount.storeName)}`, rel);
+          await this.runSetup(
+            sb,
+            `mkdir -p ${shellEscape(remoteDirname(aside))} && mv -f ${shellEscape(remoteJoin(mount.mountPoint, rel))} ${shellEscape(aside)}`,
+            "set aside unknown memory file",
+          );
+          this.logger.warn(`memory file ${rel} of store ${mount.storeName} is not in the store; moved to ${aside}`);
+        }
+      }
+      complete = true;
+    } finally {
+      // A first pull that stopped halfway must stay "unknown": the files it
+      // did not get to would otherwise count as new.
+      if (changed && (complete || known)) await this.saveManifest(sb, mount, manifest);
+    }
     if (mount.readOnly) {
       await this.runSetup(
         sb,
@@ -915,50 +1093,104 @@ export class DaytonaSandbox implements SandboxExecutor {
         `mark memory mount ${mount.storeName} read-only`,
       );
     }
+    return manifest;
   }
 
-  private async syncS3PrefixToDirectory(
-    sb: DaytonaSandboxInstance,
-    prefix: string,
-    mountPoint: string,
-  ): Promise<void> {
-    const cfg = this.opts.memoryBucket;
-    if (!cfg) throw new Error("DaytonaSandbox: memoryBucket config missing");
-    const s3 = await this.ensureS3Runtime();
-    let continuationToken: string | undefined;
-    do {
-      const page = await s3.client.send(new s3.ListObjectsV2Command({
-        Bucket: cfg.bucketName,
-        Prefix: prefix,
-        ContinuationToken: continuationToken,
-      })) as {
-        Contents?: Array<{ Key?: string; Size?: number }>;
-        IsTruncated?: boolean;
-        NextContinuationToken?: string;
-      };
-      for (const obj of page.Contents ?? []) {
-        if (!obj.Key || obj.Key === prefix || obj.Key.endsWith("/")) continue;
-        if (obj.Size !== undefined && obj.Size > this.maxFileBytes) {
-          this.logger.warn(`skipping oversized S3 object ${obj.Key} (${obj.Size} bytes)`);
+  /** Write back the files of the mount that differ from what was pulled. */
+  private async syncMemoryStoreToS3(sb: DaytonaSandboxInstance, mount: MountedMemoryStore): Promise<void> {
+    const manifest = await this.loadManifest(sb, mount);
+    // Never pulled completely: nothing here can be told from a stale copy.
+    if (!manifest) return;
+    let changed = false;
+    try {
+      for (const file of await this.listSandboxFiles(sb, mount.mountPoint)) {
+        const path = remoteJoin(mount.mountPoint, file.path);
+        if (file.size > this.maxFileBytes) {
+          this.logger.warn(`skipping oversized sandbox file ${path} (${file.size} bytes)`);
           continue;
         }
-        const rel = safeRelativePath(obj.Key.slice(prefix.length));
-        if (!rel) continue;
-        const got = await s3.client.send(new s3.GetObjectCommand({
-          Bucket: cfg.bucketName,
-          Key: obj.Key,
-        })) as { Body?: unknown };
-        const body = await bodyToBuffer(got.Body);
+        const body = await sb.fs.downloadFile(path, 60);
         if (body.byteLength > this.maxFileBytes) {
-          this.logger.warn(`skipping oversized S3 object ${obj.Key} (${body.byteLength} bytes)`);
+          this.logger.warn(`skipping oversized sandbox file ${path} (${body.byteLength} bytes)`);
           continue;
         }
-        const remotePath = remoteJoin(mountPoint, rel);
-        await this.runSetup(sb, `mkdir -p ${shellEscape(remoteDirname(remotePath))}`, "create synced file parent");
-        await sb.fs.uploadFile(body, remotePath);
+        if (manifest.get(file.path)?.hash === sha256(body)) continue;
+        changed = true;
+        const conflict = await this.putMemoryFile(sb, mount, manifest, file.path, body);
+        if (conflict) {
+          this.logger.warn(`memory file ${file.path} of store ${mount.storeName} was ${conflict} elsewhere; the edit made in the sandbox was dropped`);
+        }
       }
-      continuationToken = page.IsTruncated ? page.NextContinuationToken : undefined;
-    } while (continuationToken);
+    } finally {
+      if (changed) await this.saveManifest(sb, mount, manifest);
+    }
+  }
+
+  /**
+   * Write one file to the store, only if the store still holds the version
+   * this box saw. Otherwise the other writer wins: the local copy is replaced
+   * and the return value says what happened to the stored file.
+   */
+  private async putMemoryFile(
+    sb: DaytonaSandboxInstance,
+    mount: MountedMemoryStore,
+    manifest: MemoryManifest,
+    rel: string,
+    body: Buffer,
+  ): Promise<"changed" | "deleted" | null> {
+    const s3 = await this.ensureS3Runtime();
+    const key = `${mount.storeId}/${rel}`;
+    const seen = manifest.get(rel);
+    try {
+      const put = await s3.client.send(new s3.PutObjectCommand({
+        Bucket: this.opts.memoryBucket!.bucketName,
+        Key: key,
+        Body: body,
+        ...(!seen ? { IfNoneMatch: "*" } : seen.etag ? { IfMatch: seen.etag } : {}),
+      })) as { ETag?: string } | undefined;
+      manifest.set(rel, { etag: put?.ETag, hash: sha256(body) });
+      return null;
+    } catch (err) {
+      // If-Match on a deleted key answers 404 on S3 and 412 on R2.
+      if (!isPreconditionFailed(err) && !(seen && isMissingObject(err))) throw err;
+      const current = await this.getMemoryObject(key);
+      if (!current) {
+        if (!seen) throw err; // created and deleted meanwhile: the next sync retries
+        await this.removeMemoryFile(sb, mount, rel);
+        manifest.delete(rel);
+        return "deleted";
+      }
+      const hash = sha256(current.body);
+      manifest.set(rel, { etag: current.etag, hash });
+      // Our own write, whose answer was lost and which the SDK sent again.
+      if (hash === sha256(body)) return null;
+      if (current.body.byteLength <= this.maxFileBytes) await this.placeMemoryFile(sb, mount, rel, current.body);
+      return "changed";
+    }
+  }
+
+  private async getMemoryObject(key: string): Promise<{ body: Buffer; etag?: string } | null> {
+    const s3 = await this.ensureS3Runtime();
+    try {
+      const got = await s3.client.send(new s3.GetObjectCommand({
+        Bucket: this.opts.memoryBucket!.bucketName,
+        Key: key,
+      })) as { Body?: unknown; ETag?: string };
+      return { body: await bodyToBuffer(got.Body), etag: got.ETag };
+    } catch (err) {
+      if (isMissingObject(err)) return null;
+      throw err;
+    }
+  }
+
+  private async placeMemoryFile(sb: DaytonaSandboxInstance, mount: MountedMemoryStore, rel: string, body: Buffer): Promise<void> {
+    const path = remoteJoin(mount.mountPoint, rel);
+    await this.runSetup(sb, `mkdir -p ${shellEscape(remoteDirname(path))}`, "create synced file parent");
+    await sb.fs.uploadFile(body, path);
+  }
+
+  private async removeMemoryFile(sb: DaytonaSandboxInstance, mount: MountedMemoryStore, rel: string): Promise<void> {
+    await this.runSetup(sb, `rm -f ${shellEscape(remoteJoin(mount.mountPoint, rel))}`, "remove deleted memory file");
   }
 
   private async syncDirectoryToS3(
@@ -1191,6 +1423,30 @@ async function bodyToBuffer(body: unknown): Promise<Buffer> {
     return Buffer.concat(chunks);
   }
   throw new Error("unsupported S3 body type");
+}
+
+function sha256(body: Buffer): string {
+  return createHash("sha256").update(body).digest("hex");
+}
+
+function s3ErrorStatus(err: unknown): number | undefined {
+  return (err as { $metadata?: { httpStatusCode?: number } } | null)?.$metadata?.httpStatusCode;
+}
+
+/** 409 is S3's answer when two conditional writes meet. */
+function isPreconditionFailed(err: unknown): boolean {
+  const status = s3ErrorStatus(err);
+  return (err as { name?: string } | null)?.name === "PreconditionFailed" || status === 412 || status === 409;
+}
+
+/** The object is gone. A missing bucket is a configuration error, not this. */
+function isMissingObject(err: unknown): boolean {
+  const name = (err as { name?: string } | null)?.name;
+  return name === "NoSuchKey" || name === "NotFound" || (s3ErrorStatus(err) === 404 && name !== "NoSuchBucket");
+}
+
+function memoryManifestPath(mount: MountedMemoryStore): string {
+  return `/var/lib/oma/memory/${encodeURIComponent(mount.storeName)}.json`;
 }
 
 /** `/a/b/../c/./d` → `/a/c/d` (never above `/`). */
