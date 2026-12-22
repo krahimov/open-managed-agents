@@ -86,7 +86,6 @@ import {
 } from "@open-managed-agents/model-cards-store";
 import { toFileRecord } from "@open-managed-agents/files-store";
 import { SqlEventLog } from "@open-managed-agents/event-log/sql";
-import { sessionErrorAlreadyEmitted } from "@open-managed-agents/session-runtime";
 import type { AgentConfig, CredentialConfig, EnvironmentConfig, SessionEvent, Trajectory } from "@open-managed-agents/shared";
 import { generateEventId, extractTextFromContent, extractTraceFacts, composioPlatformKeyEnvFor, isComposioMcpUrl, normalizeMcpServerUrl, vaultMcpServersMayAdd, withVaultMcpServers } from "@open-managed-agents/shared";
 import type { TraceFacts, VaultMcpCredentialGroups } from "@open-managed-agents/shared";
@@ -177,6 +176,7 @@ import {
 import { OmaVaultResolver } from "@open-managed-agents/oma-cap-adapter";
 import { NodeSessionRouter, publishCancelledInputs } from "./lib/node-session-router.js";
 import { readSessionState } from "./lib/session-state.js";
+import { turnSettlement } from "./lib/turn-settlement.js";
 import { buildEvalSandboxFetcher } from "./lib/eval-sandbox-fetcher.js";
 import {
   buildApprovalHistory,
@@ -1436,17 +1436,6 @@ async function appendAndPublish(sessionId: string, event: SessionEvent): Promise
   return stored;
 }
 
-/** A queue input that failed before its turn promoted it would vanish from
- *  the transcript (it only lives in session_work_items) — record it. */
-async function ensurePromoted(item: { sessionId: string; eventId: string; event: SessionEvent }): Promise<void> {
-  if (await newEventLog(item.sessionId).hasEventAsync(item.eventId)) return;
-  await appendAndPublish(item.sessionId, {
-    ...item.event,
-    id: item.eventId,
-    processed_at: new Date().toISOString(),
-  } as SessionEvent);
-}
-
 // Turn queue + pending queue + leases. See node-session-work-queue.ts for
 // the recovery policy (stale lease → resume with orphan reconciliation,
 // capped at OMA_TURN_MAX_ATTEMPTS, then dead-letter + session.error).
@@ -1511,36 +1500,7 @@ const sessionWorkQueue = new NodeSessionWorkQueue({
       });
     }
   },
-  onError: async (item, err) => {
-    // The machine already recorded session.error for harness failures;
-    // only failures before/around the machine (session build, agent
-    // lookup, ...) need one here.
-    if (sessionErrorAlreadyEmitted(err)) return;
-    await ensurePromoted(item);
-    await appendAndPublish(item.sessionId, {
-      type: "session.error",
-      error: "harness_turn_failed",
-      message: err instanceof Error ? err.message : String(err),
-      work_item_id: item.id,
-    } as unknown as SessionEvent);
-  },
-  onAbandoned: async (item, reason) => {
-    await ensurePromoted(item);
-    await appendAndPublish(item.sessionId, {
-      type: "session.error",
-      error: reason === "dead" ? "turn_abandoned" : "turn_interrupted",
-      message:
-        reason === "dead"
-          ? `turn abandoned after ${item.attempts} attempt(s): the worker running it kept dying before it could finish`
-          : "the worker running this turn died after it was interrupted",
-      work_item_id: item.id,
-    } as unknown as SessionEvent);
-    // Reconcile the dead attempt's turn marker + cut-off tool calls so the
-    // session reads idle and the next message sees a valid history.
-    const entry = await sessionRegistry.getOrCreate(item.sessionId, item.tenantId);
-    await entry.machine.onWake();
-    await appendAndPublish(item.sessionId, { type: "session.status_idle" } as SessionEvent);
-  },
+  ...turnSettlement(sessionRegistry, newEventLog),
 });
 await sessionWorkQueue.ensureSchema();
 

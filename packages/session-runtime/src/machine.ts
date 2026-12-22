@@ -626,6 +626,46 @@ export class SessionStateMachine {
   }
 
   /**
+   * A machine that only does bookkeeping (onWake, failTurn). It needs no
+   * sandbox, so it works when the sandbox is what failed.
+   */
+  static forSettlement(
+    deps: Pick<SessionMachineDeps, "sessionId" | "tenantId" | "adapter" | "publish" | "logger">,
+  ): Pick<SessionStateMachine, "onWake" | "failTurn"> {
+    return new SessionStateMachine(deps as SessionMachineDeps);
+  }
+
+  /**
+   * End a turn that runTurn's own error handling never saw: it failed
+   * before it started, or its workers kept dying. Records the input and
+   * the error, reconciles what a dead attempt left behind and writes the
+   * failed idle, so clients stop waiting. No-op for a turn that already
+   * has its idle, apart from the reconciliation.
+   *
+   * `settleLog` carries the fence for the reconciliation and the idle when
+   * it differs from the one for the input and the error.
+   */
+  async failTurn(
+    event: TurnInputEvent & { id: string },
+    error: { error: string; message: string } & Record<string, unknown>,
+    opts: { eventLog: EventLogRepo; settleLog?: EventLogRepo; pendingSeq?: number },
+  ): Promise<void> {
+    const log = opts.eventLog;
+    const settleLog = opts.settleLog ?? log;
+    const threadId = (event as { session_thread_id?: string }).session_thread_id;
+    const threadField = threadId ? { session_thread_id: threadId } : {};
+    const existing = await this.findEventById(log, event.id);
+    if (existing && (await this.findTurnTerminal(log, existing))) {
+      await this.onWake(settleLog);
+      return;
+    }
+    await this.promote(log, event, opts.pendingSeq, existing);
+    await this.appendAndPublish(log, { type: "session.error", ...error, ...threadField } as unknown as SessionEvent);
+    await this.onWake(settleLog);
+    await this.appendAndPublish(settleLog, { type: "session.status_idle", ...threadField } as SessionEvent);
+  }
+
+  /**
    * Externally-driven destroy. The shell calls this on graceful
    * shutdown of a session (DELETE /v1/sessions/:id). Kills any
    * in-flight sandbox + flips status to 'destroyed'.
@@ -940,7 +980,7 @@ export class SessionStateMachine {
 
     // Mark the orphaned turn done so subsequent listOrphanTurns calls
     // don't re-trigger recovery.
-    await this.deps.adapter.endTurn(this.deps.sessionId, o.turn_id, "idle");
+    await this.deps.adapter.endTurn(this.deps.sessionId, o.turn_id, "idle", log.writeGuard);
   }
 
   private async readEvents(log: EventLogRepo, afterSeq?: number): Promise<SessionEvent[]> {

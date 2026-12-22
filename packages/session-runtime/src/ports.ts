@@ -71,11 +71,13 @@ export interface RuntimeAdapter {
    * Mark a turn complete (status='idle') or the whole session destroyed.
    * Idempotent — calling endTurn twice with the same turnId is a no-op
    * the second time (the WHERE clause filters by current turn_id).
+   * `guard`: as in beginTurn, for a caller ending a turn it did not start.
    */
   endTurn(
     sessionId: string,
     turnId: TurnId,
     status: "idle" | "destroyed",
+    guard?: WriteGuard | null,
   ): Promise<void>;
 
   /**

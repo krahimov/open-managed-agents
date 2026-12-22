@@ -14,6 +14,7 @@ import { createSqliteMemoryStoreService } from "@open-managed-agents/memory-stor
 import { SessionRegistry } from "../../src/registry";
 import { InProcessEventStreamHub } from "../../src/lib/event-stream-hub";
 import { NodeSessionRouter, publishCancelledInputs } from "../../src/lib/node-session-router";
+import { turnSettlement } from "../../src/lib/turn-settlement";
 import { readSessionState } from "../../src/lib/session-state";
 import { NodeSessionWorkQueue } from "../../src/lib/node-session-work-queue";
 import { NodeSessionWakeups } from "../../src/lib/node-session-wakeups";
@@ -87,6 +88,7 @@ export async function turnRig(opts: {
         recoverOrphans: true,
       });
     },
+    ...turnSettlement(registry, newEventLog),
   });
   await queue.ensureSchema();
   const wakeups = new NodeSessionWakeups({

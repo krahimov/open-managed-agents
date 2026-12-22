@@ -49,6 +49,7 @@ import { applySessionModelOverride } from "./lib/session-model-override.js";
 import { mountResources } from "@open-managed-agents/agent/runtime/resource-mounter";
 import type { LanguageModel } from "ai";
 import { getLogger } from "@open-managed-agents/observability";
+import { noRunningItemGuard } from "./lib/node-session-work-queue.js";
 import type { EventStreamHub } from "./lib/event-stream-hub.js";
 import {
   environmentMemoryStoreRefs,
@@ -242,9 +243,12 @@ export class SessionRegistry {
     if (rows.length === 0) return;
     log.info({ op: "session_registry.bootstrap", recovering: rows.length }, `bootstrap: recovering ${rows.length} interrupted session(s)`);
     for (const row of rows) {
-      const entry = await this.getOrCreate(row.id, row.tenant_id);
       try {
-        await entry.machine.onWake();
+        // No sandbox: one that can't be provisioned (storage full) may be
+        // the very reason the session is stuck.
+        const log = this.deps.newEventLog(row.id).withGuard(noRunningItemGuard(row.id));
+        await this.settlementMachine(row.id, row.tenant_id).onWake(log);
+        this.notify(row.id, row.tenant_id, { type: "session.status_idle" } as SessionEvent);
       } catch (err) {
         log.error(
           { err, op: "session_registry.bootstrap.on_wake_failed", session_id: row.id },
@@ -252,6 +256,21 @@ export class SessionRegistry {
         );
       }
     }
+  }
+
+  /** Turn bookkeeping for a session whose sandbox is not needed, or not
+   *  available. See SessionStateMachine.forSettlement. */
+  settlementMachine(sessionId: string, tenantId: string): ReturnType<typeof SessionStateMachine.forSettlement> {
+    return SessionStateMachine.forSettlement({
+      sessionId,
+      tenantId,
+      adapter: new RuntimeAdapterImpl({
+        sql: this.deps.sql,
+        eventLog: this.deps.newEventLog(sessionId),
+        streams: new SqlStreamRepo(this.deps.sql, sessionId, this.deps.sqlDialect ?? "sqlite"),
+      }),
+      publish: (event) => this.publish(sessionId, tenantId, event),
+    });
   }
 
   /**
@@ -651,27 +670,15 @@ export class SessionRegistry {
         // Node has no eviction — leave hintTurnInFlight unset.
       });
 
-      // Status transitions on Node are DB writes, not published events —
-      // tap the adapter so onSessionEvent consumers (outbound webhooks)
-      // see them as synthesized session.status_* events.
+      // Turn start and end reach onSessionEvent (outbound webhooks) as the
+      // published session.status_* events. The end of the session is only a
+      // DB write, so tap the adapter for that one.
       if (this.deps.onSessionEvent) {
-        const tap = (type: SessionEvent["type"]) => {
-          try {
-            this.deps.onSessionEvent?.(tenantId, sessionId, { type } as SessionEvent);
-          } catch {
-            // never let webhook fan-out break a turn
-          }
-        };
-        const beginTurn = adapter.beginTurn.bind(adapter);
-        adapter.beginTurn = async (sid, turnId, guard) => {
-          const began = await beginTurn(sid, turnId, guard);
-          if (began) tap("session.status_running");
-          return began;
-        };
+        const tap = (type: SessionEvent["type"]) => this.notify(sessionId, tenantId, { type } as SessionEvent);
         const endTurn = adapter.endTurn.bind(adapter);
-        adapter.endTurn = async (sid, turnId, status) => {
-          await endTurn(sid, turnId, status);
-          tap(status === "idle" ? "session.status_idle" : "session.status_terminated");
+        adapter.endTurn = async (sid, turnId, status, guard) => {
+          await endTurn(sid, turnId, status, guard);
+          if (status === "destroyed") tap("session.status_terminated");
         };
         const terminate = adapter.terminate.bind(adapter);
         adapter.terminate = async (sid, reason) => {
@@ -791,14 +798,7 @@ export class SessionRegistry {
         ...(this.deps.runOutcome
           ? { runOutcome: (input) => this.deps.runOutcome!({ ...input, tenantId, sessionId }) }
           : {}),
-        publish: (event: SessionEvent) => {
-          this.deps.hub.publish(sessionId, event);
-          try {
-            this.deps.onSessionEvent?.(tenantId, sessionId, event);
-          } catch {
-            // webhook fan-out must never break the turn pipeline
-          }
-        },
+        publish: (event: SessionEvent) => this.publish(sessionId, tenantId, event),
       });
 
       return { machine, sandbox, eventLog };
@@ -812,6 +812,19 @@ export class SessionRegistry {
         );
       }
       throw err;
+    }
+  }
+
+  private publish(sessionId: string, tenantId: string, event: SessionEvent): void {
+    this.deps.hub.publish(sessionId, event);
+    this.notify(sessionId, tenantId, event);
+  }
+
+  private notify(sessionId: string, tenantId: string, event: SessionEvent): void {
+    try {
+      this.deps.onSessionEvent?.(tenantId, sessionId, event);
+    } catch {
+      // webhook fan-out must never break the turn pipeline
     }
   }
 

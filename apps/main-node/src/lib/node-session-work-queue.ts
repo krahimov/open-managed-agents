@@ -96,7 +96,14 @@ export interface NodeSessionWorkQueueDeps {
   /** Periodic stale-lease sweep period for start(). Default staleAfterMs / 2. */
   sweepIntervalMs?: number;
   run(item: NodeSessionWorkItem, ctx: NodeSessionRunContext): Promise<void>;
-  onError?(item: NodeSessionWorkItem, err: unknown): Promise<void> | void;
+  /** The run failed. Called while this worker still owns the item, so the
+   *  turn's end is written before any other input can start. Throwing leaves
+   *  the item to be reclaimed. */
+  onError?(
+    item: NodeSessionWorkItem,
+    err: unknown,
+    ctx: Pick<NodeSessionRunContext, "guard">,
+  ): Promise<void> | void;
   /** A row was given up on: dead-lettered after maxAttempts, or its
    *  interrupted owner died before finishing. Emit session.error /
    *  reconcile the session row here. */
@@ -106,6 +113,15 @@ export interface NodeSessionWorkQueueDeps {
   sessionState?(sessionId: string): Promise<SessionState>;
   /** Queued inputs were cancelled because their session was archived. */
   onCancelled?(sessionId: string, rows: PendingWorkRow[]): void;
+}
+
+/** Holds while no work item of the session is running. */
+export function noRunningItemGuard(sessionId: string): AppendGuard {
+  return {
+    clause: `SELECT 1 WHERE NOT EXISTS (
+      SELECT 1 FROM session_work_items WHERE session_id = ? AND status = 'running')`,
+    params: [sessionId],
+  };
 }
 
 const ITEM_COLUMNS =
@@ -485,7 +501,6 @@ export class NodeSessionWorkQueue {
           return;
         }
       } catch (err) {
-        heartbeat.stop();
         if (isTurnLeaseLost(err) || isLeaseAbort(controller.signal)) {
           // Another worker owns the row now (or it will be reclaimed after
           // shutdown) — don't touch it, stop draining this session here.
@@ -499,9 +514,17 @@ export class NodeSessionWorkQueue {
           { err, op: "node_session_work_queue.item_failed", session_id: item.sessionId, work_id: item.id },
           "session work item failed",
         );
-        if (await this.markFailed(item, err)) {
-          await this.deps.onError?.(item, err);
+        try {
+          await this.deps.onError?.(item, err, { guard: this.appendGuardFor(item) });
+        } catch (settleErr) {
+          log.warn(
+            { err: settleErr, op: "node_session_work_queue.on_error_failed", session_id: sessionId, work_id: item.id },
+            "failed turn could not be settled; leaving it to be reclaimed",
+          );
+          return;
         }
+        heartbeat.stop();
+        await this.markFailed(item, err);
       } finally {
         heartbeat.stop();
         if (this.running.get(sessionId) === controller) this.running.delete(sessionId);

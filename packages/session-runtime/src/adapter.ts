@@ -68,6 +68,7 @@ export class RuntimeAdapterImpl implements RuntimeAdapter {
     sessionId: string,
     turnId: TurnId,
     status: "idle" | "destroyed",
+    guard?: WriteGuard | null,
   ): Promise<void> {
     const now = Date.now();
     // Filter by turn_id so a stale endTurn (e.g. from a recovery that
@@ -76,9 +77,9 @@ export class RuntimeAdapterImpl implements RuntimeAdapter {
       .prepare(
         `UPDATE sessions
             SET status=?, turn_id=NULL, turn_started_at=NULL, updated_at=?
-          WHERE id=? AND turn_id=?`,
+          WHERE id=? AND turn_id=?${guard ? ` AND EXISTS (${guard.clause})` : ""}`,
       )
-      .bind(status, now, sessionId, turnId)
+      .bind(status, now, sessionId, turnId, ...(guard?.params ?? []))
       .run();
     this.onTurnEnded?.(sessionId, turnId);
   }
