@@ -106,7 +106,14 @@ export interface ApiQueryOpts<T> {
   staleTime?: number;
   /** Useful for things like polling; supply a number in ms or a fn. */
   refetchInterval?: UseQueryOptions<T>["refetchInterval"];
+  /** For a list that has to be whole: follow `next_cursor` to the last page
+   *  and return every row in `data`. The server caps a page at 100 whatever
+   *  `limit` asks for. Callers sharing a path and params must agree on it. */
+  allPages?: boolean;
 }
+
+/** Stops a server that keeps answering with a cursor. */
+const MAX_PAGES = 50;
 
 export function useApiQuery<T>(
   path: string | null | undefined,
@@ -133,7 +140,16 @@ export function useApiQuery<T>(
       // safety net for the type system since `path` may be nullable.
       if (!path) throw new Error("useApiQuery: path is required");
       try {
-        return await api<T>(buildUrl(path, normalizedParams), { signal, silentErrors: true });
+        const first = await api<T>(buildUrl(path, normalizedParams), { signal, silentErrors: true });
+        if (!opts.allPages) return first;
+        const rows = [...((first as PageResponse<unknown>).data ?? [])];
+        let cursor = (first as PageResponse<unknown>).next_cursor;
+        for (let page = 1; cursor && page < MAX_PAGES; page += 1) {
+          const next: PageResponse<unknown> = await api(buildUrl(path, normalizedParams, { cursor }), { signal, silentErrors: true });
+          rows.push(...next.data);
+          cursor = next.next_cursor;
+        }
+        return { ...first, data: rows, next_cursor: cursor };
       } catch (err) {
         if (typeof err === "object" && err !== null && client.getQueryData(queryKey) !== undefined) refreshFailures.add(err);
         throw err;

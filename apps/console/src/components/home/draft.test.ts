@@ -261,3 +261,91 @@ describe("a reload", () => {
     expect(withoutSecrets([FILE])).toEqual({ rows: [FILE], dropped: 0 });
   });
 });
+
+describe("whose drafts they are", () => {
+  it("keeps each workspace's and each account's to itself, through a reload", () => {
+    const { storage } = memoryStorage();
+    const store = createDraftStore(storage);
+    store.open("ada", "alpha");
+    store.save(draft("agent-a", { text: "notes for alpha" }));
+    store.setRecipient("agent-a");
+
+    for (const [account, workspace] of [["ada", "beta"], ["bob", "alpha"]]) {
+      for (const s of [store, createDraftStore(storage)]) {
+        s.open(account, workspace);
+        expect(s.latest()).toBeNull();
+        expect(s.recipient).toBeNull();
+      }
+    }
+    const back = createDraftStore(storage);
+    back.open("ada", "alpha");
+    expect(back.latest()?.text).toBe("notes for alpha");
+  });
+
+  it("keeps images apart too", async () => {
+    const { storage, images } = memoryStorage();
+    const store = createDraftStore(storage);
+    store.open("ada", "alpha");
+    store.save(draft("shared-id", { text: "a", files: [image("alpha.png")] }));
+    store.open("ada", "beta");
+    store.save(draft("shared-id", { text: "b", files: [image("beta.png")] }));
+    await tick();
+    expect([...images.values()].map((f) => f[0].name).sort()).toEqual(["alpha.png", "beta.png"]);
+  });
+
+  it("brings along what was written before the tab's workspace was settled", async () => {
+    const { storage, strings } = memoryStorage();
+    const store = createDraftStore(storage);
+    store.open("ada", "");
+    store.save(draft("agent-a", { text: "early words", files: [image("a.png")] }));
+    store.open("ada", "alpha");
+    expect(store.get("agent-a")?.text).toBe("early words");
+    await tick();
+    const after = createDraftStore(storage);
+    after.open("ada", "alpha");
+    after.get("agent-a");
+    await tick();
+    expect(after.get("agent-a")?.files.map((f) => f.name)).toEqual(["a.png"]);
+    expect([...strings.keys()]).toHaveLength(1);
+  });
+
+  it("takes in, once, what an earlier build kept for the whole tab", async () => {
+    const { storage } = memoryStorage();
+    createDraftStore(storage).save(draft("agent-a", { text: "old words", files: [image("a.png")] }));
+    await tick();
+    const store = createDraftStore(storage);
+    store.open("ada", "alpha");
+    expect(store.get("agent-a")?.text).toBe("old words");
+    await tick();
+    expect(store.get("agent-a")?.files.map((f) => f.name)).toEqual(["a.png"]);
+    store.open("ada", "beta");
+    expect(store.latest()).toBeNull();
+  });
+});
+
+describe("the retry key of a start that failed part way", () => {
+  const key = (resources: unknown[]) => JSON.stringify({ agent: "triage", resources });
+  const secret = key([{ type: "env", name: "COLOR", value: "blue" }]);
+
+  it("is not stored when the request held a secret, and still works in memory", () => {
+    for (const k of [secret, key([{ type: "github_repository", url: "u", authorization_token: "blue" }])]) {
+      const { storage, strings } = memoryStorage();
+      const store = createDraftStore(storage);
+      store.save(draft("triage", { text: "x", made: { key: k, id: "sess-1", uploads: new Map() } }));
+      expect([...strings.values()].join("")).not.toContain("blue");
+      expect(store.get("triage")?.made?.id).toBe("sess-1");
+    }
+  });
+
+  it("is removed from storage when an earlier build left one there", () => {
+    const { storage, strings } = memoryStorage();
+    strings.set(
+      "muse:new-session:drafts",
+      JSON.stringify({ v: 2, recipient: null, drafts: { triage: { text: "x", files: [], options: {}, made: { key: secret, id: "s" }, touchedAt: 1 } } }),
+    );
+    const store = createDraftStore(storage);
+    store.open("ada", "alpha");
+    expect(store.get("triage")).toMatchObject({ text: "x", made: null });
+    expect([...strings.values()].join("")).not.toContain("blue");
+  });
+});

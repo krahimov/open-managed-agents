@@ -115,6 +115,7 @@ export function AgentSetup() {
   // The setup chat edits the agent on the server: what the agent page has
   // cached is read again on the way back.
   const refreshAgent = () => {
+    void qc.invalidateQueries({ queryKey: ["/v1/agents"] });
     void qc.invalidateQueries({ queryKey: [`/v1/agents/${id}`] });
     void qc.invalidateQueries({ queryKey: [`/v1/agents/${id}/versions`] });
     void qc.invalidateQueries({ queryKey: [`/v1/agents/${id}/memory`] });
