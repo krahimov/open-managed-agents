@@ -278,7 +278,7 @@ function TrialPage({
       <div className="flex h-full min-h-0 flex-col">
         <TrialBar>
           <VerdictMark verdict={verdict} size="lg" className="mt-0.5 self-start" />
-          <div className="min-w-0 flex-1">
+          <div className="min-w-0 flex-1 basis-56">
             <div className="flex min-w-0 items-center gap-2.5">
               <Tip label={task.id} delay={600}>
                 <h1 className="min-w-0 truncate text-h2 text-fg">{task.id}</h1>
@@ -298,7 +298,7 @@ function TrialPage({
               ))}
             </div>
           </div>
-          <div className="flex shrink-0 items-center gap-2 self-start">
+          <div className="flex min-w-0 flex-wrap items-center gap-2 self-start">
             {sessionId && (
               <SegmentedControl<View>
                 label="Trial view"
@@ -612,7 +612,7 @@ function TrialBar({ children }: { children: ReactNode }) {
   if (!slot) return null;
   return createPortal(
     <div data-slot="trial-bar" className="border-b border-border">
-      <div className={cn(CONTAINER, "flex items-center gap-3 pt-1 pb-3.5")}>{children}</div>
+      <div className={cn(CONTAINER, "flex flex-wrap items-center gap-3 pt-1 pb-3.5")}>{children}</div>
     </div>,
     slot,
   );

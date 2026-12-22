@@ -155,13 +155,13 @@ export function AgentSetup() {
 
   return (
     <div className="flex h-full min-h-0 flex-col">
-      <header className="flex shrink-0 items-center gap-3.5 border-b border-border px-5 pt-1 pb-3.5 lg:px-8">
+      <header className="flex shrink-0 flex-wrap items-center gap-3.5 border-b border-border px-5 pt-1 pb-3.5 lg:px-8">
         {agentQuery.isLoading ? (
           <Skeleton className="size-10" rounded="lg" />
         ) : (
           <AgentAvatar name={agentName} id={id} size="lg" />
         )}
-        <div className="min-w-0 flex-1">
+        <div className="min-w-0 flex-1 basis-56">
           <h1 className="truncate text-h2 text-fg" title={agentName ? `Setting up ${agentName}` : undefined}>
             {agentQuery.isLoading ? <Skeleton className="my-1 h-5 w-56" rounded="sm" /> : `Setting up ${agentName || "your agent"}`}
           </h1>
@@ -169,27 +169,29 @@ export function AgentSetup() {
             Answer its questions. It rewrites its own configuration as you go.
           </p>
         </div>
-        {!wide && (
-          <Button variant="outline" onClick={() => setPanelOpen(true)}>
-            <SlidersHorizontalIcon data-icon="inline-start" />
-            Configuration
+        <div className="flex flex-wrap items-center gap-x-3.5 gap-y-2">
+          {!wide && (
+            <Button variant="outline" onClick={() => setPanelOpen(true)}>
+              <SlidersHorizontalIcon data-icon="inline-start" />
+              Configuration
+            </Button>
+          )}
+          {agentQuery.data && (
+            <Button variant="outline" onClick={() => setEditing(true)}>
+              <PencilIcon data-icon="inline-start" />
+              Edit settings
+            </Button>
+          )}
+          <Button
+            onClick={() => {
+              refreshAgent();
+              nav(`/agents/${id}`);
+            }}
+          >
+            <CheckIcon data-icon="inline-start" />
+            Finish setup
           </Button>
-        )}
-        {agentQuery.data && (
-          <Button variant="outline" onClick={() => setEditing(true)}>
-            <PencilIcon data-icon="inline-start" />
-            Edit settings
-          </Button>
-        )}
-        <Button
-          onClick={() => {
-            refreshAgent();
-            nav(`/agents/${id}`);
-          }}
-        >
-          <CheckIcon data-icon="inline-start" />
-          Finish setup
-        </Button>
+        </div>
       </header>
 
       <div className="flex min-h-0 flex-1">
