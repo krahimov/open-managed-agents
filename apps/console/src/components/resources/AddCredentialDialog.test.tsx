@@ -21,6 +21,8 @@ function answer(path: string): unknown {
   if (path.includes("/composio_toolkits")) return { data: [] };
   if (path.endsWith("/composio_tool_router_session/refresh")) return { refreshed: 1 };
   if (path === "/v1/oauth/apps") return { ok: true };
+  if (path.endsWith("/composio_accounts/link"))
+    return { redirect_url: "https://connect.composio.dev/link/x", connected_account_id: "ca_1", auth_config_id: "ac_1" };
   throw new Error("Unexpected request " + path);
 }
 
@@ -59,6 +61,9 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
+/** The id the control gave the sign-in window it opened. */
+const flowOf = (href: string) => new URL(href, "https://console.example").searchParams.get("flow");
+
 async function startSignIn(url = "https://mcp.slack.com/mcp") {
   open();
   fireEvent.change(screen.getByRole("combobox"), { target: { value: url } });
@@ -79,16 +84,20 @@ describe("MCP sign-in", () => {
 
   it("shows the popup's error instead of waiting forever", async () => {
     await startSignIn();
-    fromUs({ type: "oauth_error", message: "The provider refused the request." });
+    fromUs({ type: "oauth_error", flow_id: "another-window", message: "Not this one." });
+    expect(screen.getByText("Finish signing in in the popup window")).toBeInTheDocument();
+    fromUs({ type: "oauth_error", flow_id: flowOf(popup.location.href), message: "The provider refused the request." });
     expect(screen.getByText("The provider refused the request.")).toBeInTheDocument();
     expect(screen.queryByText("Finish signing in in the popup window")).not.toBeInTheDocument();
   });
 
   it("turns into the one-time app setup when the provider needs one, then signs in again", async () => {
     await startSignIn();
+    const flow_id = flowOf(popup.location.href);
     popup.location.href = "";
     fromUs({
       type: "oauth_error",
+      flow_id,
       code: "oauth_app_required",
       message: "Slack needs a one-time app setup",
       provider: {
@@ -112,11 +121,25 @@ describe("MCP sign-in", () => {
 });
 
 describe("Composio", () => {
+  /** Connect the one app the dialog opened with; returns its window's flow id. */
+  async function connectGithub() {
+    // The app list and the chip offer the same button; either starts it.
+    const connect = await screen.findAllByRole("button", { name: "Connect" });
+    await waitFor(() => expect(connect.at(-1)!).toBeEnabled());
+    fireEvent.click(connect.at(-1)!);
+    await waitFor(() => expect(popup.location.href).toBe("https://connect.composio.dev/link/x"));
+    const [, init] = api.mock.calls.find(([p]) => String(p).endsWith("/composio_accounts/link"))!;
+    return flowOf(JSON.parse(init.body).callback_url);
+  }
+
   it("re-provisions the vault's tool routers once an account turns active", async () => {
     const onCredentialsChanged = vi.fn();
     const onCreated = vi.fn();
-    open({ initialKind: "composio", hasComposioCredential: true, onCredentialsChanged, onCreated });
-    fromUs({ type: "composio_auth_complete", toolkit: "github" });
+    open({ initialKind: "composio", initialToolkits: ["github"], hasComposioCredential: true, onCredentialsChanged, onCreated });
+    const flow_id = await connectGithub();
+    fromUs({ type: "composio_auth_complete", toolkit: "github", flow_id: "another-window" });
+    expect(api.mock.calls.some(([p]) => String(p).endsWith("/refresh"))).toBe(false);
+    fromUs({ type: "composio_auth_complete", toolkit: "github", flow_id });
     await waitFor(() =>
       expect(api).toHaveBeenCalledWith(
         "/v1/vaults/vlt-1/credentials/composio_tool_router_session/refresh",
@@ -129,8 +152,8 @@ describe("Composio", () => {
   });
 
   it("does not refresh when the vault has no router yet", async () => {
-    open({ initialKind: "composio", hasComposioCredential: false });
-    fromUs({ type: "composio_auth_complete", toolkit: "github" });
+    open({ initialKind: "composio", initialToolkits: ["github"], hasComposioCredential: false });
+    fromUs({ type: "composio_auth_complete", toolkit: "github", flow_id: await connectGithub() });
     await Promise.resolve();
     expect(api.mock.calls.some(([p]) => String(p).endsWith("/refresh"))).toBe(false);
   });

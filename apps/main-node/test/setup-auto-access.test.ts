@@ -30,6 +30,11 @@ describe("newlyAddedMcpServers", () => {
       newlyAddedMcpServers([sentry], [{ ...sentry, url: "https://mcp.sentry.dev/mcp/" }]),
     ).toEqual([]);
   });
+  it("treats another account of the same server as a new server", () => {
+    const at = (account: string) => ({ name: "db", type: "url", url: `https://mcp.example.com/mcp?account=${account}&ro=1` });
+    expect(newlyAddedMcpServers([at("a")], [at("b")])).toEqual([{ name: "db", url: at("b").url }]);
+    expect(newlyAddedMcpServers([at("a")], [{ ...at("a"), url: "https://mcp.example.com/mcp/?ro=1&account=a" }])).toEqual([]);
+  });
   it("handles undefined before/after", () => {
     expect(newlyAddedMcpServers(undefined, undefined)).toEqual([]);
     expect(newlyAddedMcpServers(undefined, [slack])).toEqual([{ name: "slack", url: slack.url }]);
@@ -48,6 +53,12 @@ describe("per-server vault bindings", () => {
     const first = { mcp_vault_bindings: withVaultBinding({}, linear.url, "vlt-a") };
     const next = { mcp_vault_bindings: withVaultBinding(first, linear.url, "vlt-b") };
     expect(boundVaultId(next, linear.url)).toBe("vlt-b");
+  });
+  it("keeps a binding per account, and still reads one saved under the old key", () => {
+    const [a, b] = ["a", "b"].map((x) => `https://mcp.example.com/Path/mcp?account=${x}`) as [string, string];
+    const both = { mcp_vault_bindings: withVaultBinding({ mcp_vault_bindings: withVaultBinding({}, a, "vlt-a") }, b, "vlt-b") };
+    expect([boundVaultId(both, a), boundVaultId(both, b)]).toEqual(["vlt-a", "vlt-b"]);
+    expect(boundVaultId({ mcp_vault_bindings: { "https://mcp.example.com/path/mcp": "vlt-old" } }, a)).toBe("vlt-old");
   });
   it("treats missing or malformed metadata as unbound", () => {
     expect(boundVaultId(undefined, linear.url)).toBeNull();

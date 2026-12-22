@@ -12,7 +12,7 @@ type AccessEvent = {
 };
 
 // Keep the versioned snapshot intact. The only changes visible to this
-// conversation are grants made through its own OAuth cards. A vault for
+// conversation are grants made through its own connect cards. A vault for
 // one URL must never become a fallback for a different URL.
 export function sessionOAuth(agent: AgentConfig, events: AccessEvent[]) {
   const requests = new Map<string, AccessEvent>();
@@ -20,7 +20,9 @@ export function sessionOAuth(agent: AgentConfig, events: AccessEvent[]) {
   for (const event of events) {
     const { request_id, service, mcp_server_url: url } = event;
     if (!request_id || !service || !url) continue;
-    if (event.type === "system.access_request" && event.auth_kind === "mcp_oauth") {
+    // An API key saved for this request counts like a sign-in: both leave one
+    // credential for this URL in the granted vault.
+    if (event.type === "system.access_request" && (event.auth_kind === "mcp_oauth" || event.auth_kind === "mcp_api_key")) {
       requests.set(request_id, event);
       continue;
     }

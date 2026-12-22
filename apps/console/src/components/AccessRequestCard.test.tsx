@@ -38,6 +38,13 @@ const fromUs = (data: unknown) =>
     fireEvent(window, new MessageEvent("message", { origin: window.location.origin, data }));
   });
 
+/** The id the control gave the sign-in window it opened. */
+const flowOf = (href: string) => new URL(href, "https://console.example").searchParams.get("flow");
+const composioFlow = () => {
+  const link = api.mock.calls.filter(([p]) => String(p).endsWith("/composio_accounts/link")).at(-1)!;
+  return flowOf(JSON.parse(link[1].body).callback_url);
+};
+
 const posted = (suffix: string) => api.mock.calls.filter(([p]) => typeof p === "string" && p.endsWith(suffix));
 
 let popup: { closed: boolean; location: { href: string }; close: ReturnType<typeof vi.fn> };
@@ -71,7 +78,7 @@ describe("Composio connect", () => {
       throw new Error("Unexpected request " + path);
     });
     await begin();
-    fromUs({ type: "composio_auth_complete", toolkit: "linear" });
+    fromUs({ type: "composio_auth_complete", toolkit: "linear", flow_id: composioFlow() });
     expect(await screen.findByRole("alert")).toHaveTextContent("No active account was found");
     expect(posted("/events")).toHaveLength(0);
     expect(screen.queryByText("Linear connected.")).not.toBeInTheDocument();
@@ -81,7 +88,9 @@ describe("Composio connect", () => {
 
   it("ignores foreign-origin callbacks, then uses the selected vault and resumes after a verified success", async () => {
     api.mockImplementation(async (path: string) =>
-      path.endsWith("/link") ? { redirect_url: "https://connect.composio.dev/link/test" } : { attached_server: true },
+      path.endsWith("/link")
+        ? { redirect_url: "https://connect.composio.dev/link/test", connected_account_id: "ca_new" }
+        : { attached_server: true },
     );
     await begin();
     expect(popup.location.href).toBe("https://connect.composio.dev/link/test");
@@ -91,12 +100,14 @@ describe("Composio connect", () => {
         new MessageEvent("message", { origin: "https://unrelated.example", data: { type: "composio_auth_complete", toolkit: "linear" } }),
       );
     });
+    // Another sign-in to the same app, started elsewhere in the console.
+    fromUs({ type: "composio_auth_complete", toolkit: "linear", flow_id: "someone-else" });
     expect(posted("/graft")).toHaveLength(0);
-    fromUs({ type: "composio_auth_complete", toolkit: "linear" });
+    fromUs({ type: "composio_auth_complete", toolkit: "linear", flow_id: composioFlow() });
     await screen.findByText("Linear connected.");
     expect(api).toHaveBeenCalledWith(
       "/v1/sessions/session-one/composio/graft",
-      expect.objectContaining({ body: JSON.stringify({ toolkit: "linear", vault_id: "chosen-vault" }) }),
+      expect.objectContaining({ body: JSON.stringify({ toolkit: "linear", vault_id: "chosen-vault", connected_account_id: "ca_new" }) }),
     );
     expect(api).toHaveBeenCalledWith("/v1/sessions/session-one/events", expect.anything());
   });
@@ -127,7 +138,15 @@ describe("MCP sign-in", () => {
     fromUs({ type: "oauth_complete", request_id: "acreq-other", grant_recorded: true });
     expect(screen.queryByText("Linear connected.")).not.toBeInTheDocument();
 
-    fromUs({ type: "oauth_complete", request_id: "acreq-1", grant_recorded: true });
+    // Nor is a login someone saves from a vault page in another tab.
+    fromUs({ type: "oauth_complete", flow_id: "vault-page", request_id: null, session_id: null, grant_recorded: false });
+    fromUs({ type: "oauth_complete", request_id: null, session_id: null, grant_recorded: false });
+    fromUs({ type: "oauth_error", flow_id: "vault-page", message: "Not this one." });
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+    expect(posted("/events")).toHaveLength(0);
+    expect(screen.queryByText("Linear connected.")).not.toBeInTheDocument();
+
+    fromUs({ type: "oauth_complete", flow_id: url.searchParams.get("flow"), request_id: "acreq-1", grant_recorded: true });
     await screen.findByText("Linear connected.");
     // The OAuth callback already told the agent.
     expect(posted("/events")).toHaveLength(0);
@@ -137,9 +156,29 @@ describe("MCP sign-in", () => {
     show({ event: mcpEvent });
     fireEvent.click(screen.getByRole("button", { name: "Connect Linear" }));
     await waitFor(() => expect(popup.location.href).not.toBe(""));
-    fromUs({ type: "oauth_complete", request_id: null });
+    fromUs({ type: "oauth_complete", flow_id: flowOf(popup.location.href), request_id: null });
     await screen.findByText("Linear connected.");
     await waitFor(() => expect(posted("/events")).toHaveLength(1));
+  });
+
+  it("can be tried again after the window is closed, and still accepts the first window's result", async () => {
+    show({ event: mcpEvent });
+    fireEvent.click(screen.getByRole("button", { name: "Connect Linear" }));
+    await waitFor(() => expect(popup.location.href).not.toBe(""));
+    const first = flowOf(popup.location.href);
+    popup.closed = true;
+    const again = await screen.findByRole("button", { name: "Connect Linear" });
+    expect(again).toBeEnabled();
+    expect(screen.getByRole("status")).toHaveTextContent("The sign-in window looks closed.");
+
+    popup = { closed: false, location: { href: "" }, close: vi.fn() };
+    vi.mocked(window.open).mockReturnValue(popup as any);
+    fireEvent.click(again);
+    await waitFor(() => expect(popup.location.href).not.toBe(""));
+    expect(flowOf(popup.location.href)).not.toBe(first);
+    expect(screen.queryByText(/looks closed/)).not.toBeInTheDocument();
+    fromUs({ type: "oauth_complete", flow_id: first, request_id: "acreq-1", grant_recorded: true });
+    await screen.findByText("Linear connected.");
   });
 
   it("says so when the browser blocks the sign-in window", () => {
@@ -154,7 +193,7 @@ describe("MCP sign-in", () => {
     show({ event: mcpEvent });
     fireEvent.click(screen.getByRole("button", { name: "Connect Linear" }));
     await waitFor(() => expect(popup.location.href).not.toBe(""));
-    fromUs({ type: "oauth_error", message: "Token exchange failed." });
+    fromUs({ type: "oauth_error", flow_id: flowOf(popup.location.href), message: "Token exchange failed." });
     expect(screen.getByRole("alert")).toHaveTextContent("Token exchange failed.");
   });
 });
@@ -204,7 +243,7 @@ describe("one-time OAuth app setup", () => {
     show({ event: { ...mcpEvent, service: "slack", mcp_server_url: "https://mcp.slack.com/mcp" } });
     fireEvent.click(screen.getByRole("button", { name: "Connect Slack" }));
     await waitFor(() => expect(popup.location.href).not.toBe(""));
-    fromUs({ type: "oauth_error", code: "oauth_app_required", provider: requirement, message: "Slack needs a one-time app setup" });
+    fromUs({ type: "oauth_error", flow_id: flowOf(popup.location.href), code: "oauth_app_required", provider: requirement, message: "Slack needs a one-time app setup" });
     expect(await screen.findByRole("button", { name: "Save and connect Slack" })).toBeInTheDocument();
     expect(screen.queryByRole("alert")).not.toBeInTheDocument();
   });
@@ -246,7 +285,7 @@ describe("API-key servers", () => {
     expect(api).toHaveBeenCalledWith(
       "/v1/sessions/session-one/access/attach",
       expect.objectContaining({
-        body: JSON.stringify({ service: "retell", vault_id: "vlt-apps", mcp_server_url: "https://mcp.retell.ai/mcp" }),
+        body: JSON.stringify({ service: "retell", vault_id: "vlt-apps", mcp_server_url: "https://mcp.retell.ai/mcp", request_id: "acreq-1" }),
       }),
     );
     expect(posted("/events")).toHaveLength(1);

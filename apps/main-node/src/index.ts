@@ -215,6 +215,7 @@ import {
 import {
   buildNodeOAuthRoutes,
   describeOAuthAppRequirement,
+  probeMcpAuthKind,
   type GrantNotification,
 } from "./lib/node-oauth-routes.js";
 import { matchMcpServerUrl, resolveAccessRoute, unsupportedAccessNote } from "./lib/access-request-route.js";
@@ -1301,7 +1302,13 @@ const sessionRegistry: SessionRegistry = new SessionRegistry({
       },
     };
   },
-  buildHarnessContext: async (input) => {
+  buildHarnessContext: async (turn) => {
+    // Servers connected from this conversation's own cards, as buildTools and
+    // the MCP proxy see them: the SDK harnesses configure MCP from ctx.agent.
+    const input = {
+      ...turn,
+      agent: (await loadSessionOAuth(sql, turn.tenantId, turn.sessionId, turn.agent)).agent,
+    };
     const harness = input.agent.harness ?? process.env.OMA_DEFAULT_HARNESS;
     const creds = harness === "codex-sdk" ? undefined : await resolveNodeModelCredentials(input.agent, input.tenantId);
     const runtime = new NodeHarnessRuntime({
@@ -2047,8 +2054,12 @@ composioGraftRoutes.post("/:id/composio/graft", async (c) => {
   const tenantId = c.var.tenant_id;
   const sessionId = c.req.param("id");
   const body = await c.req
-    .json<{ toolkit?: string; vault_id?: string }>()
-    .catch(() => ({}) as { toolkit?: string; vault_id?: string });
+    .json<{ toolkit?: string; vault_id?: string; connected_account_id?: string }>()
+    .catch(() => ({}) as { toolkit?: string; vault_id?: string; connected_account_id?: string });
+  // The account this grant's sign-in created (from the link response).
+  // Without it the newest active account is taken, which is the OLD one
+  // while the new sign-in is still pending.
+  const accountId = typeof body.connected_account_id === "string" ? body.connected_account_id.trim() : "";
   // Composio slugs are bare alphanumerics ("google-drive" → googledrive).
   const toolkit = (body.toolkit ?? "").trim().toLowerCase().replace(/[-_.\s]+/g, "");
   const vaultId = (body.vault_id ?? "").trim();
@@ -2124,8 +2135,9 @@ composioGraftRoutes.post("/:id/composio/graft", async (c) => {
       return { ok: false, status: 502, error: "Could not list Composio connected accounts — retry in a moment." };
     }
     // Keep the router's other bindings while they are bindable; the
-    // just-granted toolkit takes its NEWEST ACTIVE account (the one this
-    // grant's OAuth produced), not an older one the router held.
+    // just-granted toolkit takes the account this grant's sign-in created
+    // (its NEWEST ACTIVE one when the caller did not name it), not an older
+    // one the router held.
     const carry = activeAuth ? routerCarryOver(activeAuth) : {};
     const keep: Record<string, string | string[]> = { ...(carry.preferredAccounts ?? {}) };
     for (const id of carry.preferredAccountIds ?? []) {
@@ -2134,12 +2146,20 @@ composioGraftRoutes.post("/:id/composio/graft", async (c) => {
       if (slug && !keep[slug]) keep[slug] = id;
     }
     delete keep[toolkit];
+    if (accountId) keep[toolkit] = accountId;
     const connectedAccounts = selectComposioAccountBindings({
       accounts,
       userId: composioUserId,
       enabled: allToolkits,
       preferred: keep,
     });
+    if (accountId && connectedAccounts[toolkit] !== accountId) {
+      return {
+        ok: false,
+        status: 409,
+        error: `The ${toolkit} sign-in is not finished yet. Complete it in the provider's window, then check again.`,
+      };
+    }
     if (!connectedAccounts[toolkit]) {
       return {
         ok: false,
@@ -2222,8 +2242,8 @@ composioGraftRoutes.post("/:id/composio/graft", async (c) => {
 composioGraftRoutes.post("/:id/access/attach", async (c) => {
   const tenantId = c.var.tenant_id;
   const body = await c.req
-    .json<{ service?: string; vault_id?: string; mcp_server_url?: string }>()
-    .catch(() => ({}) as { service?: string; vault_id?: string; mcp_server_url?: string });
+    .json<{ service?: string; vault_id?: string; mcp_server_url?: string; request_id?: string }>()
+    .catch(() => ({}) as { service?: string; vault_id?: string; mcp_server_url?: string; request_id?: string });
   const vaultId = (body.vault_id ?? "").trim();
   const mcpServerUrl = (body.mcp_server_url ?? "").trim();
   const service = (body.service ?? "").trim().toLowerCase();
@@ -2242,6 +2262,21 @@ composioGraftRoutes.post("/:id/access/attach", async (c) => {
   });
   if (!holds) return c.json({ error: "No credential for this server in that vault" }, 404);
   await attachGrantToAgent(agentsService, tenantId, session.agent_id, { vaultId, mcpServerUrl, service });
+  // The agent's new vault reaches its NEXT sessions. Recording the grant on
+  // the request gives this conversation the key too (loadSessionOAuth, which
+  // ignores a grant whose request, service or URL does not match).
+  const requestId = typeof body.request_id === "string" ? body.request_id.trim() : "";
+  if (requestId) {
+    const recorded = await sessionRouter.appendEvent(c.req.param("id"), {
+      type: "system.access_granted",
+      id: generateEventId(),
+      request_id: requestId,
+      service,
+      vault_id: vaultId,
+      mcp_server_url: mcpServerUrl,
+    } as SessionEvent);
+    if (recorded.status >= 400) return c.json({ error: "The grant could not be recorded on this session" }, 502);
+  }
   return c.json({ ok: true });
 });
 
@@ -2557,38 +2592,6 @@ async function postMemoryEnabledCard(
  * Composio link/callback popup flow. Function declaration (hoisted) so the
  * buildTools/buildHarness closures above can reference it.
  */
-
-/**
- * Classify how a direct MCP server authenticates. RFC 9728: OAuth-capable
- * servers advertise protected-resource metadata (or point at it from a
- * WWW-Authenticate challenge). No metadata → the server almost certainly
- * wants a static API key (e.g. Retell's `Authorization: Bearer <key>`), so
- * the connect card should collect a key into the vault instead of opening
- * an OAuth popup that dies in discovery.
- */
-async function probeMcpAuthKind(url: string): Promise<"mcp_oauth" | "mcp_api_key"> {
-  try {
-    const u = new URL(url);
-    const meta = await fetch(`${u.origin}/.well-known/oauth-protected-resource`, {
-      redirect: "follow",
-      signal: AbortSignal.timeout(3500),
-    }).catch(() => null);
-    if (meta?.ok) {
-      const data = await meta.json().catch(() => null);
-      if (data && typeof data === "object") return "mcp_oauth";
-    }
-    const probe = await fetch(url, {
-      method: "GET",
-      signal: AbortSignal.timeout(3500),
-    }).catch(() => null);
-    const www = probe?.headers.get("www-authenticate") ?? "";
-    if (/resource_metadata|oauth/i.test(www)) return "mcp_oauth";
-  } catch {
-    // unreachable host → fall through; the key card still lets the user
-    // store a credential for when the server comes back
-  }
-  return "mcp_api_key";
-}
 
 async function postAccessRequest(
   tenantId: string,
@@ -2982,7 +2985,12 @@ v1.route("/vaults", buildVaultRoutes({
 }));
 v1.route(
   "/oauth",
-  buildNodeOAuthRoutes({ services, env: process.env, onGranted: recordAccessGrant }),
+  buildNodeOAuthRoutes({
+    services,
+    env: process.env,
+    hasMembership: channelMembership,
+    onGranted: recordAccessGrant,
+  }),
 );
 
 type SetupAccessRecord = {
@@ -3105,7 +3113,8 @@ async function postSavedLoginLine(
     .find((cred) => {
       if ((cred as { archived_at?: string | null }).archived_at) return false;
       const url = (cred as unknown as { auth?: { mcp_server_url?: unknown } }).auth?.mcp_server_url;
-      return typeof url === "string" && normalizeMcpUrlForMatch(url) === target;
+      return typeof url === "string" && normalizeMcpUrlForMatch(url) === target &&
+        credentialMatchesMcpServerUrl((cred as { auth: { type?: string; mcp_server_url?: string } }).auth, login.mcpServerUrl);
     });
   const authType = (credential as unknown as { auth?: { type?: string } } | undefined)?.auth?.type;
   await sessionRouter.appendEvent(sessionId, {
@@ -3153,6 +3162,9 @@ async function findCredentialVaultForUrl(
       const auth = (cred as unknown as { auth?: Record<string, unknown> }).auth ?? {};
       const url = auth.mcp_server_url;
       if (typeof url !== "string" || normalizeMcpUrlForMatch(url) !== target) continue;
+      // Another account of the same server (`?project_ref=…`): the proxy would
+      // refuse this login for it.
+      if (!credentialMatchesMcpServerUrl(auth as { type?: string; mcp_server_url?: string }, mcpServerUrl)) continue;
       const token = bearerTokenOf(auth);
       if (!token) {
         // API-key / composio shapes: nothing to probe with a bearer — trust the row.

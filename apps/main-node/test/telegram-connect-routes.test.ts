@@ -4,7 +4,7 @@ import { buildTelegramConnectRoutes } from "../src/lib/telegram-connect-routes.j
 
 // Provider HTTP is stubbed; identity binding and actual bot signatures have separate DB tests.
 vi.mock("@open-managed-agents/http-routes", () => ({
-  buildVaultRoutes: () => new Hono().post("/:id/credentials/composio_accounts/link", c => c.json({ redirect_url: "https://provider.example/consent" })),
+  buildVaultRoutes: () => new Hono().post("/:id/credentials/composio_accounts/link", c => c.json({ redirect_url: "https://provider.example/consent", connected_account_id: "ca_new" })),
 }));
 vi.mock("../src/lib/node-oauth-routes.js", () => ({
   buildNodeOAuthRoutes: () => new Hono().get("/authorize", c => c.redirect("https://mcp.example/consent")),
@@ -13,17 +13,17 @@ function fixture(mcp = false) {
   const values = new Map<string, string>();
   const agent = { id: "agent-a", metadata: { default_vault_ids: ["vault-a"] } };
   const identity = { tenantId: "tenant-a", userId: "user-a", agent, event: { service: "linear", ...(mcp ? { mcp_server_url: "https://mcp.example/mcp" } : {}) } };
-  const graft = vi.fn(async () => true);
+  const graft = vi.fn(async (_body: unknown) => true);
   const appendEvent = vi.fn(async () => ({ status: 202 }));
   const d: any = {
     telegram: { miniAppConnection: vi.fn(async (proof, sid, rid) => proof === "valid" && sid === "session-a" && rid === "request-a" ? identity : null) },
     services: {
       kv: { get: async (k: string) => values.get(k) ?? null, put: async (k: string, v: string) => { values.set(k, v); } },
       vaults: { list: vi.fn(async () => [{ id: "vault-a", name: "Apps" }]), create: vi.fn(async () => ({ id: "vault-new" })) },
-      agents: { update: vi.fn(async () => agent) },
+      agents: { get: vi.fn(async () => agent), update: vi.fn(async () => agent) },
     },
     router: { appendEvent },
-    graftRoutes: new Hono().post("/:id/composio/graft", async c => await graft() ? c.json({ attached_server: true }) : c.json({ error: "No active account" }, 409)),
+    graftRoutes: new Hono().post("/:id/composio/graft", async c => await graft(await c.req.json()) ? c.json({ attached_server: true }) : c.json({ error: "No active account" }, 409)),
     baseUrl: "https://orrery.example",
     composio: { resolveApiKey: vi.fn(async () => "test-composio-key") },
   };
@@ -61,6 +61,8 @@ describe("scoped Telegram connection routes", () => {
     f.graft.mockResolvedValue(false);
     expect((await f.request("complete", { flow_id: flow.flow_id })).status).toBe(409);
     expect(f.appendEvent).not.toHaveBeenCalled();
+    // The account this sign-in creates, not whichever one is already active.
+    expect(f.graft).toHaveBeenCalledWith({ toolkit: "linear", vault_id: "vault-a", connected_account_id: "ca_new" });
     f.graft.mockResolvedValue(true);
     expect((await f.request("complete", { flow_id: flow.flow_id })).status).toBe(200);
     expect((await f.request("complete", { flow_id: flow.flow_id })).status).toBe(200);
@@ -81,7 +83,16 @@ describe("scoped Telegram connection routes", () => {
     expect(f.d.services.agents.update).not.toHaveBeenCalled();
     f.values.set(`telegram_oauth:${flow.flow_id}`, "complete");
     expect((await f.request("complete", { flow_id: flow.flow_id })).status).toBe(200);
-    expect(f.d.services.agents.update).toHaveBeenCalledWith(expect.objectContaining({ tenantId: "tenant-a", agentId: "agent-a" }));
+    // Declared and bound as well, so runs started later use this login too.
+    expect(f.d.services.agents.update).toHaveBeenCalledWith({
+      tenantId: "tenant-a",
+      agentId: "agent-a",
+      input: {
+        metadata: { default_vault_ids: ["vault-a"], mcp_vault_bindings: { "https://mcp.example/mcp": "vault-a" } },
+        mcp_servers: [{ name: "linear", type: "url", url: "https://mcp.example/mcp" }],
+        tools: [{ type: "mcp_toolset", mcp_server_name: "linear" }],
+      },
+    });
     expect(f.appendEvent).toHaveBeenCalledTimes(2);
   });
   it("rejects expired flows, altered scope, unlinked identities and another session's request", async () => {

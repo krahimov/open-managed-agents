@@ -62,6 +62,8 @@ it("stops waiting when this request's sign-in completes, not another's", async (
       fireEvent(window, new MessageEvent("message", { origin: window.location.origin, data }));
     });
   send({ type: "oauth_complete", request_id: "acreq-other" });
+  send({ type: "oauth_complete", flow_id: "vault-page", request_id: null });
+  send({ type: "oauth_error", flow_id: "vault-page", message: "Not this one." });
   expect(screen.getByRole("button", { name: "Waiting for sign-in…" })).toBeDisabled();
   send({ type: "oauth_complete", request_id: "acreq-1" });
   expect(screen.getByRole("button", { name: "Switch account" })).toBeEnabled();
@@ -76,7 +78,7 @@ it("shows the error from the popup and lets the user retry", () => {
       window,
       new MessageEvent("message", {
         origin: window.location.origin,
-        data: { type: "oauth_error", message: "Authorization failed" },
+        data: { type: "oauth_error", request_id: "acreq-1", message: "Authorization failed" },
       }),
     );
   });

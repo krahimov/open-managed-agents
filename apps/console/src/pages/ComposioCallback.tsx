@@ -34,11 +34,13 @@ export function ComposioCallback() {
     params.get("authConfigId") ||
     undefined;
   const error = params.get("error") || undefined;
+  const flowId = params.get("flow") || undefined;
   const keepOpen = params.get("keep_open") === "1";
 
   useEffect(() => {
     const payload = {
       type: "composio_auth_complete",
+      flow_id: flowId,
       toolkit,
       connected_account_id: connectedAccountId,
       auth_config_id: authConfigId,
@@ -58,7 +60,7 @@ export function ComposioCallback() {
     }
     const timer = keepOpen ? 0 : window.setTimeout(() => window.close(), 900);
     return () => window.clearTimeout(timer);
-  }, [authConfigId, connectedAccountId, error, keepOpen, toolkit]);
+  }, [authConfigId, connectedAccountId, error, flowId, keepOpen, toolkit]);
 
   const closeButton = (
     <Button variant="outline" size="lg" className="h-11 w-full" onClick={() => window.close()}>

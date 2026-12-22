@@ -274,6 +274,8 @@ interface OAuthState {
   authorization_server: string;
   redirect_uri: string;
   resource_uri: string;
+  /** The console's own id for this popup, echoed in what the popup posts. */
+  flow_id?: string;
   /** Who started the flow — the callback refuses anyone else (see
    *  packages/http-routes/src/oauth-initiator.ts). */
   initiator?: OAuthInitiator;
@@ -327,6 +329,8 @@ app.get("/authorize", async (c) => {
     userId: c.get("user_id"),
     kv: c.var.services.kv,
     target: startTarget,
+    hasMembership: async (userId, tenantId) =>
+      (await import("../auth-config")).hasMembership(c.env.MAIN_DB, userId, tenantId),
   });
   if (gate.kind === "refuse") return c.json({ error: gate.reason }, 403);
   if (gate.kind === "confirm") return c.html(gate.html, 200, gate.headers);
@@ -335,7 +339,7 @@ app.get("/authorize", async (c) => {
   // KV → D1 migration; this route was missed in that sweep — every
   // OAuth flow returned 404 "Vault not found" because KV was always
   // empty. Read via the service like every other route does.
-  const t = c.get("tenant_id");
+  const t = gate.tenantId;
   const vault = await c.var.services.vaults.get({ tenantId: t, vaultId });
   if (!vault) {
     return c.json({ error: "Vault not found" }, 404);
@@ -536,6 +540,7 @@ app.get("/authorize", async (c) => {
     authorization_server: meta.authServer.issuer,
     redirect_uri: clientRedirectUri || `${baseUrl}/`,
     resource_uri: meta.resource.resource,
+    flow_id: c.req.query("flow")?.slice(0, 64) || undefined,
     initiator: await bindOAuthInitiator(c, {
       state,
       tenantId: t,
@@ -733,6 +738,7 @@ app.get("/callback", async (c) => {
           type: "oauth_complete",
           service: serverName,
           vault_id: oauthState.vault_id,
+          flow_id: oauthState.flow_id ?? null,
           probe_ok: probeResult.ok,
           probe_message: probeResult.message ?? null,
         })};

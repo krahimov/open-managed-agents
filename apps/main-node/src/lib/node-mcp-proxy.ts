@@ -268,7 +268,7 @@ export function credentialMatchesMcpServerUrl(
 }
 
 /** Search params sorted by key then value, so only their order is cosmetic. */
-function canonicalMcpQuery(raw: string): string {
+export function canonicalMcpQuery(raw: string): string {
   try {
     const params = [...new URL(raw).searchParams.entries()];
     const cmp = (a: string, b: string) => (a < b ? -1 : a > b ? 1 : 0);

@@ -43,6 +43,9 @@ interface OAuthState {
   /** Service slug from the access request (card-side name, e.g. "github"),
    *  used for the grant text instead of the host-derived server name. */
   service?: string;
+  /** The console's own id for this popup, echoed in every message the popup
+   *  posts so that only the control that opened it reacts. */
+  flow_id?: string;
   /** Who started the flow — the callback refuses anyone else (see
    *  packages/http-routes/src/oauth-initiator.ts). */
   initiator?: OAuthInitiator;
@@ -108,6 +111,8 @@ export interface NodeOAuthRoutesDeps {
   completionKey?: string;
   services: RouteServices;
   env?: Record<string, string | undefined>;
+  /** Lets a popup start in the workspace the console had selected. */
+  hasMembership?: (userId: string, tenantId: string) => Promise<boolean>;
   /** Called after a credential is persisted for a flow that carried a
    *  session_id: records the grant on the session and wakes the agent.
    *  Failures are swallowed — the credential is already stored. */
@@ -142,6 +147,9 @@ export function buildNodeOAuthRoutes(deps: NodeOAuthRoutesDeps): Hono<NodeOAuthV
     const requestIdParam = c.req.query("request_id")?.trim() || undefined;
     const serviceParam = c.req.query("service")?.trim().toLowerCase() || undefined;
     const newVaultName = c.req.query("new_vault_name")?.trim().slice(0, 120) || undefined;
+    const flowId = c.req.query("flow")?.slice(0, 64) || undefined;
+    const closeHtml = (title: string, body: string, extra: Record<string, unknown> = {}) =>
+      closePage(title, body, { ...extra, flow_id: flowId, request_id: requestIdParam });
 
     if (!mcpServerUrl || (!vaultId && !newVaultName)) {
       return c.json({ error: "mcp_server_url and vault_id are required" }, 400);
@@ -156,6 +164,7 @@ export function buildNodeOAuthRoutes(deps: NodeOAuthRoutesDeps): Hono<NodeOAuthV
       userId: c.get("user_id"),
       kv: deps.services.kv,
       target: startTarget,
+      hasMembership: deps.hasMembership,
     });
     if (gate.kind === "refuse") return c.html(closeHtml("Connection not started", htmlEscape(gate.reason)), 403);
     if (gate.kind === "confirm") return c.html(gate.html, 200, gate.headers);
@@ -170,10 +179,12 @@ export function buildNodeOAuthRoutes(deps: NodeOAuthRoutesDeps): Hono<NodeOAuthV
       return c.json({ error: "mcp_server_url must use https, except localhost during development" }, 400);
     }
 
-    const tenantId = c.get("tenant_id");
+    const tenantId = gate.tenantId;
     if (vaultId) {
       const vault = await deps.services.vaults.get({ tenantId, vaultId });
-      if (!vault) return c.json({ error: "Vault not found" }, 404);
+      if (!vault) {
+        return c.html(closeHtml("Vault not found", "It may have been deleted, or it belongs to another workspace."), 404);
+      }
     }
 
     const baseUrl = getBaseUrl(c.req.url);
@@ -299,6 +310,7 @@ export function buildNodeOAuthRoutes(deps: NodeOAuthRoutesDeps): Hono<NodeOAuthV
       session_id: sessionIdParam,
       request_id: requestIdParam,
       service: serviceParam,
+      flow_id: flowId,
       initiator: await bindOAuthInitiator(c, {
         state,
         tenantId,
@@ -338,6 +350,12 @@ export function buildNodeOAuthRoutes(deps: NodeOAuthRoutesDeps): Hono<NodeOAuthV
     const state = c.req.query("state");
     const error = c.req.query("error");
 
+    const stateKey = `oauth_state:${state}`;
+    const stateData = state ? await deps.services.kv.get(stateKey) : null;
+    const stored = stateData ? (JSON.parse(stateData) as OAuthState) : null;
+    const closeHtml = (title: string, body: string, extra: Record<string, unknown> = {}) =>
+      closePage(title, body, { ...extra, flow_id: stored?.flow_id, request_id: stored?.request_id });
+
     if (error) {
       const desc = c.req.query("error_description") || error;
       return c.html(closeHtml("Authorization failed", htmlEscape(desc)), 400);
@@ -345,14 +363,16 @@ export function buildNodeOAuthRoutes(deps: NodeOAuthRoutesDeps): Hono<NodeOAuthV
     if (!code || !state) {
       return c.json({ error: "code and state are required" }, 400);
     }
-
-    const stateKey = `oauth_state:${state}`;
-    const stateData = await deps.services.kv.get(stateKey);
-    if (!stateData) return c.json({ error: "Invalid or expired OAuth state" }, 400);
+    if (!stored) {
+      return c.html(
+        closeHtml("This sign-in link is no longer valid", "It expired or was already used. Start the connection again."),
+        400,
+      );
+    }
     // Single use: claim the state before any check or token exchange, so a
     // replayed (or raced) callback finds nothing.
     await deps.services.kv.delete(stateKey);
-    const oauthState = JSON.parse(stateData) as OAuthState;
+    const oauthState = stored;
     const bound = await verifyOAuthInitiator(c, {
       state,
       initiator: oauthState.initiator,
@@ -512,6 +532,7 @@ export function buildNodeOAuthRoutes(deps: NodeOAuthRoutesDeps): Hono<NodeOAuthV
             service: grantService,
             server_name: serverName,
             vault_id: targetVaultId,
+            flow_id: oauthState.flow_id ?? null,
             request_id: oauthState.request_id ?? null,
             session_id: oauthState.session_id ?? null,
             // true → the server already appended the grant + nudge; the
@@ -648,17 +669,54 @@ async function sha256Base64url(value: string): Promise<string> {
   return Buffer.from(hash).toString("base64url");
 }
 
+/** Where an MCP server may publish its protected-resource metadata (RFC 9728):
+ *  the document for its path first, then the host-wide one. */
+function protectedResourceMetadataUrls(mcpServerUrl: string): string[] {
+  const url = new URL(mcpServerUrl);
+  const path = url.pathname.replace(/\/+$/, "");
+  return [
+    ...(path ? [`${url.origin}/.well-known/oauth-protected-resource${path}`] : []),
+    `${url.origin}/.well-known/oauth-protected-resource`,
+  ];
+}
+
+/**
+ * Classify how a direct MCP server authenticates. OAuth-capable servers
+ * advertise protected-resource metadata (in the same places the sign-in
+ * itself looks) or point at it from a WWW-Authenticate challenge. No
+ * metadata → the server almost certainly wants a static API key (e.g.
+ * Retell's `Authorization: Bearer <key>`), so the connect card should
+ * collect a key into the vault instead of opening an OAuth popup that dies
+ * in discovery.
+ */
+export async function probeMcpAuthKind(url: string): Promise<"mcp_oauth" | "mcp_api_key"> {
+  try {
+    const advertised = await Promise.all(
+      protectedResourceMetadataUrls(url).map(async (candidate) => {
+        const res = await fetch(candidate, { redirect: "follow", signal: AbortSignal.timeout(3500) }).catch(() => null);
+        const data = res?.ok ? await res.json().catch(() => null) : null;
+        return !!data && typeof data === "object";
+      }),
+    );
+    if (advertised.includes(true)) return "mcp_oauth";
+    const probe = await fetch(url, {
+      method: "GET",
+      signal: AbortSignal.timeout(3500),
+    }).catch(() => null);
+    const www = probe?.headers.get("www-authenticate") ?? "";
+    if (/resource_metadata|oauth/i.test(www)) return "mcp_oauth";
+  } catch {
+    // unreachable host → fall through; the key card still lets the user
+    // store a credential for when the server comes back
+  }
+  return "mcp_api_key";
+}
+
 async function discoverOAuthMeta(mcpServerUrl: string): Promise<{
   resource: ProtectedResourceMeta;
   authServer: AuthServerMeta;
 }> {
-  const url = new URL(mcpServerUrl);
-  const origin = url.origin;
-  const path = url.pathname.replace(/\/+$/, "");
-  const prmCandidates = [
-    ...(path ? [`${origin}/.well-known/oauth-protected-resource${path}`] : []),
-    `${origin}/.well-known/oauth-protected-resource`,
-  ];
+  const prmCandidates = protectedResourceMetadataUrls(mcpServerUrl);
 
   let resource: ProtectedResourceMeta | null = null;
   let lastErr = "";
@@ -990,7 +1048,7 @@ async function probeMcpServer(
  *  connect cards/panels leave their "waiting" state and show the message,
  *  then stays open (readable) with the details — a silent window.close()
  *  buried every OAuth failure. */
-function closeHtml(title: string, body: string, extra: Record<string, unknown> = {}): string {
+function closePage(title: string, body: string, extra: Record<string, unknown> = {}): string {
   // body may carry markup for the page; the postMessage variant is plain text.
   const plain = body.replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").trim();
   const msg = inlineScriptJson({

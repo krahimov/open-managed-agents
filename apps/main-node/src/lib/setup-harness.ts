@@ -23,13 +23,14 @@ import {
   OMA_SETUP_KIND_HARNESS_UPDATED,
 } from "@open-managed-agents/api-types";
 import type { AgentConfig } from "@open-managed-agents/shared";
-import { generateEventId, isComposioMcpUrl, uniqueMcpServerName } from "@open-managed-agents/shared";
+import { generateEventId, isComposioMcpUrl, normalizeMcpServerUrl, uniqueMcpServerName } from "@open-managed-agents/shared";
 import type { SessionEvent } from "@open-managed-agents/shared";
 import {
   agentMemoryMode,
   describeMemoryEnabled,
   type EnableMemoryResult,
 } from "./agent-memory-mode.js";
+import { canonicalMcpQuery } from "./node-mcp-proxy.js";
 
 /** The user-meaningful slice of an AgentConfig (drops internal bookkeeping like
  *  id/version/created_at). Shared by the setup preamble and the broadcast. */
@@ -187,13 +188,21 @@ export interface SetupToolsDeps {
 
 type McpServerLike = { name?: string; type?: string; url?: string };
 
+/** One key per server the MCP proxy tells apart (credentialMatchesMcpServerUrl):
+ *  the query names an account for most providers (`/mcp?project_ref=a`), so it
+ *  counts, in any order; a trailing slash does not. Composio router URLs carry
+ *  no account in their query. */
 function normalizeMcpUrl(raw: string): string {
-  try {
-    const u = new URL(raw);
-    return `${u.origin}${u.pathname.replace(/\/+$/, "")}`.toLowerCase();
-  } catch {
-    return raw.trim().replace(/\/+$/, "").toLowerCase();
-  }
+  const base = normalizeMcpServerUrl(raw);
+  if (!base) return raw.trim().replace(/\/+$/, "");
+  const url = base.replace(/\/+$/, "");
+  const query = isComposioMcpUrl(raw) ? "" : canonicalMcpQuery(raw);
+  return query ? `${url}?${query}` : url;
+}
+
+/** The key bindings were stored under before accounts and path case counted. */
+function legacyBindingKey(raw: string): string {
+  return (normalizeMcpServerUrl(raw) ?? raw.trim()).replace(/\/+$/, "").toLowerCase();
 }
 
 /** The vault an agent uses for one MCP server when several attached vaults
@@ -201,7 +210,10 @@ function normalizeMcpUrl(raw: string): string {
 export function boundVaultId(metadata: unknown, mcpServerUrl: string): string | null {
   const bindings = (metadata as { mcp_vault_bindings?: unknown } | null | undefined)?.mcp_vault_bindings;
   if (!bindings || typeof bindings !== "object") return null;
-  const value = (bindings as Record<string, unknown>)[normalizeMcpUrl(mcpServerUrl)];
+  // An old key may have been written for another account of this server. The
+  // binding only orders candidates; the proxy still checks the account.
+  const byUrl = bindings as Record<string, unknown>;
+  const value = byUrl[normalizeMcpUrl(mcpServerUrl)] ?? byUrl[legacyBindingKey(mcpServerUrl)];
   return typeof value === "string" && value.length > 0 ? value : null;
 }
 
