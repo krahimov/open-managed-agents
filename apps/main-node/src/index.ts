@@ -238,6 +238,7 @@ import { NodeSessionWakeups } from "./lib/node-session-wakeups";
 import { NodeUsageTracker } from "./lib/node-usage-tracker";
 import { buildWorkspaceAccessRoutes } from "./lib/workspace-access-routes";
 import { serverFeaturesBody } from "./lib/server-features";
+import { loadSessionEnvironment } from "./lib/session-environment";
 import {
   resolveClerkConfig,
   ClerkTokenVerifier,
@@ -1909,6 +1910,18 @@ const authMw = buildAuthMw({
   ensureTenantForUser: (s) => ensureTenantSqlite(sql, s.userId, s.name, s.email),
 });
 
+/** Name and email for /v1/me. The user row lives with whichever provider
+ *  signed them in (better-auth may use its own SQLite file). */
+async function loadSignedInUser(userId: string) {
+  if (auth) {
+    const ctx = await auth.$context;
+    const user = await ctx.internalAdapter.findUserById(userId);
+    if (user) return { id: user.id, email: user.email, name: user.name };
+  }
+  const row = await clerkStore?.getByClerkId(userId);
+  return row ? { id: userId, email: row.email ?? "", name: row.name ?? null } : null;
+}
+
 const v1 = new Hono<{
   Variables: { tenant_id: string; user_id?: string };
 }>();
@@ -2934,15 +2947,11 @@ const sessionRoutesApp = buildSessionRoutes({
   // Node sandboxes are selected by SANDBOX_PROVIDER. Environment rows still
   // carry the package/networking config and are snapshotted onto sessions.
   localRuntimeEnvId: "env-local-runtime",
-  loadEnvironment: async ({ tenantId, environmentId }) => {
-    const row = await environmentsService.get({ tenantId, environmentId });
-    if (row) return toEnvironmentConfig(row);
-    return {
-      id: environmentId,
-      runtime: "local",
-      sandbox_template: null,
-    } as unknown as import("@open-managed-agents/shared").EnvironmentConfig;
-  },
+  loadEnvironment: ({ tenantId, environmentId }) =>
+    loadSessionEnvironment(async () => {
+      const row = await environmentsService.get({ tenantId, environmentId });
+      return row ? toEnvironmentConfig(row) : null;
+    }, environmentId),
 });
 v1.route("/sessions", sessionRoutesApp);
 v1.route("/deployments", buildDeploymentRoutes({ services }));
@@ -3350,6 +3359,7 @@ v1.route("/memory_stores", buildMemoryRoutes({ services }));
 v1.route("/me", buildMeRoutes({
   services,
   authDisabled,
+  loadUser: loadSignedInUser,
   loadTenant: async (tenantId) => {
     const r = await sql
       .prepare(`SELECT id, name FROM "tenant" WHERE id = ?`)
@@ -3949,6 +3959,47 @@ v1.route("/workspace", buildWorkspaceAccessRoutes({
   },
 }));
 
+// ── Session ↔ memory_store binding (Node-specific; not in package yet) ──
+v1.post("/sessions/:id/memory_stores", async (c) => {
+  const sid = c.req.param("id");
+  const session = await sql
+    .prepare(`SELECT id FROM sessions WHERE tenant_id = ? AND id = ?`)
+    .bind(c.var.tenant_id, sid)
+    .first();
+  if (!session) return c.json({ error: "Session not found" }, 404);
+  const body = await c.req.json<{ store_id: string; access?: string }>();
+  if (!body.store_id) return c.json({ error: "store_id is required" }, 400);
+  const store = await memoryService.getStore({
+    tenantId: c.var.tenant_id,
+    storeId: body.store_id,
+  });
+  if (!store) return c.json({ error: "Memory store not found" }, 404);
+  const access = body.access === "read_only" ? "read_only" : "read_write";
+  await sql
+    .prepare(
+      `INSERT INTO session_memory_stores (session_id, store_id, access, created_at)
+       VALUES (?, ?, ?, ?)
+       ON CONFLICT(session_id, store_id) DO UPDATE SET access = excluded.access`,
+    )
+    .bind(sid, body.store_id, access, Date.now())
+    .run();
+  return c.json({ session_id: sid, store_id: body.store_id, access }, 201);
+});
+v1.get("/sessions/:id/memory_stores", async (c) => {
+  const session = await sql
+    .prepare(`SELECT id FROM sessions WHERE tenant_id = ? AND id = ?`)
+    .bind(c.var.tenant_id, c.req.param("id"))
+    .first();
+  if (!session) return c.json({ error: "Session not found" }, 404);
+  const r = await sql
+    .prepare(
+      `SELECT store_id, access, created_at FROM session_memory_stores WHERE session_id = ?`,
+    )
+    .bind(c.req.param("id"))
+    .all<{ store_id: string; access: string; created_at: number }>();
+  return c.json({ data: r.results ?? [] });
+});
+
 app.route("/v1", v1);
 app.route("/public/v1", buildPublicGatewayRoutes({ kv, sessionsApp: sessionRoutesApp }));
 
@@ -3958,6 +4009,7 @@ app.route("/public/v1", buildPublicGatewayRoutes({ kv, sessionsApp: sessionRoute
 app.route("/v1/oma/me", buildMeRoutes({
   services,
   authDisabled,
+  loadUser: loadSignedInUser,
   loadTenant: async (tenantId) => {
     const r = await sql
       .prepare(`SELECT id, name FROM "tenant" WHERE id = ?`)
@@ -4080,42 +4132,6 @@ const _capResolver = new OmaVaultResolver({
   },
 });
 void _capResolver;
-
-// ── Session ↔ memory_store binding (Node-specific; not in package yet) ──
-v1.post("/sessions/:id/memory_stores", async (c) => {
-  const sid = c.req.param("id");
-  const session = await sql
-    .prepare(`SELECT id FROM sessions WHERE tenant_id = ? AND id = ?`)
-    .bind(c.var.tenant_id, sid)
-    .first();
-  if (!session) return c.json({ error: "Session not found" }, 404);
-  const body = await c.req.json<{ store_id: string; access?: string }>();
-  if (!body.store_id) return c.json({ error: "store_id is required" }, 400);
-  const store = await memoryService.getStore({
-    tenantId: c.var.tenant_id,
-    storeId: body.store_id,
-  });
-  if (!store) return c.json({ error: "Memory store not found" }, 404);
-  const access = body.access === "read_only" ? "read_only" : "read_write";
-  await sql
-    .prepare(
-      `INSERT INTO session_memory_stores (session_id, store_id, access, created_at)
-       VALUES (?, ?, ?, ?)
-       ON CONFLICT(session_id, store_id) DO UPDATE SET access = excluded.access`,
-    )
-    .bind(sid, body.store_id, access, Date.now())
-    .run();
-  return c.json({ session_id: sid, store_id: body.store_id, access }, 201);
-});
-v1.get("/sessions/:id/memory_stores", async (c) => {
-  const r = await sql
-    .prepare(
-      `SELECT store_id, access, created_at FROM session_memory_stores WHERE session_id = ?`,
-    )
-    .bind(c.req.param("id"))
-    .all<{ store_id: string; access: string; created_at: number }>();
-  return c.json({ data: r.results ?? [] });
-});
 
 // ── Console UI (optional) ──
 const consoleDir = process.env.CONSOLE_DIR;

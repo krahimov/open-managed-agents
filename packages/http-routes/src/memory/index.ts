@@ -5,6 +5,7 @@
 import { Hono } from "hono";
 import type { RouteServicesArg } from "../types";
 import { resolveServices } from "../types";
+import { MemoryStoreNotFoundError } from "@open-managed-agents/memory-store";
 
 interface Vars {
   Variables: { tenant_id: string; user_id?: string };
@@ -140,18 +141,24 @@ export function buildMemoryRoutes(deps: MemoryRoutesDeps) {
       });
       return c.json(row, 201);
     } catch (err) {
+      if (err instanceof MemoryStoreNotFoundError) return c.json({ error: "Memory store not found" }, 404);
       return c.json({ error: (err as Error).message }, 400);
     }
   });
 
   app.get("/:id/memories", async (c) => {
     const services = resolveServices(deps.services, c);
-    const rows = await services.memory.listMemories({
-      tenantId: c.var.tenant_id,
-      storeId: c.req.param("id"),
-      pathPrefix: c.req.query("path_prefix") ?? undefined,
-    });
-    return c.json({ data: rows });
+    try {
+      const rows = await services.memory.listMemories({
+        tenantId: c.var.tenant_id,
+        storeId: c.req.param("id"),
+        pathPrefix: c.req.query("path_prefix") ?? undefined,
+      });
+      return c.json({ data: rows });
+    } catch (err) {
+      if (err instanceof MemoryStoreNotFoundError) return c.json({ error: "Memory store not found" }, 404);
+      throw err;
+    }
   });
 
   app.get("/:id/memories/:mid", async (c) => {
@@ -160,6 +167,9 @@ export function buildMemoryRoutes(deps: MemoryRoutesDeps) {
       tenantId: c.var.tenant_id,
       storeId: c.req.param("id"),
       memoryId: c.req.param("mid"),
+    }).catch((err: unknown) => {
+      if (err instanceof MemoryStoreNotFoundError) return null;
+      throw err;
     });
     if (!row) return c.json({ error: "Memory not found" }, 404);
     return c.json(row);

@@ -42,6 +42,7 @@ import {
 import type { SessionRouter, SessionInitParams } from "@open-managed-agents/session-runtime";
 import type { RouteServices, RouteServicesArg } from "../types";
 import { resolveServices } from "../types";
+import { contentDispositionAttachment } from "../files/upload";
 
 interface Vars {
   Variables: { tenant_id: string; user_id?: string };
@@ -472,8 +473,29 @@ export function buildSessionRoutes(deps: SessionRoutesDeps) {
       }
     }
 
-    const agentRow = await services.agents.get({ tenantId: t, agentId });
-    if (!agentRow) return c.json({ error: "Agent not found" }, 404);
+    const currentAgent = await services.agents.get({ tenantId: t, agentId });
+    if (!currentAgent) return c.json({ error: "Agent not found" }, 404);
+
+    // `agent: {id, version}` pins the session to that version (a published
+    // deployment relies on it). Older versions live in the history table;
+    // the current one is the agent row itself.
+    const requestedVersion =
+      typeof body.agent === "object" ? body.agent?.version ?? undefined : undefined;
+    let agentRow = currentAgent;
+    if (requestedVersion !== undefined) {
+      if (!Number.isSafeInteger(requestedVersion) || requestedVersion < 1) {
+        return c.json({ error: "agent.version must be a positive integer" }, 400);
+      }
+      if (requestedVersion !== currentAgent.version) {
+        const pinned = await services.agents.getVersion({
+          tenantId: t,
+          agentId,
+          version: requestedVersion,
+        });
+        if (!pinned) return c.json({ error: "Agent version not found" }, 404);
+        agentRow = { ...pinned.snapshot, tenant_id: t };
+      }
+    }
 
     const agentIsLocalRuntime = !!agentRow.runtime_binding;
 
@@ -1493,7 +1515,7 @@ export function buildSessionRoutes(deps: SessionRoutesDeps) {
       headers: {
         "Content-Type": obj.contentType,
         "Content-Length": String(obj.size),
-        "Content-Disposition": `attachment; filename="${filename}"`,
+        "Content-Disposition": contentDispositionAttachment(filename),
       },
     });
   });
