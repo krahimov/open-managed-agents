@@ -175,7 +175,8 @@ import {
   buildNodeProvidersForRequest,
 } from "./lib/node-install-bridge.js";
 import { OmaVaultResolver } from "@open-managed-agents/oma-cap-adapter";
-import { NodeSessionRouter } from "./lib/node-session-router.js";
+import { NodeSessionRouter, publishCancelledInputs } from "./lib/node-session-router.js";
+import { readSessionState } from "./lib/session-state.js";
 import { buildEvalSandboxFetcher } from "./lib/eval-sandbox-fetcher.js";
 import {
   buildApprovalHistory,
@@ -1454,6 +1455,8 @@ const sessionWorkQueue = new NodeSessionWorkQueue({
   dialect,
   staleAfterMs: parsePositiveIntEnv(process.env.OMA_TURN_LEASE_MS),
   maxAttempts: parsePositiveIntEnv(process.env.OMA_TURN_MAX_ATTEMPTS),
+  sessionState: (sessionId) => readSessionState(sql, sessionId),
+  onCancelled: (sessionId, rows) => publishCancelledInputs(hub, sessionId, rows),
   run: async (item, ctx) => {
     const entry = await sessionRegistry.getOrCreate(item.sessionId, item.tenantId);
     await entry.sandbox.setTurnActive?.(true);
@@ -1547,6 +1550,7 @@ await sessionWorkQueue.ensureSchema();
 const sessionWakeups = new NodeSessionWakeups({
   sql,
   dialect,
+  sessionState: (sessionId) => readSessionState(sql, sessionId),
   enqueue: async (item) => {
     await sessionWorkQueue.enqueue(item);
     void sessionWorkQueue.wake(item.sessionId);
@@ -2337,7 +2341,14 @@ const sessionRouter = new NodeSessionRouter({
   registry: sessionRegistry,
   newEventLog,
   workQueue: sessionWorkQueue,
+  wakeups: sessionWakeups,
 });
+
+/** For callers with no response to forward: a refused event must not look delivered. */
+async function appendOrThrow(sessionId: string, event: SessionEvent): Promise<void> {
+  const res = await sessionRouter.appendEvent(sessionId, event);
+  if (res.status >= 400) throw new Error(`event refused (${res.status}): ${res.body}`);
+}
 
 const channelMembership = async (userId: string, tenantId: string) =>
   !!await sql.prepare("SELECT 1 AS one FROM membership WHERE user_id=? AND tenant_id=?").bind(userId, tenantId).first();
@@ -3797,7 +3808,7 @@ if (platformRootSecret) {
       // Webhook → session-resume drives the same NodeSessionRouter the
       // public POST /v1/sessions/:id/events route uses, so the harness
       // wakes up via the existing event-driven runtime.
-      await sessionRouter.appendEvent(sessionId, event);
+      await appendOrThrow(sessionId, event);
     },
   });
 }
@@ -4182,7 +4193,7 @@ const ambientDispatcher = new NodeAmbientDispatcher({
   // Same lever the integrations bridge uses: append a user.message via
   // NodeSessionRouter so the harness runs a real turn.
   appendUserEvent: async (sessionId, _tenantId, _agentId, event) => {
-    await sessionRouter.appendEvent(sessionId, event);
+    await appendOrThrow(sessionId, event);
   },
   // Vault credentials → the spawned snapshot's vault servers: the
   // dispatcher applies the sessions route's withVaultMcpServers ("all"

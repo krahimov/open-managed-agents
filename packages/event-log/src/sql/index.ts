@@ -50,6 +50,12 @@ function isUniqueViolation(err: unknown): boolean {
   );
 }
 
+/** Remove a deleted session's events and stream buffers. */
+export async function deleteSessionEvents(sql: SqlClient, sessionId: string): Promise<void> {
+  await sql.prepare(`DELETE FROM session_events WHERE session_id = ?`).bind(sessionId).run();
+  await sql.prepare(`DELETE FROM session_streams WHERE session_id = ?`).bind(sessionId).run();
+}
+
 /**
  * Optional write guard for {@link SqlEventLog}. When set, every INSERT is
  * conditional on `EXISTS (<clause>)` evaluated in the same statement, and

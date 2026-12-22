@@ -48,6 +48,7 @@ import type { AppendGuard } from "@open-managed-agents/event-log/sql";
 import type { TurnAbortReason, TurnInputEvent } from "@open-managed-agents/session-runtime";
 import { isTurnLeaseLost } from "@open-managed-agents/session-runtime";
 import { getLogger } from "@open-managed-agents/observability";
+import type { SessionState } from "./session-state.js";
 
 const log = getLogger("node-session-work-queue");
 
@@ -100,6 +101,11 @@ export interface NodeSessionWorkQueueDeps {
    *  interrupted owner died before finishing. Emit session.error /
    *  reconcile the session row here. */
   onAbandoned?(item: NodeSessionWorkItem, reason: "dead" | "cancelled"): Promise<void> | void;
+  /** Checked before an item starts: a deleted session's rows are dropped,
+   *  an archived one starts no new input. Unset: every session is active. */
+  sessionState?(sessionId: string): Promise<SessionState>;
+  /** Queued inputs were cancelled because their session was archived. */
+  onCancelled?(sessionId: string, rows: PendingWorkRow[]): void;
 }
 
 const ITEM_COLUMNS =
@@ -379,6 +385,44 @@ export class NodeSessionWorkQueue {
     };
   }
 
+  /**
+   * The session was archived: cancel inputs that never started. A turn that
+   * is running, or waits to resume after a crash, still finishes.
+   */
+  async cancelQueued(sessionId: string): Promise<void> {
+    const now = Date.now();
+    const res = await this.deps.sql
+      .prepare(
+        `UPDATE session_work_items
+            SET status='cancelled', updated_at=?, processed_at=?
+          WHERE session_id = ? AND status='pending' AND attempts = 0
+          RETURNING event_id, event_json, pending_seq, created_at, status`,
+      )
+      .bind(now, now, sessionId)
+      .all<{
+        event_id: string;
+        event_json: string;
+        pending_seq: number | null;
+        created_at: number;
+        status: string;
+      }>();
+    const rows = (res.results ?? []).map((r) => toPendingRow({ ...r, updated_at: now }));
+    if (rows.length > 0) this.deps.onCancelled?.(sessionId, rows);
+  }
+
+  /**
+   * The session was deleted: stop its turn and drop its rows. The turn's
+   * event writes and heartbeat depend on its row, so an owner on another
+   * replica stops at its next one of either.
+   */
+  async discardSession(sessionId: string): Promise<void> {
+    await this.deps.sql
+      .prepare(`DELETE FROM session_work_items WHERE session_id = ?`)
+      .bind(sessionId)
+      .run();
+    this.running.get(sessionId)?.abort({ kind: "destroyed" } satisfies TurnAbortReason);
+  }
+
   /** Rows not yet started (AMA GET /pending), oldest first. */
   async listPending(
     sessionId: string,
@@ -567,6 +611,9 @@ export class NodeSessionWorkQueue {
       "session work item abandoned",
     );
     try {
+      if ((await this.deps.sessionState?.(item.sessionId)) === "deleted") {
+        return await this.discardSession(item.sessionId);
+      }
       await this.deps.onAbandoned?.(item, reason);
     } catch (err) {
       log.warn({ err, op: "node_session_work_queue.on_abandoned_failed", work_id: item.id }, "onAbandoned failed");
@@ -595,6 +642,17 @@ export class NodeSessionWorkQueue {
         .bind(sessionId)
         .first<WorkItemRow>();
       if (!head || head.status !== "pending") return null;
+
+      // Input can be queued while its session is being deleted or archived.
+      const state = (await this.deps.sessionState?.(sessionId)) ?? "active";
+      if (state === "deleted") {
+        await this.discardSession(sessionId);
+        return null;
+      }
+      if (state === "archived" && Number(head.attempts ?? 0) === 0) {
+        await this.cancelQueued(sessionId);
+        continue;
+      }
 
       const now = Date.now();
       if (Number(head.attempts ?? 0) >= this.maxAttempts) {
@@ -766,7 +824,7 @@ function isUniqueViolation(err: unknown): boolean {
 function isLeaseAbort(signal: AbortSignal): boolean {
   if (!signal.aborted) return false;
   const kind = (signal.reason as { kind?: string } | undefined)?.kind;
-  return kind === "lease_lost" || kind === "shutdown";
+  return kind === "lease_lost" || kind === "shutdown" || kind === "destroyed";
 }
 
 function eventIdentity(event: SessionEvent | TurnInputEvent): string {

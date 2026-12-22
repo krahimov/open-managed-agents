@@ -819,11 +819,15 @@ export function buildSessionRoutes(deps: SessionRoutesDeps) {
 
   app.post("/:id/archive", async (c) => {
     const services = resolveServices(deps.services, c);
+    const router = resolveRouter(deps.router, c);
     try {
       const sess = await services.sessions.archive({
         tenantId: c.var.tenant_id,
         sessionId: c.req.param("id"),
       });
+      await router
+        .archived?.(sess.id)
+        .catch((err) => console.warn("[sessions] stopping archived session failed:", err));
       return c.json(toApiSession(sess as never));
     } catch (err) {
       return mapSessionError(c, err);
@@ -876,6 +880,7 @@ export function buildSessionRoutes(deps: SessionRoutesDeps) {
     } catch (err) {
       return mapSessionError(c, err);
     }
+    await router.purge?.(id).catch((err) => console.warn("[sessions] purge failed:", err));
 
     if (deps.lifecycle?.cascadeDeleteFiles) {
       await deps.lifecycle
@@ -895,7 +900,7 @@ export function buildSessionRoutes(deps: SessionRoutesDeps) {
     const sess = await services.sessions.get({ tenantId: t, sessionId: id });
     if (!sess) return c.json({ error: "Session not found" }, 404);
     if ((sess as unknown as { archived_at?: string | null }).archived_at) {
-      return c.json({ error: "Session is archived and cannot receive new events" }, 409);
+      return c.json({ error: new SessionArchivedError().message }, 409);
     }
     const body = await c.req.json<{ events: SessionEvent[] }>();
     if (!Array.isArray(body.events) || body.events.length === 0) {
@@ -950,6 +955,7 @@ export function buildSessionRoutes(deps: SessionRoutesDeps) {
     const t = c.var.tenant_id;
     const sess = await services.sessions.get({ tenantId: t, sessionId: id });
     if (!sess) return c.json({ error: "Session not found" }, 404);
+    if (sess.archived_at) return c.json({ error: new SessionArchivedError().message }, 409);
     const body = await c.req
       .json<{ content: string | ContentBlock[] }>()
       .catch(() => ({ content: "" as string | ContentBlock[] }));

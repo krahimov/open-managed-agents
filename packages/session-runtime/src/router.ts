@@ -119,6 +119,13 @@ export interface SessionRouter {
    *  sandbox.destroy + clear registry entry. */
   destroy(sessionId: string): Promise<void>;
 
+  /** The session was just archived: start no more turns for it. */
+  archived?(sessionId: string): Promise<void>;
+
+  /** Called once the session row is gone: remove what the runtime stored
+   *  for it (events, streams, queued work, wakeups). */
+  purge?(sessionId: string): Promise<void>;
+
   /** Refresh live session resources after POST/PUT /resources. Runtime
    *  implementations may no-op when the sandbox is not realized. */
   refreshResources?(sessionId: string): Promise<void>;

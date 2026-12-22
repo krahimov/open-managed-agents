@@ -51,7 +51,7 @@ async function sqliteDb() {
   await ensureEventLogSchema(sql, "sqlite");
   await sql.exec(`CREATE TABLE sessions (
     id TEXT PRIMARY KEY, tenant_id TEXT, agent_id TEXT, status TEXT,
-    turn_id TEXT, turn_started_at INTEGER, updated_at INTEGER, terminated_at INTEGER)`);
+    turn_id TEXT, turn_started_at INTEGER, updated_at INTEGER, terminated_at INTEGER, archived_at INTEGER)`);
   await sql.prepare(`INSERT INTO sessions (id, tenant_id, agent_id, status) VALUES (?, 't', 'ag', 'idle')`).bind(SID).run();
   return sql;
 }

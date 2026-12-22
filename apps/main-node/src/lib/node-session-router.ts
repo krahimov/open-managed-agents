@@ -5,7 +5,7 @@
 // route handlers across runtimes.
 
 import type { SqlClient } from "@open-managed-agents/sql-client";
-import { SqlEventLog } from "@open-managed-agents/event-log/sql";
+import { SqlEventLog, deleteSessionEvents } from "@open-managed-agents/event-log/sql";
 import type {
   SessionEvent,
   StoredEvent,
@@ -19,6 +19,7 @@ import {
   type EnvironmentConfig,
 } from "@open-managed-agents/shared";
 import { isSpecEvent } from "@open-managed-agents/api-types";
+import { SessionArchivedError } from "@open-managed-agents/sessions-store";
 import { getLogger } from "@open-managed-agents/observability";
 
 const moduleLog = getLogger("node-session-router");
@@ -36,7 +37,8 @@ import type {
 } from "@open-managed-agents/session-runtime";
 import type { SessionRegistry } from "../registry.js";
 import type { EventStreamHub } from "./event-stream-hub.js";
-import type { NodeSessionWorkQueue } from "./node-session-work-queue.js";
+import type { NodeSessionWorkQueue, PendingWorkRow } from "./node-session-work-queue.js";
+import type { NodeSessionWakeups } from "./node-session-wakeups.js";
 
 interface NodeSessionRouterDeps {
   sql: SqlClient;
@@ -44,6 +46,20 @@ interface NodeSessionRouterDeps {
   registry: SessionRegistry;
   newEventLog: (sessionId: string) => SqlEventLog;
   workQueue?: NodeSessionWorkQueue;
+  wakeups?: Pick<NodeSessionWakeups, "cancelAll" | "deleteAll">;
+}
+
+/** Tell live clients that queued inputs will never run. */
+export function publishCancelledInputs(hub: EventStreamHub, sessionId: string, rows: PendingWorkRow[]): void {
+  for (const row of rows) {
+    hub.publish(sessionId, {
+      type: "system.user_message_cancelled",
+      event_id: row.event_id,
+      pending_seq: row.pending_seq,
+      session_thread_id: row.session_thread_id,
+      cancelled_at: row.cancelled_at ?? Date.now(),
+    } as unknown as SessionEvent);
+  }
 }
 
 /** Events that queue a turn instead of landing in the log on arrival. */
@@ -73,11 +89,25 @@ export class NodeSessionRouter implements SessionRouter {
   }
 
   async destroy(sessionId: string): Promise<void> {
+    // First, so nothing uses the sandbox while it goes away.
+    await this.deps.workQueue?.discardSession(sessionId);
     // Best-effort sandbox teardown via registry. On Node this is a no-op
     // when the entry isn't realized yet.
     await this.deps.registry.destroy(sessionId);
     // Hub disposal — drop SSE writers.
     this.deps.hub.closeSession?.(sessionId);
+  }
+
+  async archived(sessionId: string): Promise<void> {
+    await this.deps.wakeups?.cancelAll(sessionId);
+    await this.deps.workQueue?.cancelQueued(sessionId);
+  }
+
+  async purge(sessionId: string): Promise<void> {
+    // Again: input may have been accepted between destroy and the row delete.
+    await this.deps.workQueue?.discardSession(sessionId);
+    await this.deps.wakeups?.deleteAll(sessionId);
+    await deleteSessionEvents(this.deps.sql, sessionId);
   }
 
   async refreshResources(sessionId: string): Promise<void> {
@@ -128,10 +158,14 @@ export class NodeSessionRouter implements SessionRouter {
     // Look up the agent_id off the sessions row; SessionRegistry expects
     // (sid, tenantId, agentId, event).
     const row = await this.deps.sql
-      .prepare(`SELECT tenant_id, agent_id FROM sessions WHERE id = ?`)
+      .prepare(`SELECT tenant_id, agent_id, archived_at FROM sessions WHERE id = ?`)
       .bind(sessionId)
-      .first<{ tenant_id: string; agent_id: string | null }>();
-    if (!row?.agent_id) {
+      .first<{ tenant_id: string; agent_id: string | null; archived_at: number | string | null }>();
+    if (!row) return { status: 404, body: JSON.stringify({ error: "Session not found" }) };
+    if (row.archived_at != null) {
+      return { status: 409, body: JSON.stringify({ error: new SessionArchivedError().message }) };
+    }
+    if (!row.agent_id) {
       // Nothing will ever run a turn for this session; keep the record.
       await this.appendAndPublish(sessionId, input);
       return { status: 202, body: JSON.stringify({ accepted: true }) };
@@ -192,15 +226,7 @@ export class NodeSessionRouter implements SessionRouter {
       ? await this.deps.workQueue.requestCancel(sessionId)
       : { cancelled: [], runningCount: 0 };
     const hadLocalTurn = await this.deps.registry.interrupt(sessionId);
-    for (const row of cancelled) {
-      this.deps.hub.publish(sessionId, {
-        type: "system.user_message_cancelled",
-        event_id: row.event_id,
-        pending_seq: row.pending_seq,
-        session_thread_id: row.session_thread_id,
-        cancelled_at: row.cancelled_at ?? Date.now(),
-      } as unknown as SessionEvent);
-    }
+    publishCancelledInputs(this.deps.hub, sessionId, cancelled);
     if (!hadLocalTurn && runningCount === 0 && cancelled.length > 0) {
       await this.appendAndPublish(sessionId, {
         type: "session.status_idle",

@@ -616,6 +616,8 @@ export class SessionRegistry {
     // retried build after a failed one).
     this.mountedFiles.delete(sessionId);
     const sessionRuntime = await this.loadSessionRuntimeContext(sessionId, tenantId);
+    // Deleted meanwhile: a sandbox made now would never be cleaned up.
+    if (!sessionRuntime.exists) throw new Error(`session ${sessionId} not found`);
     const environment = sessionRuntime.environmentSnapshot;
     // Config interviews use platform setup tools only. Never reserve a machine,
     // mount credentials/resources, or offer host file execution for setup.
@@ -817,6 +819,7 @@ export class SessionRegistry {
     sessionId: string,
     tenantId: string,
   ): Promise<{
+    exists: boolean;
     environmentId: string | null;
     environmentSnapshot: EnvironmentConfig | null;
     agentSnapshot: AgentConfig | null;
@@ -837,6 +840,7 @@ export class SessionRegistry {
       }>();
     const metadata = typeof row?.metadata === "string" ? JSON.parse(row.metadata) : row?.metadata;
     return {
+      exists: !!row,
       isSetup: metadata?.oma_setup === true,
       environmentId: row?.environment_id ?? null,
       environmentSnapshot: parseEnvironmentSnapshot(row?.environment_snapshot),
