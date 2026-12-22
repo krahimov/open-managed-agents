@@ -56,6 +56,7 @@ export interface PgQueueOptions {
 
 interface PgRow {
   id: string;
+  /** JSON text on rows written through postgres.js, see decodePayload. */
   payload: unknown;
   attempts: number;
   enqueued_at_ms: number;
@@ -109,20 +110,36 @@ export function createPgQueue<T>(opts: PgQueueOptions): Queue<T> {
       for (const m of messages) await insertOne(opts.sql, opts.name, m, eOpts);
     },
     subscribe(handler) {
-      let stopped = false;
-      void (async function loop() {
-        while (!stopped) {
-          const claimed = await claimBatch<T>(opts.sql, opts.name, workerId, batchSize, visibilityTimeoutMs);
-          if (claimed.length === 0) {
-            await sleep(pollIntervalMs);
-            continue;
+      return pollLoop({
+        label: `[pg-queue:${opts.name}]`,
+        pollIntervalMs,
+        log,
+        claim: () => claimBatch(opts.sql, opts.name, workerId, batchSize, visibilityTimeoutMs),
+        handle: async (claimed) => {
+          // The batch is claimed at once but handled one by one, so keep the
+          // whole remainder leased: expired claims go to other replicas.
+          const open = new Set(claimed.map((row) => row.id));
+          const renew = setInterval(() => {
+            renewClaims(opts.sql, workerId, [...open], visibilityTimeoutMs).catch((e) =>
+              log.warn(`[pg-queue:${opts.name}] claim renewal failed`, e),
+            );
+          }, visibilityTimeoutMs / 3);
+          try {
+            for (const row of claimed) {
+              try {
+                await runOne(opts.sql, opts.name, workerId, row, handler, maxRetries, log);
+              } catch (e) {
+                // Could not record the outcome. The claim expires and the
+                // message is delivered again.
+                log.warn(`[pg-queue:${opts.name}] bookkeeping failed for id=${row.id}`, e);
+              }
+              open.delete(row.id);
+            }
+          } finally {
+            clearInterval(renew);
           }
-          for (const row of claimed) {
-            await runOne(opts.sql, opts.name, row, handler, maxRetries, log);
-          }
-        }
-      })();
-      return () => { stopped = true; };
+        },
+      });
     },
     async getStats(): Promise<QueueStats> {
       const r = await opts.sql
@@ -151,18 +168,16 @@ export function createPgDlq<T>(opts: PgQueueOptions): DeadLetterQueue<T> {
 
   return {
     subscribe(handler) {
-      let stopped = false;
-      void (async function loop() {
-        while (!stopped) {
-          const claimed = await claimDlqBatch<T>(opts.sql, opts.name, workerId, batchSize, visibilityTimeoutMs);
-          if (claimed.length === 0) {
-            await sleep(pollIntervalMs);
-            continue;
-          }
+      return pollLoop({
+        label: `[pg-dlq:${opts.name}]`,
+        pollIntervalMs,
+        log,
+        claim: () => claimDlqBatch(opts.sql, opts.name, workerId, batchSize, visibilityTimeoutMs),
+        handle: async (claimed) => {
           for (const row of claimed) {
             const msg: QueueMessage<T> = {
               id: row.id,
-              body: row.payload as T,
+              body: decodePayload<T>(row.payload),
               attempts: row.attempts,
               enqueuedAt: row.enqueued_at_ms,
             };
@@ -181,9 +196,8 @@ export function createPgDlq<T>(opts: PgQueueOptions): DeadLetterQueue<T> {
                 .run();
             }
           }
-        }
-      })();
-      return () => { stopped = true; };
+        },
+      });
     },
     async replay(ids) {
       if (ids.length === 0) return 0;
@@ -206,6 +220,60 @@ export function createPgDlq<T>(opts: PgQueueOptions): DeadLetterQueue<T> {
 
 // ---------- internals ----------
 
+/**
+ * Claim and handle batches until stopped. A failed poll (database restart,
+ * dropped connection) is logged and retried: letting it escape ends the
+ * subscription for good and surfaces as an unhandled rejection.
+ * The returned stop function resolves once the loop has finished.
+ */
+function pollLoop(o: {
+  label: string;
+  pollIntervalMs: number;
+  log: { warn: (m: string, err?: unknown) => void };
+  claim: () => Promise<PgRow[]>;
+  handle: (claimed: PgRow[]) => Promise<void>;
+}): () => Promise<void> {
+  let stopped = false;
+  let wake = () => {};
+  const pause = (ms: number) =>
+    new Promise<void>((resolve) => {
+      const timer = setTimeout(resolve, ms);
+      wake = () => {
+        clearTimeout(timer);
+        resolve();
+      };
+    });
+  const loop = (async () => {
+    let failures = 0;
+    while (!stopped) {
+      try {
+        const claimed = await o.claim();
+        failures = 0;
+        if (claimed.length > 0) {
+          await o.handle(claimed);
+          continue;
+        }
+      } catch (e) {
+        failures++;
+        o.log.warn(`${o.label} poll failed, retrying`, e);
+      }
+      if (stopped) break;
+      await pause(Math.min(o.pollIntervalMs * 2 ** Math.min(failures, 5), Math.max(o.pollIntervalMs, 30_000)));
+    }
+  })();
+  return () => {
+    stopped = true;
+    wake();
+    return loop;
+  };
+}
+
+/** postgres.js JSON-encodes the parameter of the `?::jsonb` cast again, so
+ *  the column holds a JSON string whose text is the message. */
+function decodePayload<T>(payload: unknown): T {
+  return (typeof payload === "string" ? JSON.parse(payload) : payload) as T;
+}
+
 async function insertOne<T>(
   sql: SqlClient,
   name: string,
@@ -225,7 +293,7 @@ async function insertOne<T>(
     .run();
 }
 
-async function claimBatch<T>(
+async function claimBatch(
   sql: SqlClient,
   name: string,
   workerId: string,
@@ -235,15 +303,16 @@ async function claimBatch<T>(
   // SKIP LOCKED guarantees two replicas never select the same row; the
   // UPDATE inside the same logical step (CTE) flips status to "processing"
   // and stamps the lease, so a subsequent poll on a third replica also
-  // skips it.
-  const lockedUntil = Date.now() + visibilityTimeoutMs;
+  // skips it. A row still "processing" past its lease belongs to a worker
+  // that died, so it is claimable again.
+  const now = Date.now();
   const r = await sql
     .prepare(
       `WITH claimed AS (
          SELECT id FROM queue_messages
           WHERE queue_name = ?
-            AND status = 'pending'
-            AND next_visible_at <= ?
+            AND ((status = 'pending' AND next_visible_at <= ?)
+              OR (status = 'processing' AND locked_until <= ?))
           ORDER BY next_visible_at ASC
           LIMIT ?
           FOR UPDATE SKIP LOCKED
@@ -257,12 +326,28 @@ async function claimBatch<T>(
         WHERE q.id = claimed.id
        RETURNING q.id, q.payload, q.attempts, q.enqueued_at AS enqueued_at_ms`,
     )
-    .bind(name, Date.now(), batchSize, workerId, lockedUntil)
+    .bind(name, now, now, batchSize, workerId, now + visibilityTimeoutMs)
     .all<PgRow>();
   return r.results ?? [];
 }
 
-async function claimDlqBatch<T>(
+async function renewClaims(
+  sql: SqlClient,
+  workerId: string,
+  ids: string[],
+  visibilityTimeoutMs: number,
+): Promise<void> {
+  if (ids.length === 0) return;
+  await sql
+    .prepare(
+      `UPDATE queue_messages SET locked_until = ?
+        WHERE status = 'processing' AND locked_by = ? AND id IN (${ids.map(() => "?").join(",")})`,
+    )
+    .bind(Date.now() + visibilityTimeoutMs, workerId, ...ids)
+    .run();
+}
+
+async function claimDlqBatch(
   sql: SqlClient,
   name: string,
   workerId: string,
@@ -296,53 +381,62 @@ async function claimDlqBatch<T>(
 async function runOne<T>(
   sql: SqlClient,
   name: string,
+  workerId: string,
   row: PgRow,
   handler: QueueHandler<T>,
   maxRetries: number,
   log: { warn: (m: string, err?: unknown) => void },
 ): Promise<void> {
-  const msg: QueueMessage<T> = {
-    id: row.id,
-    body: row.payload as T,
-    attempts: row.attempts,
-    enqueuedAt: row.enqueued_at_ms,
-  };
-  try {
-    await handler(msg);
-    // Success — drop the row so SELECTs stay cheap.
-    await sql.prepare(`DELETE FROM queue_messages WHERE id = ?`).bind(row.id).run();
-  } catch (err) {
-    const reason = err instanceof Error ? err.message : String(err);
-    if (row.attempts >= maxRetries) {
-      // Exhaust → DLQ. Keep the row, flip status, clear the lease so
-      // the DLQ subscriber can claim it.
-      await sql
-        .prepare(
-          `UPDATE queue_messages
-              SET status = 'dlq', locked_by = NULL, locked_until = NULL,
-                  dlq_reason = ?
-            WHERE id = ?`,
-        )
-        .bind(reason.slice(0, 1000), row.id)
-        .run();
-      log.warn(`[pg-queue:${name}] message ${row.id} DLQed after ${row.attempts} attempts: ${reason}`);
-    } else {
-      // Retry: bounce back to pending with a small backoff to avoid
-      // tight-loop on a poison message.
-      const backoffMs = 1000 * row.attempts;
-      await sql
-        .prepare(
-          `UPDATE queue_messages
-              SET status = 'pending', locked_by = NULL, locked_until = NULL,
-                  next_visible_at = ?
-            WHERE id = ?`,
-        )
-        .bind(Date.now() + backoffMs, row.id)
-        .run();
+  // Every outcome is written only while this claim is still ours. After an
+  // expiry another worker owns the row, under a higher attempt number.
+  const owned = `id = ? AND status = 'processing' AND locked_by = ? AND attempts = ?`;
+  const claim = [row.id, workerId, row.attempts];
+  let failure: unknown;
+  if (row.attempts > maxRetries) {
+    // Only an expired claim gets here: the last allowed attempt never
+    // reported back, probably because the message takes the process down.
+    failure = new Error("claim expired on the last attempt");
+  } else {
+    try {
+      await handler({
+        id: row.id,
+        body: decodePayload<T>(row.payload),
+        attempts: row.attempts,
+        enqueuedAt: row.enqueued_at_ms,
+      });
+      // Success — drop the row so SELECTs stay cheap.
+      await sql.prepare(`DELETE FROM queue_messages WHERE ${owned}`).bind(...claim).run();
+      return;
+    } catch (err) {
+      failure = err;
     }
   }
-}
-
-function sleep(ms: number): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, ms));
+  const reason = failure instanceof Error ? failure.message : String(failure);
+  if (row.attempts >= maxRetries) {
+    // Exhaust → DLQ. Keep the row, flip status, clear the lease so
+    // the DLQ subscriber can claim it.
+    await sql
+      .prepare(
+        `UPDATE queue_messages
+            SET status = 'dlq', locked_by = NULL, locked_until = NULL,
+                dlq_reason = ?
+          WHERE ${owned}`,
+      )
+      .bind(reason.slice(0, 1000), ...claim)
+      .run();
+    log.warn(`[pg-queue:${name}] message ${row.id} DLQed after ${row.attempts} attempts: ${reason}`);
+  } else {
+    // Retry: bounce back to pending with a small backoff to avoid
+    // tight-loop on a poison message.
+    const backoffMs = 1000 * row.attempts;
+    await sql
+      .prepare(
+        `UPDATE queue_messages
+            SET status = 'pending', locked_by = NULL, locked_until = NULL,
+                next_visible_at = ?
+          WHERE ${owned}`,
+      )
+      .bind(Date.now() + backoffMs, ...claim)
+      .run();
+  }
 }
