@@ -89,7 +89,7 @@ import {
 import { toFileRecord } from "@open-managed-agents/files-store";
 import { SqlEventLog } from "@open-managed-agents/event-log/sql";
 import { sessionErrorAlreadyEmitted } from "@open-managed-agents/session-runtime";
-import type { AgentConfig, CredentialConfig, EnvironmentConfig, SessionEvent, Trajectory } from "@open-managed-agents/shared";
+import type { AgentConfig, CredentialAuth, CredentialConfig, EnvironmentConfig, SessionEvent, Trajectory } from "@open-managed-agents/shared";
 import { generateEventId, extractTextFromContent, extractTraceFacts, composioPlatformKeyEnvFor, isComposioMcpUrl, normalizeMcpServerUrl, vaultMcpServersMayAdd, withVaultMcpServers } from "@open-managed-agents/shared";
 import type { TraceFacts, VaultMcpCredentialGroups } from "@open-managed-agents/shared";
 import { DefaultHarness } from "@open-managed-agents/agent/harness/default-loop";
@@ -223,9 +223,11 @@ import {
   orderMatchingCredentials,
   pickComposioCandidate,
   forwardNodeMcpRequestWithRefresh,
+  nodeMcpProxyRefresh,
   verifyMcpCredential,
   type NodeMcpProxyRefresh,
 } from "./lib/node-mcp-proxy.js";
+import { bearerTokenOf } from "@open-managed-agents/vault-forward";
 import { NodeSessionWorkQueue } from "./lib/node-session-work-queue.js";
 import { createNodeOutcomeRunner } from "./lib/node-outcome.js";
 import { existsSync, mkdirSync, readFileSync } from "node:fs";
@@ -3151,40 +3153,18 @@ async function findCredentialVaultForUrl(
       const auth = (cred as unknown as { auth?: Record<string, unknown> }).auth ?? {};
       const url = auth.mcp_server_url;
       if (typeof url !== "string" || normalizeMcpUrlForMatch(url) !== target) continue;
-      const token = [auth.bearer_token, auth.token, auth.access_token].find(
-        (t): t is string => typeof t === "string" && t.length > 0,
-      );
+      const token = bearerTokenOf(auth);
       if (!token) {
         // API-key / composio shapes: nothing to probe with a bearer — trust the row.
         return group.vault_id;
       }
       const credentialId = (cred as { id: string }).id;
       const vaultId = group.vault_id;
-      const refresh: NodeMcpProxyRefresh | undefined =
-        auth.type === "mcp_oauth" &&
-        typeof auth.refresh_token === "string" &&
-        typeof auth.token_endpoint === "string"
-          ? {
-              refreshToken: auth.refresh_token,
-              tokenEndpoint: auth.token_endpoint,
-              clientId: typeof auth.client_id === "string" ? auth.client_id : undefined,
-              clientSecret: typeof auth.client_secret === "string" ? auth.client_secret : undefined,
-              persist: async (t) => {
-                await credentialService.refreshAuth({
-                  tenantId,
-                  vaultId,
-                  credentialId,
-                  auth: {
-                    access_token: t.access_token,
-                    refresh_token: t.refresh_token,
-                    expires_at: t.expires_in
-                      ? new Date(Date.now() + t.expires_in * 1000).toISOString()
-                      : undefined,
-                  },
-                });
-              },
-            }
-          : undefined;
+      const refresh = nodeMcpProxyRefresh(
+        credentialService,
+        { tenantId, vaultId, credentialId },
+        auth as unknown as CredentialAuth,
+      );
       const check = await verifyMcpCredential({ url: mcpServerUrl, token, refresh });
       logger.info(
         { op: "setup.credential_check", mcp_server_url: mcpServerUrl, credential_id: credentialId, result: check },
@@ -4452,33 +4432,14 @@ async function resolveNodeMcpProxyTarget(
       continue;
     }
 
-    const token = auth.bearer_token ?? auth.token ?? auth.access_token;
+    const token = bearerTokenOf(auth);
     if (!token) continue;
     const credentialId = (credential as { id: string }).id;
-    const refresh: NodeMcpProxyRefresh | undefined =
-      auth.type === "mcp_oauth" && auth.refresh_token && auth.token_endpoint
-        ? {
-            refreshToken: auth.refresh_token,
-            tokenEndpoint: auth.token_endpoint,
-            clientId: auth.client_id,
-            clientSecret: auth.client_secret,
-            expiresAtMs: auth.expires_at ? Date.parse(auth.expires_at) || undefined : undefined,
-            persist: async (t) => {
-              await credentialService.refreshAuth({
-                tenantId,
-                vaultId,
-                credentialId,
-                auth: {
-                  access_token: t.access_token,
-                  refresh_token: t.refresh_token,
-                  expires_at: t.expires_in
-                    ? new Date(Date.now() + t.expires_in * 1000).toISOString()
-                    : undefined,
-                },
-              });
-            },
-          }
-        : undefined;
+    const refresh = nodeMcpProxyRefresh(
+      credentialService,
+      { tenantId, vaultId, credentialId },
+      auth as CredentialAuth,
+    );
     return { upstreamUrl: server.url, upstreamToken: token, ...(refresh ? { refresh } : {}) };
   }
   // Composio: several routers can match — pickComposioCandidate decides

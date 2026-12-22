@@ -1,5 +1,6 @@
 import { Hono } from "hono";
 import type { CredentialAuth } from "@open-managed-agents/shared";
+import { renewMcpOAuthLogin } from "@open-managed-agents/vault-forward";
 import {
   bindOAuthInitiator,
   gateOAuthStart,
@@ -612,39 +613,13 @@ export function buildNodeOAuthRoutes(deps: NodeOAuthRoutesDeps): Hono<NodeOAuthV
       return c.json({ error: "No refresh_token or token_endpoint" }, 400);
     }
 
-    const tokenBody = new URLSearchParams({
-      grant_type: "refresh_token",
-      refresh_token: cred.auth.refresh_token,
-      client_id: cred.auth.client_id || "open-managed-agents",
-    });
-    if (cred.auth.client_secret) tokenBody.set("client_secret", cred.auth.client_secret);
-
-    const tokenRes = await fetch(cred.auth.token_endpoint, {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/x-www-form-urlencoded",
-        Accept: "application/json",
-      },
-      body: tokenBody.toString(),
-    });
-    if (!tokenRes.ok) return c.json({ error: "Token refresh failed", status: tokenRes.status }, 502);
-
-    const tokens = await readTokenResponse(tokenRes);
-    if (!tokens.access_token) return c.json({ error: "Provider did not return an access token" }, 502);
-    const expiresAt = tokens.expires_in
-      ? new Date(Date.now() + tokens.expires_in * 1000).toISOString()
-      : undefined;
-    await deps.services.credentials.refreshAuth({
-      tenantId,
-      vaultId: body.vault_id,
-      credentialId: body.credential_id,
-      auth: {
-        access_token: tokens.access_token,
-        refresh_token: tokens.refresh_token ?? cred.auth.refresh_token,
-        expires_at: expiresAt,
-      },
-    });
-    return c.json({ access_token: tokens.access_token, expires_at: expiresAt });
+    const login = await renewMcpOAuthLogin(
+      deps.services.credentials,
+      { tenantId, vaultId: body.vault_id, credentialId: body.credential_id },
+      cred.auth.access_token ?? "",
+    );
+    if (!login) return c.json({ error: "Token refresh failed" }, 502);
+    return c.json({ access_token: login.access_token, expires_at: login.expires_at });
   });
 
   return app;

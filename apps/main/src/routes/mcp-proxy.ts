@@ -281,7 +281,7 @@ export async function resolveProxyTargetByTenant(
         upstreamAuthHeader: { name: "x-api-key", value: apiKey },
       };
     }
-    const token = auth?.bearer_token ?? auth?.token ?? auth?.access_token;
+    const token = bearerOf(auth);
     if (!token) continue;
     const target: ProxyTarget = { upstreamUrl: server.url, upstreamToken: token };
     // Surface refresh metadata for mcp_oauth so 401 can trigger an
@@ -441,7 +441,7 @@ export async function resolveOutboundCredentialByHost(
         continue;
       }
       if (credUrl.hostname !== hostname) continue;
-      const token = auth.bearer_token ?? auth.token ?? auth.access_token;
+      const token = bearerOf(auth);
       if (!token) continue;
       const meta = c as { updated_at?: string | number; created_at?: string | number };
       const tsRaw = meta.updated_at ?? meta.created_at ?? 0;
@@ -461,7 +461,7 @@ export async function resolveOutboundCredentialByHost(
       client_id?: string;
       client_secret?: string;
     };
-    const token = auth.bearer_token ?? auth.token ?? auth.access_token!;
+    const token = bearerOf(auth)!;
     // upstreamUrl on this target is just for forward bookkeeping; the
     // outbound RPC caller passes the actual destination URL it wants
     // hit. We thread the cred's mcp_server_url through so log messages
@@ -655,6 +655,20 @@ export async function forwardWithRefresh(
     "mcp_proxy forward (after refresh)",
   );
   return retried;
+}
+
+/** The bearer a credential authenticates with, by type: an OAuth login that
+ *  replaced an API key uses its own token, not the leftover key. Mirrors
+ *  bearerTokenOf in packages/vault-forward. */
+function bearerOf(auth: {
+  type?: string;
+  bearer_token?: string;
+  token?: string;
+  access_token?: string;
+}): string | undefined {
+  return auth.type === "mcp_oauth"
+    ? auth.access_token || auth.bearer_token || auth.token
+    : auth.bearer_token || auth.token || auth.access_token;
 }
 
 async function tryRefreshOauth(

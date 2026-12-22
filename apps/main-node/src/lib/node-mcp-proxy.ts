@@ -1,3 +1,10 @@
+import type { CredentialAuth } from "@open-managed-agents/shared";
+import {
+  refreshMetadataOf,
+  renewMcpOAuthLogin,
+  type CredentialRef,
+  type RenewableCredentials,
+} from "@open-managed-agents/vault-forward";
 import { isComposioMcpUrl, isGenericComposioMcpUrl, normalizeMcpServerUrl } from "@open-managed-agents/shared";
 
 export const SENSITIVE_UPSTREAM_AUTH_HEADERS = ["authorization", "x-api-key"] as const;
@@ -16,64 +23,32 @@ export type NodeMcpProxyTarget = {
 };
 
 export type NodeMcpProxyRefresh = {
-  refreshToken: string;
-  tokenEndpoint: string;
-  clientId?: string;
-  clientSecret?: string;
   /** Stored expiry (ms since epoch); when within REFRESH_SKEW_MS of now the
    *  proxy refreshes before the first attempt. */
   expiresAtMs?: number;
-  /** Persist rotated tokens (best-effort; a failed write only means the
-   *  next call refreshes again). */
-  persist: (tokens: RefreshedMcpTokens) => Promise<void>;
-};
-
-export type RefreshedMcpTokens = {
-  access_token: string;
-  refresh_token: string;
-  expires_in?: number;
+  /** Renew the login that `staleToken` came from and return the token to use
+   *  now, or null (see renewMcpOAuthLogin: one renewal per credential, saved
+   *  only over the login it was made from). */
+  renew: (staleToken: string) => Promise<string | null>;
 };
 
 /** Refresh this far ahead of the stored expiry so a token doesn't die
  *  mid-request. */
 export const REFRESH_SKEW_MS = 60_000;
 
-/** RFC 6749 §6 refresh_token grant against the credential's token_endpoint.
- *  Public clients (DCR with token_endpoint_auth_method "none", e.g. Sentry)
- *  send client_id only; confidential presets add client_secret. Returns
- *  null on any failure so the caller can surface the upstream's own 401. */
-export async function refreshNodeMcpOAuthToken(
-  refresh: Pick<NodeMcpProxyRefresh, "refreshToken" | "tokenEndpoint" | "clientId" | "clientSecret">,
+/** The refresh half of a proxy target for a stored credential; undefined
+ *  when the credential cannot be renewed. */
+export function nodeMcpProxyRefresh(
+  credentials: RenewableCredentials,
+  ref: CredentialRef,
+  auth: CredentialAuth,
   fetcher: typeof fetch = fetch,
-): Promise<RefreshedMcpTokens | null> {
-  const body = new URLSearchParams({
-    grant_type: "refresh_token",
-    refresh_token: refresh.refreshToken,
-    client_id: refresh.clientId || "open-managed-agents",
-  });
-  if (refresh.clientSecret) body.set("client_secret", refresh.clientSecret);
-  let res: Response;
-  try {
-    res = await fetcher(refresh.tokenEndpoint, {
-      method: "POST",
-      headers: { "content-type": "application/x-www-form-urlencoded", accept: "application/json" },
-      body: body.toString(),
-    });
-  } catch {
-    return null;
-  }
-  if (!res.ok) return null;
-  let tokens: { access_token?: string; refresh_token?: string; expires_in?: number };
-  try {
-    tokens = (await res.json()) as typeof tokens;
-  } catch {
-    return null;
-  }
-  if (!tokens.access_token) return null;
+): NodeMcpProxyRefresh | undefined {
+  if (!refreshMetadataOf(auth)) return undefined;
   return {
-    access_token: tokens.access_token,
-    refresh_token: tokens.refresh_token ?? refresh.refreshToken,
-    expires_in: tokens.expires_in,
+    expiresAtMs: auth.expires_at ? Date.parse(auth.expires_at) || undefined : undefined,
+    renew: async (staleToken) =>
+      (await renewMcpOAuthLogin(credentials, ref, staleToken, fetcher).catch(() => null))?.access_token ?? null,
   };
 }
 
@@ -125,14 +100,9 @@ export async function verifyMcpCredential(
   if (first === null) return "unreachable";
   if (!authRejected(first)) return "ok";
   if (!input.refresh) return "invalid";
-  const next = await refreshNodeMcpOAuthToken(input.refresh, fetcher);
+  const next = await input.refresh.renew(input.token);
   if (!next) return "invalid";
-  try {
-    await input.refresh.persist(next);
-  } catch {
-    /* best-effort */
-  }
-  const second = await probe(next.access_token);
+  const second = await probe(next);
   if (second === null) return "unreachable";
   return authRejected(second) ? "invalid" : "refreshed";
 }
@@ -164,15 +134,10 @@ export async function forwardNodeMcpRequestWithRefresh(
   let token = target.upstreamToken;
   let refreshed = false;
   const renew = async (): Promise<boolean> => {
-    const next = await refreshNodeMcpOAuthToken(refresh, fetcher);
+    const next = await refresh.renew(token);
     if (!next) return false;
     refreshed = true;
-    token = next.access_token;
-    try {
-      await refresh.persist(next);
-    } catch {
-      // best-effort persistence
-    }
+    token = next;
     return true;
   };
   const send = () =>
