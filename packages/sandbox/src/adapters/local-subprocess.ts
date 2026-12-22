@@ -33,6 +33,7 @@ import {
   spawn,
   type ChildProcess,
 } from "node:child_process";
+import { constants as osConstants } from "node:os";
 import { promises as fs } from "node:fs";
 import {
   chmodSync,
@@ -42,7 +43,7 @@ import {
   symlinkSync,
 } from "node:fs";
 import { dirname, isAbsolute, join, resolve } from "node:path";
-import type { ProcessHandle, SandboxExecOptions, SandboxExecutor, SandboxFactory } from "../ports";
+import type { ProcessHandle, SandboxExecOptions, SandboxExecResult, SandboxExecutor, SandboxFactory } from "../ports";
 import { getLogger } from "@open-managed-agents/observability";
 import { withSessionProxyContext } from "./outbound-proxy";
 
@@ -134,12 +135,26 @@ export class LocalSubprocessSandbox implements SandboxExecutor {
   }
 
   async exec(command: string, timeout?: number, opts?: SandboxExecOptions): Promise<string> {
+    return (await this.run(command, timeout, opts)).text;
+  }
+
+  async execWithStatus(command: string, timeout?: number, opts?: SandboxExecOptions): Promise<SandboxExecResult> {
+    const { exitCode, output } = await this.run(command, timeout, opts);
+    return { exitCode, output };
+  }
+
+  private async run(
+    command: string,
+    timeout?: number,
+    opts?: SandboxExecOptions,
+  ): Promise<SandboxExecResult & { text: string }> {
+    const failed = (text: string) => ({ exitCode: 1, output: text, text });
     const timeoutMs = timeout ?? this.defaultTimeoutMs;
     const env = this.buildEnv();
     const signal = opts?.signal;
-    if (signal?.aborted) return "[aborted: command not started]";
+    if (signal?.aborted) return failed("[aborted: command not started]");
 
-    return new Promise<string>((resolveExec) => {
+    return new Promise((resolveExec) => {
       // Own process group (detached) so a timeout / abort kills the whole
       // tree — `sleep 30; touch x` must not finish after its shell dies.
       const child = spawn("/bin/sh", ["-c", command], {
@@ -157,14 +172,14 @@ export class LocalSubprocessSandbox implements SandboxExecutor {
 
       let stdout = "";
       let stderr = "";
-      child.stdout?.on("data", (chunk: Buffer) => {
-        stdout += chunk.toString("utf8");
-      });
-      child.stderr?.on("data", (chunk: Buffer) => {
-        stderr += chunk.toString("utf8");
-      });
+      // Decoded by the stream, not per chunk: a character can be split
+      // across two chunks.
+      child.stdout?.setEncoding("utf8").on("data", (chunk: string) => { stdout += chunk; });
+      child.stderr?.setEncoding("utf8").on("data", (chunk: string) => { stderr += chunk; });
 
+      let timedOut = false;
       const killer = setTimeout(() => {
+        timedOut = true;
         try {
           terminateTree(child);
         } catch (err) {
@@ -178,17 +193,21 @@ export class LocalSubprocessSandbox implements SandboxExecutor {
         const exit = exitSignal ? `signal=${exitSignal}` : `exit=${code}`;
         // Match @cloudflare/sandbox's behaviour: combined stdout+stderr,
         // newline-trimmed, plus an exit-code suffix the harness can parse.
-        const combined =
-          (stdout + (stderr ? `\n${stderr}` : "")).replace(/\s+$/, "") +
+        const output = (stdout + (stderr ? `\n${stderr}` : "")).replace(/\s+$/, "");
+        const text =
+          output +
           (code !== 0 ? `\n[exit ${exit}]` : "") +
           (aborted ? "\n[aborted]" : "");
-        resolveExec(combined);
+        // A command can catch TERM and exit 0; it was still cut short.
+        const cutShort = timedOut || aborted ? 128 + osConstants.signals.SIGTERM : 0;
+        const exitCode = exitSignal ? 128 + osConstants.signals[exitSignal] : code || cutShort;
+        resolveExec({ exitCode, output, text });
       });
 
       child.on("error", (err) => {
         clearTimeout(killer);
         signal?.removeEventListener("abort", onAbort);
-        resolveExec(`[error: ${err.message}]`);
+        resolveExec(failed(`[error: ${err.message}]`));
       });
     });
   }
@@ -635,8 +654,8 @@ class BackgroundProcess implements ProcessHandle {
   constructor(public id: string, child: ChildProcess) {
     this.child = child;
     this.pid = child.pid ?? 0;
-    child.stdout?.on("data", (b: Buffer) => { this.stdout += b.toString("utf8"); });
-    child.stderr?.on("data", (b: Buffer) => { this.stderr += b.toString("utf8"); });
+    child.stdout?.setEncoding("utf8").on("data", (chunk: string) => { this.stdout += chunk; });
+    child.stderr?.setEncoding("utf8").on("data", (chunk: string) => { this.stderr += chunk; });
     child.on("close", (code, signal) => {
       this.exitCode = code;
       this.exitSignal = signal as NodeJS.Signals | null;

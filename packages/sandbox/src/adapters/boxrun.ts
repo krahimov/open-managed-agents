@@ -38,7 +38,7 @@
 // configured-but-not-started state from BoxRun's POST /boxes is fine —
 // POST /exec auto-starts the VM if needed. Cached `boxId` per-instance.
 
-import type { SandboxExecutor, SandboxFactory } from "../ports";
+import type { SandboxExecResult, SandboxExecutor, SandboxFactory } from "../ports";
 import { getLogger } from "@open-managed-agents/observability";
 import { withSessionProxyContext } from "./outbound-proxy";
 
@@ -85,6 +85,19 @@ export class BoxRunSandbox implements SandboxExecutor {
   // ── core API ─────────────────────────────────────────────────────────
 
   async exec(command: string, timeout?: number): Promise<string> {
+    const { exitCode, output } = await this.run(command, timeout);
+    // Match LocalSubprocess shape: "exit=N\n<stdout>\n[stderr:...]".
+    // Same surface the harness already parses.
+    return `exit=${exitCode ?? "?"}\n${output}`;
+  }
+
+  async execWithStatus(command: string, timeout?: number): Promise<SandboxExecResult> {
+    const { exitCode, output } = await this.run(command, timeout);
+    // No exit event: the stream ended before the command did.
+    return { exitCode: exitCode ?? 1, output };
+  }
+
+  private async run(command: string, timeout?: number): Promise<{ exitCode: number | null; output: string }> {
     const boxId = await this.ensureBox();
     // Run via /bin/sh -c so agent's pipe / && / && commands work
     // unchanged. The BoxRun ExecRequest takes command + args; we wrap.
@@ -95,7 +108,10 @@ export class BoxRunSandbox implements SandboxExecutor {
         command: "/bin/sh",
         args: ["-c", command],
         env: this.envVars,
-        timeout_seconds: (timeout ?? this.opts.defaultTimeoutSecs ?? 600),
+        // Callers pass milliseconds, like every other adapter's exec.
+        timeout_seconds: timeout === undefined
+          ? this.opts.defaultTimeoutSecs ?? 600
+          : Math.max(1, Math.ceil(timeout / 1000)),
       }),
     });
     if (!startRes.ok) {
@@ -140,11 +156,7 @@ export class BoxRunSandbox implements SandboxExecutor {
       }
     }
 
-    // Match LocalSubprocess shape: "exit=N\n<stdout>\n[stderr:...]".
-    // Same surface the harness already parses.
-    let result = `exit=${exitCode ?? "?"}\n${stdout}`;
-    if (stderr.trim().length > 0) result += `[stderr:${stderr}]`;
-    return result;
+    return { exitCode, output: stderr.trim().length > 0 ? `${stdout}[stderr:${stderr}]` : stdout };
   }
 
   async readFile(path: string): Promise<string> {

@@ -3,6 +3,7 @@ export type {
   ProcessHandle,
   SandboxBrowserEndpoint,
   SandboxExecOptions,
+  SandboxExecResult,
   SandboxExecutor,
   SandboxExecutorCapabilities,
   SandboxFactory,

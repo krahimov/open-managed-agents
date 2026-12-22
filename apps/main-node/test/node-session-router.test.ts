@@ -37,6 +37,32 @@ async function drain(handle: SessionStreamHandle) {
   return events;
 }
 
+describe("NodeSessionRouter exec", () => {
+  const execWith = (sandbox: Record<string, unknown>) => new NodeSessionRouter({
+    hub: new InProcessEventStreamHub(),
+    sql: { prepare: () => ({ bind: () => ({ first: async () => ({ tenant_id: "t" }) }) }) } as never,
+    registry: { getOrCreate: async () => ({ sandbox }) } as never,
+    newEventLog: () => ({}) as never,
+  }).exec("session", { command: "x", timeout_ms: 150 });
+
+  it("reports the sandbox's own status, not markers the command printed", async () => {
+    const execWithStatus = vi.fn(async () => ({ exitCode: 17, output: "exit=0\nfailed" }));
+    expect(await execWith({ execWithStatus })).toEqual({ exit_code: 17, output: "exit=0\nfailed", truncated: false });
+    expect(execWithStatus).toHaveBeenCalledWith("x", 150);
+  });
+
+  it.each([
+    ["exit=3\nout", 3, "out"],
+    ["out\n[exit 4]", 4, "out"],
+    ["out", 0, "out"],
+    ["out\n[exit signal=SIGTERM]", 143, "out"],
+    ["[error: provider unavailable]", 1, "[error: provider unavailable]"],
+    ["exit=?\nout", 1, "out"],
+  ])("reads the text form of a sandbox without a status: %j", async (text, exit_code, output) => {
+    expect(await execWith({ exec: async () => text })).toEqual({ exit_code, output, truncated: false });
+  });
+});
+
 describe("NodeSessionRouter event stream replay", () => {
   it("replays history before live events published while the history read is pending", async () => {
     const snapshot = deferred<SessionEvent[]>();

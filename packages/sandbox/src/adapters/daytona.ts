@@ -36,7 +36,7 @@
 // SECURITY: Daytona runs each sandbox in an isolated VM so this is the
 // safer choice for production / untrusted agents vs LocalSubprocessSandbox.
 
-import type { ProcessHandle, SandboxExecutor, SandboxFactory, SandboxProcessInfo } from "../ports";
+import type { ProcessHandle, SandboxExecResult, SandboxExecutor, SandboxFactory, SandboxProcessInfo } from "../ports";
 import type { AgentMachineManager } from "../machines/manager";
 import { readS3MemoryBucket } from "../ports";
 import { promises as fs } from "node:fs";
@@ -170,6 +170,18 @@ interface MountedOutputs {
   mountPoint: string;
 }
 
+const OUTCOME_UNKNOWN =
+  "The sandbox did not confirm this command, so it is unknown whether it ran. " +
+  "It may have run partly or completely, or still be running. " +
+  "Check for its effects before running it again.";
+
+class CommandOutcomeUnknownError extends Error {
+  constructor(reason: string) {
+    super(`${reason}. ${OUTCOME_UNKNOWN}`);
+    this.name = "CommandOutcomeUnknownError";
+  }
+}
+
 export class DaytonaSandbox implements SandboxExecutor {
   private envVars: Record<string, string> = {};
   private commandSecrets: Array<{ prefix: string; secrets: Record<string, string> }> = [];
@@ -220,10 +232,26 @@ export class DaytonaSandbox implements SandboxExecutor {
   }
 
   async exec(command: string, timeout?: number): Promise<string> {
+    // Match @cloudflare/sandbox + LocalSubprocess: combined output, exit
+    // suffix on non-zero. The harness's bash tool parser keys off this.
+    const r = await this.run(command, timeout);
+    return r.failed || r.exitCode === 0 ? r.output : `${r.output}\n[exit ${r.exitCode}]`;
+  }
+
+  async execWithStatus(command: string, timeout?: number): Promise<SandboxExecResult> {
+    const { exitCode, output } = await this.run(command, timeout);
+    return { exitCode, output };
+  }
+
+  private async run(command: string, timeout?: number): Promise<SandboxExecResult & { failed?: boolean }> {
+    const failed = (reason: string) => ({ exitCode: 1, output: `[error: ${reason}]`, failed: true });
     const storagePolicyError = this.validateCommandStoragePolicy(command);
-    if (storagePolicyError) return `[error: ${storagePolicyError}]`;
+    if (storagePolicyError) return failed(storagePolicyError);
+    let dispatched = false;
+    let result: SandboxExecResult | null = null;
     try {
       return await this.withSandboxRecovery("exec", async (sb) => {
+        dispatched = false;
         await this.syncMountedResourcesFromS3(sb);
         const env = this.buildEnv(command);
         const timeoutMs = timeout ?? this.opts.defaultTimeoutMs ?? 120_000;
@@ -231,6 +259,7 @@ export class DaytonaSandbox implements SandboxExecutor {
         try {
           // Daytona's executeCommand timeout is in seconds; round up to the
           // nearest second so a 100ms timeout doesn't degenerate to 0.
+          dispatched = true;
           const r = await sb.process.executeCommand(
             guardedCommand,
             this.workdir(),
@@ -239,12 +268,11 @@ export class DaytonaSandbox implements SandboxExecutor {
           );
           const stdout = r.artifacts?.stdout ?? r.result ?? "";
           const stderr = r.artifacts?.stderr ?? "";
-          // Match @cloudflare/sandbox + LocalSubprocess: combined output, exit
-          // suffix on non-zero. The harness's bash tool parser keys off this.
-          const combined =
-            (stdout + (stderr ? `\n${stderr}` : "")).replace(/\s+$/, "") +
-            (r.exitCode !== 0 ? `\n[exit ${r.exitCode}]` : "");
-          return combined;
+          result = {
+            exitCode: r.exitCode,
+            output: (stdout + (stderr ? `\n${stderr}` : "")).replace(/\s+$/, ""),
+          };
+          return result;
         } finally {
           await this.syncMountedResourcesToS3(sb).catch((err) => {
             this.logger.warn(`resource sync after exec failed: ${(err as Error).message}`);
@@ -252,7 +280,34 @@ export class DaytonaSandbox implements SandboxExecutor {
         }
       });
     } catch (err) {
-      return `[error: ${(err as Error).message}]`;
+      // The command is done and only the bookkeeping after it failed (e.g.
+      // the machine lease): reporting an error would invite a second run.
+      if (result) {
+        this.logger.warn(`exec finished, but: ${(err as Error).message}`);
+        return result;
+      }
+      const message = (err as Error).message;
+      return failed(dispatched && !this.wasRefused(err) ? `${message}. ${OUTCOME_UNKNOWN}` : message);
+    }
+  }
+
+  /** The provider answered that it did not take the request, so nothing ran.
+   *  Any other failure after dispatch leaves the outcome open. 408 is a
+   *  timeout of something that may have started. */
+  private wasRefused(err: unknown): boolean {
+    if (this.isSandboxGone(err)) return true;
+    const status = (err as { statusCode?: unknown } | null)?.statusCode;
+    return typeof status === "number" && status >= 400 && status < 500 && status !== 408;
+  }
+
+  /** Id of the command in a process session made for exactly one command,
+   *  or null when the provider does not show it (yet). */
+  private async launchedCommandId(sb: DaytonaSandboxInstance, sessionName: string): Promise<string | null> {
+    try {
+      const session = (await sb.process.listSessions()).find((s) => s.sessionId === sessionName);
+      return session?.commands?.[0]?.id ?? null;
+    } catch {
+      return null;
     }
   }
 
@@ -260,7 +315,9 @@ export class DaytonaSandbox implements SandboxExecutor {
    * Background process = one Daytona process session per command (see
    * daytona-process.ts). Returns null — so the bash tool falls back to
    * exec() — when the command violates the storage policy (exec() then
-   * surfaces the same error text) or when the SDK refuses to start it.
+   * surfaces the same error text) or when it is certain that it was not
+   * started. Throws when the command may have run: a fallback would run it
+   * a second time.
    */
   async startProcess(command: string): Promise<ProcessHandle | null> {
     const storagePolicyError = this.validateCommandStoragePolicy(command);
@@ -268,6 +325,7 @@ export class DaytonaSandbox implements SandboxExecutor {
       this.logger.warn(`startProcess refused by storage policy: ${storagePolicyError}`);
       return null;
     }
+    let started: DaytonaProcessHandle | null = null;
     try {
       return await this.withSandboxRecovery("startProcess", async (sb) => {
         await this.syncMountedResourcesFromS3(sb);
@@ -297,14 +355,19 @@ export class DaytonaSandbox implements SandboxExecutor {
         await sb.process.createSession(sessionName);
         let cmdId: string;
         try {
-          const started = await sb.process.executeSessionCommand(
+          cmdId = (await sb.process.executeSessionCommand(
             sessionName,
             { command: wrapper, runAsync: true },
-          );
-          cmdId = started.cmdId;
+          )).cmdId;
         } catch (err) {
-          await sb.process.deleteSession(sessionName).catch(() => { /* best effort */ });
-          throw err;
+          // Only the answer may have been lost, with the command running.
+          const refused = this.wasRefused(err);
+          const launched = refused ? null : await this.launchedCommandId(sb, sessionName);
+          if (!launched) {
+            await sb.process.deleteSession(sessionName).catch(() => { /* best effort */ });
+            throw refused ? err : new CommandOutcomeUnknownError((err as Error).message);
+          }
+          cmdId = launched;
         }
         const handle = new DaytonaProcessHandle({
           sb,
@@ -327,6 +390,7 @@ export class DaytonaSandbox implements SandboxExecutor {
             }
           },
         });
+        started = handle;
         await handle.resolvePid();
         this.processes.set(procId, handle);
         this.processStartedAt.set(procId, Date.now());
@@ -336,6 +400,12 @@ export class DaytonaSandbox implements SandboxExecutor {
         return handle;
       });
     } catch (err) {
+      if (err instanceof CommandOutcomeUnknownError) throw err;
+      if (started) {
+        // It runs; only bookkeeping after the launch failed.
+        this.logger.warn(`process started, but: ${(err as Error).message}`);
+        return started;
+      }
       this.logger.warn(
         `startProcess failed: ${(err as Error).message} — falling back to exec()`,
       );
