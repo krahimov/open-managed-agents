@@ -76,6 +76,9 @@ export function IntegrationsGitHubBindWizard({ loadAgents, loadEnvironments }: P
   const [envId, setEnvId] = useState<string>("");
   const [persona, setPersona] = useState<string>("");
 
+  // Where GitHub's install callback sends the browser back to.
+  const returnUrl = `${window.location.origin}/integrations/github`;
+
   const [phase, setPhase] = useState<Phase>("config");
   const [error, setError] = useState<string | null>(null);
   const [form, setForm] = useState<GitHubA1FormStep | null>(null);
@@ -127,7 +130,7 @@ export function IntegrationsGitHubBindWizard({ loadAgents, loadEnvironments }: P
           return;
         }
         // Re-issue the formToken so the manifestStartUrl works again.
-        const r = await api.github.reissueFormToken(resumePubId);
+        const r = await api.github.reissueFormToken(resumePubId, returnUrl);
         if (cancelled) return;
         setForm(r);
         setAgentId(pub.agent_id);
@@ -202,7 +205,7 @@ export function IntegrationsGitHubBindWizard({ loadAgents, loadEnvironments }: P
         agentId,
         environmentId: envId,
         personaName: persona,
-        returnUrl: `${window.location.origin}/integrations/github`,
+        returnUrl,
       });
       setForm(r);
       // Pin publication id to URL so refresh resumes here without losing

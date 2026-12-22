@@ -246,7 +246,8 @@ export function buildIntegrationsRoutes(deps: IntegrationsRoutesDeps) {
       const body = (await c.req.json()) as Record<string, unknown>;
       return proxy.forward({
         subpath: `${provider}/publications/start-a1`,
-        body: { ...body, userId },
+        // Last, so a body field cannot pick the user or the workspace.
+        body: { ...body, userId, tenantId: c.get("tenant_id") },
         needsInternalSecret: true,
       });
     });
@@ -306,7 +307,7 @@ export function buildIntegrationsRoutes(deps: IntegrationsRoutesDeps) {
       }
       return proxy.forward({
         subpath: `${provider}/publications/${encodeURIComponent(id)}/form-token`,
-        body: { userId, ...(await c.req.json().catch(() => ({}))) },
+        body: { ...(await c.req.json().catch(() => ({}))), userId },
         needsInternalSecret: true,
       });
     });
@@ -326,7 +327,7 @@ export function buildIntegrationsRoutes(deps: IntegrationsRoutesDeps) {
         const body = (await c.req.json()) as Record<string, unknown>;
         return proxy.forward({
           subpath: "linear/publications",
-          body: { ...body, userId },
+          body: { ...body, userId, tenantId: c.get("tenant_id") },
           needsInternalSecret: true,
         });
       });
@@ -366,7 +367,7 @@ export function buildIntegrationsRoutes(deps: IntegrationsRoutesDeps) {
         const body = (await c.req.json()) as Record<string, unknown>;
         return proxy.forward({
           subpath: "linear/publications/personal-token",
-          body: { ...body, userId },
+          body: { ...body, userId, tenantId: c.get("tenant_id") },
           needsInternalSecret: true,
         });
       });

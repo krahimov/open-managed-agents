@@ -25,3 +25,4 @@ export * from "./egress";
 export * from "./tool-release";
 export * from "./tool-result";
 export * from "./vault-mcp-servers";
+export * from "./session-mcp-injection";

@@ -65,6 +65,8 @@ import {
 // Slack's app creation, copy 3 secrets, and come back. 30 minutes was tight
 // once the manifest tab and OAuth grant are added in.
 const OAUTH_STATE_TTL_SECONDS = 60 * 60;
+const UNPUBLISHED_DURING_INSTALL =
+  "this agent was unpublished before the install finished; publish it again to start over";
 const PROVIDER_ID: ProviderId = "slack";
 
 /** Slack's hosted MCP server. Outbound injection matches by hostname. */
@@ -250,7 +252,7 @@ export class SlackProvider implements IntegrationProvider {
     // INSERT the publication shell up-front. Doing this here (vs. a separate
     // route handler) keeps the provider as the single source of truth for
     // "what state is a half-finished install in".
-    const tenantId = await this.container.tenants.resolveByUserId(input.userId);
+    const tenantId = input.tenantId ?? (await this.container.tenants.resolveByUserId(input.userId));
     const publication = await this.container.publications.insertShell({
       tenantId,
       userId: input.userId,
@@ -513,6 +515,13 @@ export class SlackProvider implements IntegrationProvider {
     };
   }
 
+  /** Unpublished is final: a callback that arrives late, or while the person
+   *  is unpublishing, must not bring the bot back. */
+  private async assertNotUnpublished(publicationId: string): Promise<void> {
+    const pub = await this.container.publications.get(publicationId);
+    if (pub?.status === "unpublished") throw new Error(UNPUBLISHED_DURING_INSTALL);
+  }
+
   private async completeInstall(
     publicationId: string,
     code: string,
@@ -544,6 +553,7 @@ export class SlackProvider implements IntegrationProvider {
     if (pub.status === "live" && pub.installationId && pub.installationId !== "") {
       return { kind: "complete", publicationId: pub.id };
     }
+    if (pub.status === "unpublished") throw new Error(UNPUBLISHED_DURING_INSTALL);
 
     const credState = await this.container.publications.getCredentialState(publicationId);
     if (!credState || !credState.hasClientSecret || !credState.clientId) {
@@ -575,6 +585,7 @@ export class SlackProvider implements IntegrationProvider {
       );
     }
     const token = parseTokenResponse(tokenRes.body);
+    await this.assertNotUnpublished(pub.id);
 
     // Best-effort sanity check; non-fatal if Slack is throttling our test.
     try {
@@ -632,6 +643,7 @@ export class SlackProvider implements IntegrationProvider {
     // rejects bot tokens; user token inherits the installer's permissions).
     const { vaultId: userVaultId } = await this.container.vaults.createCredentialForUser({
       userId: state.userId,
+      tenantId: pub.tenantId,
       vaultName: `Slack · ${token.team.name} · ${pub.persona.name} (user)`,
       displayName: `Slack MCP user token (${pub.persona.name})`,
       mcpServerUrl: SLACK_MCP_URL,
@@ -643,6 +655,7 @@ export class SlackProvider implements IntegrationProvider {
     // calls Web API methods directly without going through MCP.
     const { vaultId: botVaultId } = await this.container.vaults.createCredentialForUser({
       userId: state.userId,
+      tenantId: pub.tenantId,
       vaultName: `Slack · ${token.team.name} · ${pub.persona.name} (bot)`,
       displayName: `Slack bot token (${pub.persona.name})`,
       mcpServerUrl: SLACK_API_URL,
@@ -653,11 +666,15 @@ export class SlackProvider implements IntegrationProvider {
     // Bind the installation + slack_app_id back onto the publication row,
     // flipping status='live'. Done last so an early failure leaves the row
     // resumable (status stays at awaiting_install / credentials_filled).
-    await this.container.publications.bindInstallation({
+    const bound = await this.container.publications.bindInstallation({
       publicationId: pub.id,
       installationId: installation.id,
       slackAppId: token.app_id,
     });
+    if (!bound) {
+      await this.container.installations.markRevoked(installation.id, this.container.clock.nowMs());
+      throw new Error(UNPUBLISHED_DURING_INSTALL);
+    }
 
     // Probe mcp.slack.com with the user xoxp- token to detect whether the
     // App's "Model Context Protocol" toggle (Agents & AI Apps page) is on.
@@ -1218,6 +1235,7 @@ export class SlackProvider implements IntegrationProvider {
       }
       const created = await this.container.sessions.create({
         userId: publication.userId,
+        tenantId: publication.tenantId,
         agentId: publication.agentId,
         environmentId: publication.environmentId,
         vaultIds,
@@ -1265,6 +1283,7 @@ export class SlackProvider implements IntegrationProvider {
     // per_event (or per_thread without a scopeKey): always fresh session.
     const created = await this.container.sessions.create({
       userId: publication.userId,
+      tenantId: publication.tenantId,
       agentId: publication.agentId,
       environmentId: publication.environmentId,
       vaultIds,
@@ -1328,6 +1347,7 @@ export class SlackProvider implements IntegrationProvider {
       try {
         created = await this.container.sessions.create({
           userId: publication.userId,
+          tenantId: publication.tenantId,
           agentId: publication.agentId,
           environmentId: publication.environmentId,
           vaultIds,
@@ -1419,6 +1439,7 @@ export class SlackProvider implements IntegrationProvider {
     // a session and atomically reassign the row.
     const created = await this.container.sessions.create({
       userId: publication.userId,
+      tenantId: publication.tenantId,
       agentId: publication.agentId,
       environmentId: publication.environmentId,
       vaultIds,

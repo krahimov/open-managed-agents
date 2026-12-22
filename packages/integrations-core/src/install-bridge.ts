@@ -115,7 +115,9 @@ export interface StartInstallationArgs {
     | "handoff-link"
     | "personal-token"
     | "create-publication"
-    | "submit-credentials-pub";
+    | "submit-credentials-pub"
+    /** Resume an unfinished install; body carries publicationId + userId. */
+    | "form-token";
   /** Parsed JSON body from the originating route. Provider-specific shape;
    *  the bridge passes it through to provider.startInstall /
    *  provider.continueInstall / provider.installPersonalToken without
@@ -129,6 +131,16 @@ export interface StartInstallationArgs {
 export interface StartInstallationResult {
   status: number;
   body: Record<string, unknown>;
+}
+
+/** What a public setup page shows for a verified form token. */
+export interface InstallFormDetails {
+  personaName: string;
+  /** Redirect / setup URL and webhook URL to register with the provider. */
+  callbackUrl: string;
+  webhookUrl: string;
+  /** Slack only: opens Slack's App creation with everything filled in. */
+  manifestLaunchUrl: string | null;
 }
 
 export interface InstallBridge {
@@ -156,4 +168,21 @@ export interface InstallBridge {
   startInstallation?(
     args: StartInstallationArgs,
   ): Promise<StartInstallationResult>;
+
+  /** Details for the public setup page behind a form token. Throws when the
+   *  token is not valid for `provider` or the install can no longer be
+   *  continued. Optional: without it the page only shows the form. */
+  describeInstallForm?(args: {
+    provider: "github" | "slack";
+    formToken: string;
+  }): Promise<InstallFormDetails>;
+
+  /** Manifest and state for GitHub's one-click App creation. Throws like
+   *  `describeInstallForm`. Optional: hosts that serve
+   *  /github/manifest/start themselves leave it undefined. */
+  prepareGithubManifest?(formToken: string): Promise<{
+    manifest: Record<string, unknown>;
+    state: string;
+    suggestedAppName: string;
+  }>;
 }

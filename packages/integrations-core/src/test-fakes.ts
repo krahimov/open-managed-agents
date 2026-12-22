@@ -420,9 +420,9 @@ export class InMemoryPublicationRepo implements LinearPublicationRepo {
   async bindInstallation(
     id: string,
     args: { installationId: string; vaultId: string | null },
-  ): Promise<void> {
+  ): Promise<boolean> {
     const row = this.rows.get(id);
-    if (!row) return;
+    if (!row || row.status === "unpublished") return false;
     this.rows.set(id, {
       ...row,
       installationId: args.installationId,
@@ -431,11 +431,12 @@ export class InMemoryPublicationRepo implements LinearPublicationRepo {
     // vaultId is intentionally not surfaced on the Publication domain shape
     // (it lives on the linear_publications row + via Installation). The
     // in-memory fake doesn't need to track it separately.
+    return true;
   }
 
   async updateStatus(id: string, status: PublicationStatus): Promise<void> {
     const row = this.rows.get(id);
-    if (row) this.rows.set(id, { ...row, status });
+    if (row && row.status !== "unpublished") this.rows.set(id, { ...row, status });
   }
 
   async updateCapabilities(id: string, capabilities: CapabilitySet): Promise<void> {

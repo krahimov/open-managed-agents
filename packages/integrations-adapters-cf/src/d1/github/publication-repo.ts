@@ -1,4 +1,4 @@
-import { and, desc, eq, inArray } from "drizzle-orm";
+import { and, desc, eq, inArray, ne } from "drizzle-orm";
 import {
   asBuilder,
   getAll,
@@ -333,8 +333,10 @@ export class SqlGitHubPublicationRepo implements GitHubPublicationRepo {
     publicationId: string;
     installationId: string;
     vaultId: string;
-  }): Promise<void> {
-    await runOnce(
+  }): Promise<boolean> {
+    // Unpublished is final. The person may unpublish while the provider's
+    // callback is still running, so the check belongs in the write itself.
+    const bound = await getOne<{ id: string }>(
       this.db
         .update(github_publications)
         .set({
@@ -342,8 +344,10 @@ export class SqlGitHubPublicationRepo implements GitHubPublicationRepo {
           vault_id: input.vaultId,
           status: "live",
         })
-        .where(eq(github_publications.id, input.publicationId)),
+        .where(and(eq(github_publications.id, input.publicationId), ne(github_publications.status, "unpublished")))
+        .returning({ id: github_publications.id }),
     );
+    return bound !== null;
   }
 
   async findByAppOmaId(appOmaId: string): Promise<Publication | null> {
@@ -383,7 +387,7 @@ export class SqlGitHubPublicationRepo implements GitHubPublicationRepo {
       this.db
         .update(github_publications)
         .set({ status })
-        .where(eq(github_publications.id, id)),
+        .where(and(eq(github_publications.id, id), ne(github_publications.status, "unpublished"))),
     );
   }
 

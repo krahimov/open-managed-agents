@@ -52,6 +52,13 @@ export interface LinearContainer extends Container {
   linearIssueSessions: LinearIssueSessionRepo;
 }
 
+/** Unpublished is final: a callback that arrives late, or while the person
+ *  is unpublishing, must not bring the bot back. */
+const UNPUBLISHED_DURING_INSTALL =
+  "this agent was unpublished before the install finished; publish it again to start over";
+/** How long a queued event waits for its issue's session. Longer than a claim
+ *  left by a dead process (60s) takes to expire. */
+const UNDELIVERED_RETRY_MS = 10 * 60_000;
 const OAUTH_STATE_TTL_SECONDS = 30 * 60; // 30 min — covers slow OAuth UX
 const PROVIDER_ID: ProviderId = "linear";
 
@@ -171,6 +178,8 @@ export class LinearProvider implements IntegrationProvider {
    */
   async installPersonalToken(input: {
     userId: string;
+    /** See StartInstallInput.tenantId. */
+    tenantId?: string;
     agentId: string;
     environmentId: string;
     persona: Persona;
@@ -198,7 +207,7 @@ export class LinearProvider implements IntegrationProvider {
       );
     }
 
-    const tenantId = await this.container.tenants.resolveByUserId(input.userId);
+    const tenantId = input.tenantId ?? (await this.container.tenants.resolveByUserId(input.userId));
 
     // Reject conflicting active install (same workspace + same install_kind).
     // Two PAT installs of the same workspace by the same OMA tenant would
@@ -231,6 +240,7 @@ export class LinearProvider implements IntegrationProvider {
 
     const { vaultId } = await this.container.vaults.createCredentialForUser({
       userId: input.userId,
+      tenantId,
       vaultName: `Linear · ${organization.name} · ${input.persona.name} (PAT)`,
       displayName: `Linear PAT (${input.persona.name})`,
       mcpServerUrl: LINEAR_MCP_URL,
@@ -280,6 +290,8 @@ export class LinearProvider implements IntegrationProvider {
    */
   async startPublication(input: {
     userId: string;
+    /** See StartInstallInput.tenantId. */
+    tenantId?: string;
     agentId: string;
     environmentId: string;
     persona: Persona;
@@ -299,7 +311,7 @@ export class LinearProvider implements IntegrationProvider {
     }
     if (!input.persona?.name) throw new Error("startPublication: persona.name required");
 
-    const tenantId = await this.container.tenants.resolveByUserId(input.userId);
+    const tenantId = input.tenantId ?? (await this.container.tenants.resolveByUserId(input.userId));
     const publication = await this.container.publications.insertShell({
       tenantId,
       userId: input.userId,
@@ -490,6 +502,7 @@ export class LinearProvider implements IntegrationProvider {
       // the existing publication.
       return { kind: "complete", publicationId: pub.id, returnUrl: state.returnUrl };
     }
+    if (pub.status === "unpublished") throw new Error(UNPUBLISHED_DURING_INSTALL);
 
     const credentials = await this.container.publications.getCredentials(input.publicationId);
     if (!credentials) {
@@ -518,6 +531,9 @@ export class LinearProvider implements IntegrationProvider {
     }
     const token = parseTokenResponse(tokenRes.body);
     const { viewer, organization } = await this.graphql.fetchViewerAndOrg(token.access_token);
+    if ((await this.container.publications.get(pub.id))?.status === "unpublished") {
+      throw new Error(UNPUBLISHED_DURING_INSTALL);
+    }
 
     // Installation insert. UNIQUE on (provider, workspace, kind, app_id)
     // catches retries that survived a previous partial flow — surface a
@@ -556,6 +572,7 @@ export class LinearProvider implements IntegrationProvider {
     // Vault for outbound token injection.
     const { vaultId } = await this.container.vaults.createCredentialForUser({
       userId: pub.userId,
+      tenantId: pub.tenantId,
       vaultName: `Linear · ${organization.name} · ${pub.persona.name}`,
       displayName: `Linear MCP token (${pub.persona.name})`,
       mcpServerUrl: LINEAR_MCP_URL,
@@ -568,10 +585,15 @@ export class LinearProvider implements IntegrationProvider {
     // the installation row exists but the publication is still
     // 'awaiting_install'; the user re-running OAuth would hit the
     // `findByWorkspace` guard above and get a clear error.
-    await this.container.publications.bindInstallation(pub.id, {
+    const bound = await this.container.publications.bindInstallation(pub.id, {
       installationId: installation.id,
       vaultId,
     });
+    if (!bound) {
+      // Also frees the workspace: an active installation blocks the next one.
+      await this.container.installations.markRevoked(installation.id, this.container.clock.nowMs());
+      throw new Error(UNPUBLISHED_DURING_INSTALL);
+    }
 
     return { kind: "complete", publicationId: pub.id, returnUrl: state.returnUrl };
   }
@@ -861,9 +883,11 @@ export class LinearProvider implements IntegrationProvider {
     );
   }
 
+  /** Returns null when no session took the event; the caller must not drop it. */
   private async dispatchEvent(
     publication: Publication,
     event: NormalizedWebhookEvent,
+    deliveryId: string,
   ): Promise<string | null> {
     // Look up the installation to find the vault holding the access token.
     const installation = await this.container.installations.get(publication.installationId);
@@ -883,6 +907,9 @@ export class LinearProvider implements IntegrationProvider {
     );
 
     const sessionEvent = {
+      // Two server processes overlap during a deploy and can both pick up
+      // this delivery; the id lets the session keep a single copy.
+      id: `sevt-linear-${deliveryId}`,
       type: "user.message" as const,
       content: [
         {
@@ -901,9 +928,9 @@ export class LinearProvider implements IntegrationProvider {
       // + AppUserNotification fire concurrently for the same description-@)
       // has just won the (publication, issue) claim and is currently in
       // sessions.create. The pending row holds a placeholder session_id;
-      // resuming it would 404. Drop this delivery — the winner will deliver
-      // its own message. Stale pending rows (>60s, winner crashed) fall
-      // through to reassignIfInactive recovery below.
+      // resuming it would 404. Report it undelivered so the drain retries.
+      // Stale pending rows (>60s, winner crashed) are taken over by
+      // claimPending below.
       const PENDING_FRESH_MS = 60_000;
       const existing = await this.container.linearIssueSessions.getByIssue(
         publication.id,
@@ -942,11 +969,8 @@ export class LinearProvider implements IntegrationProvider {
         nowMs: this.container.clock.nowMs(),
       });
       if (!claimed) {
-        // A row already exists. Either we lost the race to a sibling
-        // (status='pending' fresh) or there's a stale/terminal row. Try
-        // stale-takeover; if that also fails, drop.
-        // Note: we don't try to reassign with a real session id here because
-        // we haven't created one yet. Just drop and let the next event retry.
+        // We lost the race to a sibling (status='pending' fresh), or the
+        // issue's active session refused the event above.
         return null;
       }
 
@@ -954,6 +978,7 @@ export class LinearProvider implements IntegrationProvider {
       try {
         const created = await this.container.sessions.create({
           userId: publication.userId,
+          tenantId: publication.tenantId,
           agentId: publication.agentId,
           environmentId: publication.environmentId,
           vaultIds,
@@ -992,6 +1017,7 @@ export class LinearProvider implements IntegrationProvider {
     // per_event (or per_issue without an issue id): always fresh session.
     const created = await this.container.sessions.create({
       userId: publication.userId,
+      tenantId: publication.tenantId,
       agentId: publication.agentId,
       environmentId: publication.environmentId,
       vaultIds,
@@ -1176,6 +1202,7 @@ export class LinearProvider implements IntegrationProvider {
     if (installation.vaultId) {
       await this.container.vaults.rotateBearerToken({
         userId: installation.userId,
+        tenantId: installation.tenantId,
         vaultId: installation.vaultId,
         newBearerToken: fresh.access_token,
       });
@@ -1341,6 +1368,7 @@ export class LinearProvider implements IntegrationProvider {
     if (inst.vaultId) {
       await this.container.vaults.rotateBearerToken({
         userId: inst.userId,
+        tenantId: inst.tenantId,
         vaultId: inst.vaultId,
         newBearerToken: token.access_token,
       });
@@ -1399,18 +1427,19 @@ export class LinearProvider implements IntegrationProvider {
           continue;
         }
         const event = JSON.parse(row.payload) as NormalizedWebhookEvent;
-        const sessionId = await this.dispatchEvent(publication, event);
+        const sessionId = await this.dispatchEvent(publication, event, row.deliveryId);
+        if (sessionId === null) {
+          // Nothing was delivered: the issue's session is still being opened
+          // elsewhere, or cannot be reached. Leave the row for a later tick,
+          // for a bounded time so it cannot hold up the queue forever.
+          if (nowMs - row.receivedAt < UNDELIVERED_RETRY_MS) continue;
+          throw new Error("the issue's session could not take this event");
+        }
         // Linear stays the source of truth for issue state. Mark the row
         // processed with the spawned session id; 7-day retention sweep GCs
         // it later. Keeping it lets ops grep linear_events by delivery_id
-        // for "what happened to this webhook" debugging. sessionId is null
-        // when the dispatcher dropped the event (e.g. lost the two-phase
-        // claim race to a sibling); record empty string in that case.
-        await this.container.webhookEvents.markProcessed(
-          row.deliveryId,
-          sessionId ?? "",
-          nowMs,
-        );
+        // for "what happened to this webhook" debugging.
+        await this.container.webhookEvents.markProcessed(row.deliveryId, sessionId, nowMs);
         succeeded++;
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
@@ -1571,6 +1600,7 @@ export class LinearProvider implements IntegrationProvider {
       };
       const created = await this.container.sessions.create({
         userId: publication.userId,
+        tenantId: publication.tenantId,
         agentId: publication.agentId,
         environmentId: publication.environmentId,
         vaultIds: installation.vaultId ? [installation.vaultId] : [],

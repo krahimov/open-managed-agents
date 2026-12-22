@@ -78,6 +78,96 @@ describe("NodeSlackReplyBridge", () => {
     expect(posts).toHaveLength(0);
   });
 
+  // One Slack tool call and its result, then the agent's final message.
+  const calling = async (
+    name: string,
+    input: Record<string, unknown>,
+    result: { content: unknown; is_error?: boolean } | null,
+    slack: Record<string, unknown> = {},
+  ) => {
+    const mcp = name.startsWith("mcp__");
+    const { bridge, posts } = build([
+      TURN[0],
+      { type: mcp ? "agent.mcp_tool_use" : "agent.tool_use", data: { id: "call_1", name, input } },
+      ...(result
+        ? [
+            mcp
+              ? { type: "agent.mcp_tool_result", data: { mcp_tool_use_id: "call_1", ...result } }
+              : { type: "agent.tool_result", data: { tool_use_id: "call_1", ...result } },
+          ]
+        : []),
+      TURN[2],
+    ]);
+    const event = trigger();
+    Object.assign((event.metadata as { slack: object }).slack, slack);
+    await bridge.mirrorTurnReply({ tenantId: TENANT, sessionId: SESSION, triggerEvent: event });
+    return posts.length;
+  };
+  const SEND = "mcp__slack__slack_send_message";
+  const HERE = { channel_id: "C123", thread_ts: "1783.42", message: "Done" };
+  const OK = { content: '{"ok":true,"ts":"1783.50"}' };
+
+  it.each([
+    ["a search", "mcp__slack__slack_search_messages", { query: "rule" }, { content: "3 messages" }],
+    ["reading a thread", "mcp__slack__slack_read_thread_messages", HERE, OK],
+    ["a draft", "mcp__slack__slack_send_message_draft", HERE, OK],
+    ["a post the tool reports as failed", SEND, HERE, { content: "Error: not_in_channel" }],
+    ["a post Slack refused", SEND, HERE, { content: '{"ok":false,"error":"channel_not_found"}' }],
+    ["a post the user denied", SEND, HERE, { content: "Denied: no", is_error: true }],
+    ["a post to another channel", SEND, { channel_id: "C999", message: "fyi" }, OK],
+    ["a post to another thread", SEND, { ...HERE, thread_ts: "1111.11" }, OK],
+    ["a direct message to someone", SEND, { channel_id: "U777", message: "fyi" }, OK],
+    [
+      "a failed post through call_mcp_tool",
+      "call_mcp_tool",
+      { name: SEND, arguments: HERE },
+      { content: `Tool "${SEND}" failed: not_in_channel` },
+    ],
+  ])("still delivers the reply after %s", async (_what, name, input, result) => {
+    expect(await calling(name, input, result)).toBe(1);
+  });
+
+  it.each([
+    ["the reply was posted", SEND, HERE, OK],
+    ["the reply was posted at the top of the channel", SEND, { channel_id: "C123", message: "Done" }, OK],
+    ["the channel was given by name", SEND, { channel: "#general", text: "Done" }, OK],
+    ["the reply was posted by the thread tool", "mcp__slack__slack_reply_to_thread", HERE, OK],
+    ["the reply was posted through call_mcp_tool", "call_mcp_tool", { name: SEND, arguments: JSON.stringify(HERE) }, OK],
+    ["the result was never recorded", SEND, HERE, null],
+    [
+      "the process died while posting",
+      SEND,
+      HERE,
+      { content: `Tool call "${SEND}" was interrupted: It MAY have taken effect.`, is_error: true },
+    ],
+    ["the post timed out", SEND, HERE, { content: "TimeoutError: The operation timed out" }],
+  ])("does not post twice when %s", async (_what, name, input, result) => {
+    expect(await calling(name, input, result)).toBe(0);
+  });
+
+  it("does not post twice when a retry got through, or in a direct message", async () => {
+    const { bridge, posts } = build([
+      TURN[0],
+      { type: "agent.mcp_tool_use", data: { id: "a", name: SEND, input: HERE } },
+      { type: "agent.mcp_tool_result", data: { mcp_tool_use_id: "a", content: "Error: ratelimited" } },
+      { type: "agent.mcp_tool_use", data: { id: "b", name: SEND, input: HERE } },
+      { type: "agent.mcp_tool_result", data: { mcp_tool_use_id: "b", ...OK } },
+      TURN[2],
+    ]);
+    await bridge.mirrorTurnReply({ tenantId: TENANT, sessionId: SESSION, triggerEvent: trigger() });
+    expect(posts).toHaveLength(0);
+    const dm = { channelId: "D55", userId: "U777" };
+    expect(await calling(SEND, { channel_id: "U777", message: "Done" }, OK, dm)).toBe(0);
+  });
+
+  it("stays silent after reading Slack when the signal asks for no reply", async () => {
+    const read = ["mcp__slack__slack_search_messages", { query: "x" }, { content: "none" }] as const;
+    for (const signalKind of ["channel_scan_armed", "reaction_on_bot_message", "session_closed"]) {
+      expect(await calling(...read, { signalKind })).toBe(0);
+    }
+    expect(await calling(...read, { signalKind: "direct_invocation" })).toBe(1);
+  });
+
   it("no-ops for non-Slack turns and for turns with no agent message", async () => {
     const { bridge, posts } = build(TURN);
     await bridge.mirrorTurnReply({ tenantId: TENANT, sessionId: SESSION, triggerEvent: trigger(false) });

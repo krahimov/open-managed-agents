@@ -11,6 +11,7 @@ import type {
   ContinueInstallArgs,
   ContinueInstallResult,
   InstallBridge,
+  InstallFormDetails,
   LinearMcpCredentialLookupArgs,
   LinearMcpCredentialLookupResult,
   RefreshGithubVaultArgs,
@@ -59,15 +60,18 @@ import {
   SqlSlackWebhookEventStore,
   SqlSlackSetupLinkRepo,
 } from "@open-managed-agents/integrations-adapters-node";
+import type { InstallProxyForwarder } from "@open-managed-agents/http-routes";
 import type { SqlClient } from "@open-managed-agents/sql-client";
 import type { OmaDb } from "@open-managed-agents/db-schema";
 import type { VaultService } from "@open-managed-agents/vaults-store";
 import type { CredentialService } from "@open-managed-agents/credentials-store";
 import type { SessionService } from "@open-managed-agents/sessions-store";
 import type { AgentService } from "@open-managed-agents/agents-store";
-import type {
-  SessionEvent,
-  UserMessageEvent,
+import {
+  injectMcpServersIntoSnapshot,
+  type AgentConfig,
+  type SessionEvent,
+  type UserMessageEvent,
 } from "@open-managed-agents/shared";
 import { getLogger } from "@open-managed-agents/observability";
 
@@ -94,11 +98,12 @@ export interface NodeInstallBridgeOpts {
   agents: AgentService;
   /** Look up the OMA tenantId for a userId. main-node uses the membership
    *  table for this; we accept it as a callback so the bridge stays
-   *  agnostic to better-auth wiring. */
-  resolveTenantId: (userId: string) => Promise<string | null>;
-  /** Optional: append a webhook-driven event onto an existing session. When
-   *  unset, `InProcessSessionCreator.resume` is a no-op (older callers
-   *  don't depend on it; main-node wires it). */
+   *  agnostic to better-auth wiring. With `tenantId`, return it only while
+   *  the user is a member of that workspace. */
+  resolveTenantId: (userId: string, tenantId?: string) => Promise<string | null>;
+  /** Optional: append a webhook-driven event onto a session, new or existing.
+   *  When unset the event is only logged (older callers don't depend on it;
+   *  main-node wires it). */
   appendUserEvent?: AppendUserEventHook;
   /** Attach the agent's own memory store (per its memory mode) to a session
    *  this bridge creates. Must not throw. */
@@ -109,12 +114,41 @@ export interface NodeInstallBridgeOpts {
   prepareAgentSnapshot?: <A extends Record<string, unknown>>(tenantId: string, vaultIds: string[], agent: A) => Promise<A>;
 }
 
+/** The workspace an integration acts in. Rows written before publications
+ *  recorded one fall back to the user's first workspace. */
+async function workspaceFor(
+  opts: NodeInstallBridgeOpts,
+  input: { userId: string; tenantId?: string },
+): Promise<string> {
+  const resolved = await opts.resolveTenantId(input.userId, input.tenantId || undefined);
+  if (resolved) return resolved;
+  throw new Error(
+    input.tenantId ? "the publisher is no longer a member of this workspace" : "user has no tenant",
+  );
+}
+
 export class NodeInstallBridge implements InstallBridge {
   constructor(private readonly opts: NodeInstallBridgeOpts) {}
+
+  /** The callback only carries the signed state, and the publisher may have
+   *  left the workspace since. Check before the provider hands out a token. */
+  private async assertPublisherIsMember(
+    provider: "linear" | "github" | "slack",
+    state: string,
+    containers: ReturnType<NodeInstallBridge["buildContainers"]>,
+  ): Promise<void> {
+    // A bad state is the provider's to report.
+    const { publicationId } = await containers.linear.jwt
+      .verify<{ publicationId?: string }>(state)
+      .catch(() => ({ publicationId: undefined }));
+    const pub = publicationId ? await containers[provider].publications.get(publicationId) : null;
+    if (pub) await workspaceFor(this.opts, pub);
+  }
 
   async continueInstall(args: ContinueInstallArgs): Promise<ContinueInstallResult> {
     const containers = this.buildContainers();
     const { jwt } = containers.linear;
+    await this.assertPublisherIsMember(args.provider, args.state ?? "", containers);
 
     if (args.provider === "linear") {
       const provider = new LinearProvider(containers.linear, {
@@ -209,7 +243,11 @@ export class NodeInstallBridge implements InstallBridge {
     });
     if (result.kind !== "complete") throw new Error("unexpected install result");
     const statePayload = await jwt.verify<{ returnUrl: string }>(stateRaw);
-    return { publicationId: result.publicationId, returnUrl: statePayload.returnUrl };
+    return {
+      publicationId: result.publicationId,
+      returnUrl: statePayload.returnUrl,
+      ...(result.capabilityProbe ? { capabilityProbe: result.capabilityProbe } : {}),
+    };
   }
 
   async refreshGithubVault(
@@ -238,11 +276,13 @@ export class NodeInstallBridge implements InstallBridge {
     const fresh = parseInstallationTokenResponse(tokRes.body);
     await container.vaults.rotateBearerToken({
       userId: args.userId,
+      tenantId: installation.tenantId,
       vaultId: args.vaultId,
       newBearerToken: fresh.token,
     });
     await container.vaults.rotateCapCliToken({
       userId: args.userId,
+      tenantId: installation.tenantId,
       vaultId: args.vaultId,
       cliId: "gh",
       newToken: fresh.token,
@@ -331,6 +371,7 @@ export class NodeInstallBridge implements InstallBridge {
       }
       const result = await provider.startInstall({
         userId: body.userId as string,
+        tenantId: body.tenantId as string | undefined,
         agentId: body.agentId as string,
         environmentId: body.environmentId as string,
         mode: "full",
@@ -361,7 +402,9 @@ export class NodeInstallBridge implements InstallBridge {
       try {
         const result = await provider.continueInstall({
           publicationId: null,
-          payload: { kind: "submit_credentials", ...body },
+          // `kind` last: this body comes from a public page, and another
+          // kind would skip the form token check.
+          payload: { ...body, kind: "submit_credentials" },
         });
         if (result.kind !== "step" || result.step !== "install_link") {
           return jsonResp(500, { error: "unexpected continue result", result });
@@ -407,6 +450,7 @@ export class NodeInstallBridge implements InstallBridge {
       try {
         const r = await providers.linear.startPublication({
           userId: body.userId as string,
+          tenantId: body.tenantId as string | undefined,
           agentId: body.agentId as string,
           environmentId: body.environmentId as string,
           persona: {
@@ -415,17 +459,44 @@ export class NodeInstallBridge implements InstallBridge {
           },
           returnUrl: body.returnUrl as string,
         });
-        return jsonResp(200, {
-          publication_id: r.publicationId,
-          callback_url: r.callbackUrl,
-          webhook_url: r.webhookUrl,
-          suggested_app_name: r.suggestedAppName,
-          suggested_avatar_url: r.suggestedAvatarUrl,
-          return_url: r.returnUrl,
-        });
+        return jsonResp(200, publicationShellBody(r));
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
         return jsonResp(400, { error: "create_publication_failed", details: msg });
+      }
+    }
+
+    // Resume an unfinished install on its existing row. The route has already
+    // checked who owns it; the provider checks again.
+    if (args.mode === "form-token") {
+      if (!body.publicationId || !body.userId) {
+        return jsonResp(400, { error: "publicationId, userId required" });
+      }
+      try {
+        if (args.provider === "linear") {
+          const r = await providers.linear.resumePublication({
+            publicationId: body.publicationId as string,
+            userId: body.userId as string,
+            returnUrl: (body.returnUrl as string | undefined) ?? "",
+          });
+          return jsonResp(200, publicationShellBody(r));
+        }
+        const result = await provider.continueInstall({
+          publicationId: null,
+          payload: {
+            kind: "reissue_form_token",
+            publicationId: body.publicationId,
+            userId: body.userId,
+            returnUrl: body.returnUrl ?? "",
+          },
+        });
+        if (result.kind !== "step" || result.step !== "credentials_form") {
+          return jsonResp(500, { error: "unexpected reissue result", result });
+        }
+        return jsonResp(200, result.data);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        return jsonResp(400, { error: "reissue_failed", details: msg });
       }
     }
 
@@ -478,6 +549,7 @@ export class NodeInstallBridge implements InstallBridge {
       try {
         const r = await providers.linear.installPersonalToken({
           userId: body.userId as string,
+          tenantId: body.tenantId as string | undefined,
           agentId: body.agentId as string,
           environmentId: body.environmentId as string,
           persona: {
@@ -494,6 +566,42 @@ export class NodeInstallBridge implements InstallBridge {
     }
 
     return jsonResp(400, { error: `unknown mode: ${args.mode}` });
+  }
+
+  async describeInstallForm(args: {
+    provider: "github" | "slack";
+    formToken: string;
+  }): Promise<InstallFormDetails> {
+    const { [args.provider]: provider } = buildNodeProvidersForRequest(this, this.opts.gatewayOrigin);
+    const form = await this.buildContainers().linear.jwt.verify<{
+      kind?: string;
+      publicationId?: string;
+      userId?: string;
+      returnUrl?: string;
+    }>(args.formToken);
+    if (form.kind !== `${args.provider}.pub.form`) throw new Error("this link is for another kind of setup");
+    // Resuming reads everything off the publication, and refuses an install
+    // that has already finished or was cancelled.
+    const { data } = (await provider.continueInstall({
+      publicationId: null,
+      payload: {
+        kind: "reissue_form_token",
+        publicationId: form.publicationId,
+        userId: form.userId,
+        returnUrl: form.returnUrl,
+      },
+    })) as { data: Record<string, unknown> };
+    return {
+      personaName: String(data.suggestedAppName),
+      callbackUrl: String(data.callbackUrl ?? data.setupUrl),
+      webhookUrl: String(data.webhookUrl),
+      manifestLaunchUrl: (data.manifestLaunchUrl as string | undefined) ?? null,
+    };
+  }
+
+  async prepareGithubManifest(formToken: string) {
+    await this.describeInstallForm({ provider: "github", formToken });
+    return buildNodeProvidersForRequest(this, this.opts.gatewayOrigin).github.prepareManifestForm(formToken);
   }
 
   // ─── Container builders (per-call; cheap) ──────────────────────────
@@ -558,8 +666,7 @@ class InProcessSessionCreator implements SessionCreator {
   constructor(private readonly opts: NodeInstallBridgeOpts) {}
 
   async create(input: CreateSessionInput): Promise<{ sessionId: SessionId }> {
-    const tenantId = await this.opts.resolveTenantId(input.userId);
-    if (!tenantId) throw new Error("user has no tenant");
+    const tenantId = await workspaceFor(this.opts, input);
     const agentRow = await this.opts.agents.get({ tenantId, agentId: input.agentId });
     if (!agentRow) throw new Error("agent not found in tenant");
     // Strip tenant_id like internal.ts does so the snapshot shape matches.
@@ -575,6 +682,17 @@ class InProcessSessionCreator implements SessionCreator {
       agentBase.system = existing + sep + input.additionalSystemPrompt;
     }
 
+    // The provider's own MCP server (Slack / Linear / GitHub). Without it the
+    // session holds the vault but the model sees none of the provider's tools.
+    // A server the agent already declares under that name wins.
+    const injected = injectMcpServersIntoSnapshot(agentBase as unknown as AgentConfig, input.mcpServers);
+    const snapshotBase: Record<string, unknown> = {
+      ...injected,
+      mcp_servers: injected.mcp_servers?.filter(
+        (server, i, all) => all.findIndex((other) => other.name === server.name) === i,
+      ),
+    };
+
     // Self-host agents always run on local-runtime. We use a synthetic env
     // snapshot rather than reading from environments-store; main-node
     // accepts any environment_id today (loadEnvironment returns a synthetic
@@ -583,8 +701,8 @@ class InProcessSessionCreator implements SessionCreator {
     const envSnapshot = { id: input.environmentId, runtime: "local", sandbox_template: null };
     const meta = Object.keys(input.metadata ?? {}).length === 0 ? undefined : input.metadata;
     const agentSnapshot = this.opts.prepareAgentSnapshot && input.vaultIds.length > 0
-      ? await this.opts.prepareAgentSnapshot(tenantId, [...input.vaultIds], agentBase).catch(() => agentBase)
-      : agentBase;
+      ? await this.opts.prepareAgentSnapshot(tenantId, [...input.vaultIds], snapshotBase).catch(() => snapshotBase)
+      : snapshotBase;
     const { session } = await this.opts.sessions.create({
       tenantId,
       agentId: input.agentId,
@@ -613,18 +731,25 @@ class InProcessSessionCreator implements SessionCreator {
       metadata: meta as Record<string, unknown> | undefined,
       principalId: input.userId,
     });
+    // The event that opened the session. If it cannot be stored the session
+    // is useless, so take it back and let the provider release its claim.
+    try {
+      await this.appendEvent(session.id, tenantId, input.agentId, input.initialEvent);
+    } catch (err) {
+      await this.opts.sessions
+        .delete({ tenantId, sessionId: session.id })
+        .catch((cleanupErr: unknown) =>
+          log.warn(
+            { op: "install_bridge.create.cleanup_failed", session_id: session.id, err: String(cleanupErr) },
+            "could not remove a session whose first event failed",
+          ),
+        );
+      throw err;
+    }
     return { sessionId: session.id as SessionId };
   }
 
-  async resume(userId: UserId, sessionId: SessionId, event: SessionEventInput): Promise<void> {
-    if (!this.opts.appendUserEvent) {
-      // Bridge wired without an append hook (e.g. unit tests).
-      log.warn(
-        { op: "install_bridge.resume.no_hook", session_id: sessionId, user_id: userId },
-        "session resume invoked but appendUserEvent hook is not wired",
-      );
-      return;
-    }
+  async resume(_userId: UserId, sessionId: SessionId, event: SessionEventInput): Promise<void> {
     // Resolve session + agent so the harness gets the right (sid, tenantId,
     // agentId) tuple. 404/410 surface to the provider's webhook handler,
     // which logs and returns 200 (webhook contract — never re-deliver).
@@ -636,18 +761,35 @@ class InProcessSessionCreator implements SessionCreator {
       agentId: session.agent_id,
     });
     if (!agentRow) throw new Error(`agent_gone: ${session.agent_id}`);
+    await this.appendEvent(sessionId, session.tenant_id, agentRow.id, event);
+  }
 
+  private async appendEvent(
+    sessionId: string,
+    tenantId: string,
+    agentId: string,
+    event: SessionEventInput,
+  ): Promise<void> {
+    if (!this.opts.appendUserEvent) {
+      // Bridge wired without an append hook (e.g. unit tests).
+      log.warn(
+        { op: "install_bridge.append.no_hook", session_id: sessionId },
+        "integration event received but appendUserEvent hook is not wired",
+      );
+      return;
+    }
     // SessionEventInput from integrations-core is structurally a SessionEvent
     // (type + content). Translation rule: webhook events normalize to a
     // user.message with the provider's pre-formatted markdown body. Provider
     // metadata (publicationId, issueId, etc.) rides under metadata.linear /
     // .github / .slack — same shape CF passes through SessionDO.append.
     const userMsg = {
+      ...(event.id ? { id: event.id } : {}),
       type: "user.message",
       content: event.content,
       ...(event.metadata ? { metadata: event.metadata } : {}),
     } as unknown as UserMessageEvent;
-    await this.opts.appendUserEvent(sessionId, session.tenant_id, agentRow.id, userMsg);
+    await this.opts.appendUserEvent(sessionId, tenantId, agentId, userMsg);
   }
 }
 
@@ -657,8 +799,7 @@ class InProcessVaultManager implements VaultManager {
   async createCredentialForUser(
     input: CreateCredentialInput,
   ): Promise<{ vaultId: string; credentialId: string }> {
-    const tenantId = await this.opts.resolveTenantId(input.userId);
-    if (!tenantId) throw new Error("user has no tenant");
+    const tenantId = await workspaceFor(this.opts, input);
     const vault = await this.opts.vaults.create({ tenantId, name: input.vaultName });
     const cred = await this.opts.credentials.create({
       tenantId,
@@ -677,8 +818,7 @@ class InProcessVaultManager implements VaultManager {
   async addCapCliCredential(
     input: CreateCapCliInput,
   ): Promise<{ vaultId: string; credentialId: string }> {
-    const tenantId = await this.opts.resolveTenantId(input.userId);
-    if (!tenantId) throw new Error("user has no tenant");
+    const tenantId = await workspaceFor(this.opts, input);
     let vaultId = input.vaultId;
     if (!vaultId) {
       const v = await this.opts.vaults.create({ tenantId, name: input.vaultName });
@@ -703,10 +843,11 @@ class InProcessVaultManager implements VaultManager {
 
   async rotateBearerToken(input: {
     userId: string;
+    tenantId?: string;
     vaultId: string;
     newBearerToken: string;
   }): Promise<boolean> {
-    const tenantId = await this.opts.resolveTenantId(input.userId);
+    const tenantId = await this.opts.resolveTenantId(input.userId, input.tenantId || undefined);
     if (!tenantId) return false;
     const list = await this.opts.credentials.list({ tenantId, vaultId: input.vaultId });
     const target = list.find((c) => c.auth?.type === "static_bearer");
@@ -722,11 +863,12 @@ class InProcessVaultManager implements VaultManager {
 
   async rotateCapCliToken(input: {
     userId: string;
+    tenantId?: string;
     vaultId: string;
     cliId: string;
     newToken: string;
   }): Promise<boolean> {
-    const tenantId = await this.opts.resolveTenantId(input.userId);
+    const tenantId = await this.opts.resolveTenantId(input.userId, input.tenantId || undefined);
     if (!tenantId) return false;
     const list = await this.opts.credentials.list({ tenantId, vaultId: input.vaultId });
     const target = list.find(
@@ -771,6 +913,88 @@ export function buildNodeProvidersForRequest(
   };
 }
 
+/**
+ * In-process forwarder for the package's `installProxy` deps. Each subpath
+ * (e.g. "linear/publications/start-a1") routes to bridge.startInstallation.
+ * Mirrors apps/main/src/routes/integrations.ts but skips the
+ * INTEGRATIONS.fetch hop.
+ *
+ * Linear's publication-first endpoints use distinct subpath shapes:
+ *   - POST  linear/publications                       → mode='create-publication'
+ *   - PATCH linear/publications/<id>/credentials      → mode='submit-credentials-pub'
+ * Resuming an unfinished install, any provider:
+ *   - POST  <provider>/publications/<id>/form-token    → mode='form-token'
+ * Slack/GitHub continue using the legacy /start-a1, /credentials,
+ * /handoff-link variants until they ship their own publication-first
+ * refactors.
+ */
+export function bridgeAsInstallProxy(bridge: NodeInstallBridge): InstallProxyForwarder {
+  return {
+    // Callers leave the method out for a POST (see InstallProxyForwarder).
+    async forward({ subpath, body, method = "POST" }) {
+      // Linear publication-first endpoints first — they share a subpath
+      // prefix with the legacy ones so order matters.
+      const newPub = /^linear\/publications$/.exec(subpath);
+      if (newPub && method === "POST") {
+        const result = await bridge.startInstallation({
+          provider: "linear",
+          mode: "create-publication",
+          body: (body ?? {}) as Record<string, unknown>,
+        });
+        return new Response(JSON.stringify(result.body), {
+          status: result.status,
+          headers: { "content-type": "application/json" },
+        });
+      }
+      const newCreds = /^linear\/publications\/([^/]+)\/credentials$/.exec(subpath);
+      if (newCreds && (method === "PATCH" || method === "POST")) {
+        const result = await bridge.startInstallation({
+          provider: "linear",
+          mode: "submit-credentials-pub",
+          body: { ...(body ?? {}), publicationId: newCreds[1] } as Record<string, unknown>,
+        });
+        return new Response(JSON.stringify(result.body), {
+          status: result.status,
+          headers: { "content-type": "application/json" },
+        });
+      }
+
+      const formToken = /^(linear|github|slack)\/publications\/([^/]+)\/form-token$/.exec(subpath);
+      if (formToken && method === "POST") {
+        const result = await bridge.startInstallation({
+          provider: formToken[1] as "linear" | "github" | "slack",
+          mode: "form-token",
+          body: { ...(body ?? {}), publicationId: decodeURIComponent(formToken[2]) } as Record<string, unknown>,
+        });
+        return new Response(JSON.stringify(result.body), {
+          status: result.status,
+          headers: { "content-type": "application/json" },
+        });
+      }
+
+      const m = /^([^/]+)\/publications\/(start-a1|credentials|handoff-link|personal-token)$/.exec(
+        subpath,
+      );
+      if (!m) {
+        return new Response(
+          JSON.stringify({ error: `unsupported install proxy subpath: ${subpath}` }),
+          { status: 400, headers: { "content-type": "application/json" } },
+        );
+      }
+      const [, provider, mode] = m;
+      const result = await bridge.startInstallation({
+        provider: provider as "linear" | "github" | "slack",
+        mode: mode as "start-a1" | "credentials" | "handoff-link" | "personal-token",
+        body: (body ?? {}) as Record<string, unknown>,
+      });
+      return new Response(JSON.stringify(result.body), {
+        status: result.status,
+        headers: { "content-type": "application/json" },
+      });
+    },
+  };
+}
+
 // ─── Wire-shape helpers ────────────────────────────────────────────────
 //
 // Replicate apps/integrations/src/routes/{linear,github,slack}/publications.ts
@@ -778,6 +1002,24 @@ export function buildNodeProvidersForRequest(
 
 function jsonResp(status: number, body: Record<string, unknown>): StartInstallationResult {
   return { status, body };
+}
+
+function publicationShellBody(r: {
+  publicationId: string;
+  callbackUrl: string;
+  webhookUrl: string;
+  suggestedAppName: string;
+  suggestedAvatarUrl: string | null;
+  returnUrl: string;
+}): Record<string, unknown> {
+  return {
+    publication_id: r.publicationId,
+    callback_url: r.callbackUrl,
+    webhook_url: r.webhookUrl,
+    suggested_app_name: r.suggestedAppName,
+    suggested_avatar_url: r.suggestedAvatarUrl,
+    return_url: r.returnUrl,
+  };
 }
 
 function requiredCredentialsKeys(provider: string): string[] {

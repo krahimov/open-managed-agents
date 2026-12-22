@@ -1,4 +1,4 @@
-import { and, desc, eq, inArray } from "drizzle-orm";
+import { and, desc, eq, inArray, ne } from "drizzle-orm";
 import {
   asBuilder,
   getAll,
@@ -217,7 +217,7 @@ export class SqlLinearPublicationRepo implements LinearPublicationRepo {
           signing_secret_cipher: signingSecretCipher,
           status: "awaiting_install",
         })
-        .where(eq(linear_publications.id, id)),
+        .where(and(eq(linear_publications.id, id), ne(linear_publications.status, "unpublished"))),
     );
   }
 
@@ -279,8 +279,10 @@ export class SqlLinearPublicationRepo implements LinearPublicationRepo {
   async bindInstallation(
     id: string,
     args: { installationId: string; vaultId: string | null },
-  ): Promise<void> {
-    await runOnce(
+  ): Promise<boolean> {
+    // Unpublished is final. The person may unpublish while the provider's
+    // callback is still running, so the check belongs in the write itself.
+    const bound = await getOne<{ id: string }>(
       this.db
         .update(linear_publications)
         .set({
@@ -288,8 +290,10 @@ export class SqlLinearPublicationRepo implements LinearPublicationRepo {
           vault_id: args.vaultId,
           status: "live",
         })
-        .where(eq(linear_publications.id, id)),
+        .where(and(eq(linear_publications.id, id), ne(linear_publications.status, "unpublished")))
+        .returning({ id: linear_publications.id }),
     );
+    return bound !== null;
   }
 
   async updateStatus(id: string, status: PublicationStatus): Promise<void> {
@@ -297,7 +301,7 @@ export class SqlLinearPublicationRepo implements LinearPublicationRepo {
       this.db
         .update(linear_publications)
         .set({ status })
-        .where(eq(linear_publications.id, id)),
+        .where(and(eq(linear_publications.id, id), ne(linear_publications.status, "unpublished"))),
     );
   }
 

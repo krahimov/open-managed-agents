@@ -179,19 +179,21 @@ export class InMemoryGitHubPublicationRepo
     publicationId: string;
     installationId: string;
     vaultId: string;
-  }): Promise<void> {
+  }): Promise<boolean> {
     const pub = await this.get(input.publicationId);
     if (!pub) {
       throw new Error(
         `bindInstallation: publication ${input.publicationId} not found`,
       );
     }
+    if (pub.status === "unpublished") return false;
     this.boundInstallations.set(input.publicationId, {
       installationId: input.installationId,
       vaultId: input.vaultId,
     });
     await this.updateStatus(input.publicationId, "live");
     this.vaultIds.set(input.publicationId, input.vaultId);
+    return true;
   }
 
   // Override get so bindInstallation's effect is visible to tests.
