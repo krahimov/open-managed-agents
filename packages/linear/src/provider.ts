@@ -52,6 +52,10 @@ export interface LinearContainer extends Container {
   linearIssueSessions: LinearIssueSessionRepo;
 }
 
+/** Unpublished is final: a callback that arrives late, or while the person
+ *  is unpublishing, must not bring the bot back. */
+const UNPUBLISHED_DURING_INSTALL =
+  "this agent was unpublished before the install finished; publish it again to start over";
 const OAUTH_STATE_TTL_SECONDS = 30 * 60; // 30 min — covers slow OAuth UX
 const PROVIDER_ID: ProviderId = "linear";
 
@@ -490,6 +494,7 @@ export class LinearProvider implements IntegrationProvider {
       // the existing publication.
       return { kind: "complete", publicationId: pub.id, returnUrl: state.returnUrl };
     }
+    if (pub.status === "unpublished") throw new Error(UNPUBLISHED_DURING_INSTALL);
 
     const credentials = await this.container.publications.getCredentials(input.publicationId);
     if (!credentials) {
@@ -518,6 +523,9 @@ export class LinearProvider implements IntegrationProvider {
     }
     const token = parseTokenResponse(tokenRes.body);
     const { viewer, organization } = await this.graphql.fetchViewerAndOrg(token.access_token);
+    if ((await this.container.publications.get(pub.id))?.status === "unpublished") {
+      throw new Error(UNPUBLISHED_DURING_INSTALL);
+    }
 
     // Installation insert. UNIQUE on (provider, workspace, kind, app_id)
     // catches retries that survived a previous partial flow — surface a
@@ -568,10 +576,15 @@ export class LinearProvider implements IntegrationProvider {
     // the installation row exists but the publication is still
     // 'awaiting_install'; the user re-running OAuth would hit the
     // `findByWorkspace` guard above and get a clear error.
-    await this.container.publications.bindInstallation(pub.id, {
+    const bound = await this.container.publications.bindInstallation(pub.id, {
       installationId: installation.id,
       vaultId,
     });
+    if (!bound) {
+      // Also frees the workspace: an active installation blocks the next one.
+      await this.container.installations.markRevoked(installation.id, this.container.clock.nowMs());
+      throw new Error(UNPUBLISHED_DURING_INSTALL);
+    }
 
     return { kind: "complete", publicationId: pub.id, returnUrl: state.returnUrl };
   }

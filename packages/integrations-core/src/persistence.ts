@@ -202,11 +202,13 @@ export interface LinearPublicationRepo extends PublicationRepo {
    * Bind the freshly-minted installation + vault onto the publication and
    * flip status to 'live'. Idempotent on retry: callers that re-enter the
    * callback (e.g. user double-clicked Install) get the same final state.
+   * Returns false, and writes nothing, when the publication has been
+   * unpublished in the meantime.
    */
   bindInstallation(
     id: string,
     args: { installationId: string; vaultId: string | null },
-  ): Promise<void>;
+  ): Promise<boolean>;
 }
 
 export interface NewAppCredentials {

@@ -118,12 +118,14 @@ export interface GitHubPublicationRepo extends PublicationRepo {
    * After install callback completes: bind the just-created installation_id
    * + vault_id onto the publication and flip status='live'. Idempotent —
    * re-running with the same arguments is a no-op (still flips status).
+   * Returns false, and writes nothing, when the publication has been
+   * unpublished in the meantime.
    */
   bindInstallation(input: {
     publicationId: string;
     installationId: string;
     vaultId: string;
-  }): Promise<void>;
+  }): Promise<boolean>;
 
   /**
    * Lookup by the pre-allocated `app_oma_id`. The webhook receiver's primary

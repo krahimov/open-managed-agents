@@ -76,6 +76,8 @@ import type { GitHubIssueSessionRepo, GitHubPublicationRepo } from "./ports";
 // App on GitHub, download the .pem, paste 4-5 fields back. The previous
 // 30-min cap was tight once the manifest tab + install grant were added.
 const OAUTH_STATE_TTL_SECONDS = 60 * 60;
+const UNPUBLISHED_DURING_INSTALL =
+  "this agent was unpublished before the install finished; publish it again to start over";
 const PROVIDER_ID: ProviderId = "github";
 
 /**
@@ -524,6 +526,7 @@ export class GitHubProvider implements IntegrationProvider {
     if (pub.status === "live" && pub.installationId && pub.installationId !== "") {
       return { kind: "complete", publicationId: pub.id };
     }
+    if (pub.status === "unpublished") throw new Error(UNPUBLISHED_DURING_INSTALL);
 
     const credState = await this.container.publications.getCredentialState(publicationId);
     if (!credState || !credState.appId || !credState.appSlug || !credState.botLogin) {
@@ -558,6 +561,7 @@ export class GitHubProvider implements IntegrationProvider {
     }
     const token = parseInstallationTokenResponse(tokRes.body);
     const installDetail = await this.api.getInstallation(appJwt, installationId);
+    await this.assertNotUnpublished(pub.id);
 
     // Write the github_installations row (still needed for current
     // installations.* read paths). tenantId comes from the publication
@@ -610,16 +614,27 @@ export class GitHubProvider implements IntegrationProvider {
     // Bind everything back onto the publication row, flipping status='live'.
     // Done last so an early failure leaves the row resumable (status stays
     // at awaiting_install with credentials still on the row).
-    await this.container.publications.bindInstallation({
+    const bound = await this.container.publications.bindInstallation({
       publicationId: pub.id,
       installationId: installation.id,
       vaultId,
     });
+    if (!bound) {
+      await this.container.installations.markRevoked(installation.id, this.container.clock.nowMs());
+      throw new Error(UNPUBLISHED_DURING_INSTALL);
+    }
 
     // Keep github_apps.publicationId in sync (transitional dual-write).
     await this.container.githubApps.setPublicationId(state.appOmaId, pub.id);
 
     return { kind: "complete", publicationId: pub.id };
+  }
+
+  /** Unpublished is final: a callback that arrives late, or while the person
+   *  is unpublishing, must not bring the bot back. */
+  private async assertNotUnpublished(publicationId: string): Promise<void> {
+    const pub = await this.container.publications.get(publicationId);
+    if (pub?.status === "unpublished") throw new Error(UNPUBLISHED_DURING_INSTALL);
   }
 
   private publicationCallbackUri(publicationId: string): string {
@@ -740,6 +755,7 @@ export class GitHubProvider implements IntegrationProvider {
     if (state.kind !== "github.manifest.state") {
       throw new Error("manifest callback: invalid state kind");
     }
+    await this.assertNotUnpublished(state.publicationId);
 
     // Exchange code for App credentials. GitHub invalidates `code` after
     // first use, so retries on failure must restart the manifest flow.
