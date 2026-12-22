@@ -206,6 +206,20 @@ function resolveRouter(
   return typeof arg === "function" ? arg(c) : arg;
 }
 
+/** A cancellation frame for a queued input, or null while it may still run. */
+async function cancelledInputFrame(router: SessionRouter, sessionId: string, eventId: string): Promise<string | null> {
+  try {
+    const res = await router.getPending(sessionId, { rawSearch: "?include_cancelled=true" });
+    const rows = (JSON.parse(res.body) as { data?: Array<{ event_id?: string; cancelled_at?: number | null }> }).data ?? [];
+    const row = rows.find((r) => r.event_id === eventId && r.cancelled_at != null);
+    return row
+      ? JSON.stringify({ type: "system.user_message_cancelled", event_id: eventId, cancelled_at: row.cancelled_at })
+      : null;
+  } catch {
+    return null;
+  }
+}
+
 function mapSessionError(c: Context, err: unknown): Response {
   if (err instanceof SessionNotFoundError) return c.json({ error: "Session not found" }, 404);
   if (err instanceof SessionResourceNotFoundError) return c.json({ error: "Resource not found" }, 404);
@@ -1005,9 +1019,9 @@ export function buildSessionRoutes(deps: SessionRoutesDeps) {
         };
         try {
           for await (const frame of handle) {
-            let parsed: { type?: string; id?: string } | null = null;
+            let parsed: { type?: string; id?: string; event_id?: string } | null = null;
             try {
-              parsed = JSON.parse(frame.data) as { type?: string; id?: string };
+              parsed = JSON.parse(frame.data) as { type?: string; id?: string; event_id?: string };
             } catch {
               /* ignore */
             }
@@ -1018,6 +1032,22 @@ export function buildSessionRoutes(deps: SessionRoutesDeps) {
               if (parsed?.type === "user.message" && parsed.id === userMessageId) {
                 inTurn = true;
                 controller.enqueue(enc.encode(`${eventLine}data: ${frame.data}\n\n`));
+                continue;
+              }
+              // Cancelled while queued (interrupt, archive): no turn will
+              // follow, so this is the last thing there is to say.
+              let cancelled = parsed?.type === "system.user_message_cancelled" && parsed.event_id === userMessageId
+                ? frame.data
+                : null;
+              // The cancellation frame is live only. When another replica
+              // handled the interrupt, the idle it caused is the cue to look.
+              if (!cancelled && parsed?.type === "session.status_idle") {
+                cancelled = await cancelledInputFrame(router, id, userMessageId);
+              }
+              if (cancelled) {
+                controller.enqueue(enc.encode(`event: system.user_message_cancelled\ndata: ${cancelled}\n\n`));
+                closeOnce();
+                return;
               }
               continue;
             }
