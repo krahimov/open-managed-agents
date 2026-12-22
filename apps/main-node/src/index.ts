@@ -176,6 +176,7 @@ import {
 import { OmaVaultResolver } from "@open-managed-agents/oma-cap-adapter";
 import { NodeSessionRouter, publishCancelledInputs } from "./lib/node-session-router.js";
 import { readSessionState } from "./lib/session-state.js";
+import { AmbientOccurrenceClaims } from "./lib/ambient-occurrence-claims.js";
 import { turnSettlement } from "./lib/turn-settlement.js";
 import { buildEvalSandboxFetcher } from "./lib/eval-sandbox-fetcher.js";
 import {
@@ -4142,7 +4143,10 @@ desktopGateway.attach(httpServer as import("node:http").Server);
 // applied) webhook-events retention. Linear dispatch is left un-wired here
 // because main-node doesn't construct a LinearProvider; pass `linearSweeper`
 // when an in-process gateway lands.
+const ambientOccurrenceClaims = new AmbientOccurrenceClaims(sql, dialect);
+await ambientOccurrenceClaims.ensureSchema();
 const ambientDispatcher = new NodeAmbientDispatcher({
+  claims: ambientOccurrenceClaims,
   resolveEnvironment: async (tenantId, environmentId) => {
     const environment = await environmentsService.get({ tenantId, environmentId });
     return environment ? toEnvironmentConfig(environment) : null;
