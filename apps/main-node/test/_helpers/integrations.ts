@@ -186,7 +186,7 @@ export async function slackInstallUpToOAuth(
 
 export type Provider = "slack" | "github" | "linear";
 
-const PEM = generateKeyPairSync("rsa", { modulusLength: 2048 }).privateKey.export({
+export const TEST_PEM = generateKeyPairSync("rsa", { modulusLength: 2048 }).privateKey.export({
   type: "pkcs8",
   format: "pem",
 }) as string;
@@ -241,7 +241,7 @@ export async function readyToCallBack(
     const creds = await api("POST", "/github/credentials", {
       formToken: body.formToken,
       appId: "42",
-      privateKey: PEM,
+      privateKey: TEST_PEM,
       webhookSecret: "whs",
     });
     const state = new URL(creds.body.url).searchParams.get("state")!;

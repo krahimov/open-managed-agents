@@ -11,6 +11,7 @@ import type {
   ContinueInstallArgs,
   ContinueInstallResult,
   InstallBridge,
+  InstallFormDetails,
   LinearMcpCredentialLookupArgs,
   LinearMcpCredentialLookupResult,
   RefreshGithubVaultArgs,
@@ -401,7 +402,9 @@ export class NodeInstallBridge implements InstallBridge {
       try {
         const result = await provider.continueInstall({
           publicationId: null,
-          payload: { kind: "submit_credentials", ...body },
+          // `kind` last: this body comes from a public page, and another
+          // kind would skip the form token check.
+          payload: { ...body, kind: "submit_credentials" },
         });
         if (result.kind !== "step" || result.step !== "install_link") {
           return jsonResp(500, { error: "unexpected continue result", result });
@@ -563,6 +566,42 @@ export class NodeInstallBridge implements InstallBridge {
     }
 
     return jsonResp(400, { error: `unknown mode: ${args.mode}` });
+  }
+
+  async describeInstallForm(args: {
+    provider: "github" | "slack";
+    formToken: string;
+  }): Promise<InstallFormDetails> {
+    const { [args.provider]: provider } = buildNodeProvidersForRequest(this, this.opts.gatewayOrigin);
+    const form = await this.buildContainers().linear.jwt.verify<{
+      kind?: string;
+      publicationId?: string;
+      userId?: string;
+      returnUrl?: string;
+    }>(args.formToken);
+    if (form.kind !== `${args.provider}.pub.form`) throw new Error("this link is for another kind of setup");
+    // Resuming reads everything off the publication, and refuses an install
+    // that has already finished or was cancelled.
+    const { data } = (await provider.continueInstall({
+      publicationId: null,
+      payload: {
+        kind: "reissue_form_token",
+        publicationId: form.publicationId,
+        userId: form.userId,
+        returnUrl: form.returnUrl,
+      },
+    })) as { data: Record<string, unknown> };
+    return {
+      personaName: String(data.suggestedAppName),
+      callbackUrl: String(data.callbackUrl ?? data.setupUrl),
+      webhookUrl: String(data.webhookUrl),
+      manifestLaunchUrl: (data.manifestLaunchUrl as string | undefined) ?? null,
+    };
+  }
+
+  async prepareGithubManifest(formToken: string) {
+    await this.describeInstallForm({ provider: "github", formToken });
+    return buildNodeProvidersForRequest(this, this.opts.gatewayOrigin).github.prepareManifestForm(formToken);
   }
 
   // ─── Container builders (per-call; cheap) ──────────────────────────
