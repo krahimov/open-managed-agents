@@ -172,7 +172,10 @@ export const BUILTIN_TOOLS: Array<{ name: string; group: BuiltinToolGroup; descr
   { name: "delete_ambient_rule", group: "triggers", description: "Delete one of this agent's triggers" },
 ];
 
-export type ToolOverride = "default" | "always_allow" | "always_ask" | "disabled";
+/** "enabled": on whatever the default is, with the default's permission (a
+ *  config entry that names no policy). Agents can arrive with it; the form
+ *  keeps it but does not offer it for other tools. */
+export type ToolOverride = "default" | "enabled" | "always_allow" | "always_ask" | "disabled";
 
 export type ReasoningLevelValue = ReasoningLevel;
 
@@ -227,6 +230,26 @@ export function engineLabel(harness: string | null | undefined): string {
 
 export function isSubscriptionHarness(harness: string): boolean {
   return (SUBSCRIPTION_HARNESSES as readonly string[]).includes(harness);
+}
+
+/** What a cloud agent runs on when no model was picked: a workspace without
+ *  model keys has none to pick, and the server may hold a key of its own. */
+export const DEFAULT_MODEL = "claude-sonnet-4-6";
+
+/** What keeps an MCP server from being saved, as the API checks it. A server
+ *  in `kept` (the agent already has it) passes as it is. */
+export function mcpServerProblem(
+  server: McpEntry & { stdio?: unknown },
+  kept: ReadonlyArray<{ name?: unknown; type?: unknown; url?: unknown }> = [],
+): { name?: string; url?: string } | null {
+  if (kept.some((k) => k.name === server.name && k.type === server.type && k.url === server.url)) return null;
+  const problem: { name?: string; url?: string } = {};
+  if (!server.name?.trim()) problem.name = "Give the server a name.";
+  const networked = server.type !== "stdio" && !server.stdio;
+  if (networked && !(/^https?:\/\//i.test(server.url ?? "") && URL.canParse(server.url))) {
+    problem.url = "Enter a full address that starts with https:// or http://.";
+  }
+  return problem.name || problem.url ? problem : null;
 }
 
 export const INITIAL_FORM = {

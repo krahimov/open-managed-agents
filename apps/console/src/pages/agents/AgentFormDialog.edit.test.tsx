@@ -313,3 +313,128 @@ describe("AgentFormDialog edit mode — engines", () => {
     expect((body._oma as Record<string, unknown> | undefined)?.harness).toBeUndefined();
   });
 });
+
+describe("AgentFormDialog edit mode: what a save keeps", () => {
+  const rename = () =>
+    fireEvent.change(screen.getByRole("textbox", { name: "Name" }), { target: { value: "Renamed" } });
+  const readOnly = {
+    type: "agent_toolset_20260401",
+    default_config: { enabled: false },
+    configs: [{ name: "read", enabled: true }],
+  };
+  const bare = (tools: unknown[]) =>
+    ({ ...agent, tools, mcp_servers: [], skills: [] }) as unknown as AgentRecord;
+
+  it("renaming a read-only agent leaves its tools exactly as they were", async () => {
+    const onSaved = vi.fn();
+    renderEdit({ onSaved, editAgent: bare([readOnly]) });
+    await settle();
+    rename();
+    expect((await saveAndRead(onSaved)).tools).toEqual([readOnly]);
+  });
+
+  it("keeps a tool that is on without a policy of its own when another tool changes", async () => {
+    const onSaved = vi.fn();
+    renderEdit({ onSaved, editAgent: bare([readOnly]) });
+    await settle();
+    fireEvent.click(screen.getByRole("tab", { name: /Tools/ }));
+    expect(screen.getByRole("combobox", { name: "Permission for read" })).toHaveTextContent("On · Allow");
+    fireEvent.keyDown(screen.getByRole("combobox", { name: "Permission for bash" }), { key: "Enter" });
+    fireEvent.click(await screen.findByRole("option", { name: "Ask first" }));
+    const tools = (await saveAndRead(onSaved)).tools as Array<{ default_config: { enabled: boolean }; configs: unknown[] }>;
+    expect(tools[0].default_config.enabled).toBe(false);
+    expect(tools[0].configs).toEqual([
+      { name: "read", enabled: true },
+      { name: "bash", enabled: true, permission_policy: { type: "always_ask" } },
+    ]);
+  });
+
+  it.each(["JSON", "YAML"])("a rename in %s keeps the model's speed", async (mode) => {
+    const onSaved = vi.fn();
+    renderEdit({ onSaved });
+    await settle();
+    fireEvent.click(screen.getByRole("radio", { name: mode }));
+    const editor = (await screen.findByRole("textbox", { name: `Agent config as ${mode}` })) as HTMLTextAreaElement;
+    fireEvent.change(editor, { target: { value: editor.value.replace("Triage Bot", "Renamed") } });
+    const body = await saveAndRead(onSaved);
+    expect(body.name).toBe("Renamed");
+    expect(body.model).toEqual({ id: "claude-sonnet-4-6", speed: "fast" });
+  });
+
+  it("looking at the config and back leaves a new trigger as it was typed", async () => {
+    renderEdit();
+    await settle();
+    fireEvent.click(screen.getByRole("tab", { name: /Triggers/ }));
+    fireEvent.click(await screen.findByRole("switch"));
+    fireEvent.change(screen.getByRole("textbox", { name: "Name" }), { target: { value: "Daily check" } });
+    for (const mode of ["YAML", "JSON", "Form"]) fireEvent.click(screen.getByRole("radio", { name: mode }));
+    expect(screen.getByRole("textbox", { name: "Name" })).toHaveValue("Daily check");
+
+    // An edit of the config reaches the form without costing the trigger either.
+    fireEvent.click(screen.getByRole("radio", { name: "JSON" }));
+    const editor = screen.getByRole("textbox", { name: "Agent config as JSON" }) as HTMLTextAreaElement;
+    fireEvent.change(editor, { target: { value: editor.value.replace("Triage Bot", "Renamed") } });
+    fireEvent.click(screen.getByRole("radio", { name: "Form" }));
+    expect(screen.getByRole("textbox", { name: "Name" })).toHaveValue("Daily check");
+    fireEvent.click(screen.getByRole("tab", { name: /Basics/ }));
+    expect(screen.getByRole("textbox", { name: "Name" })).toHaveValue("Renamed");
+  });
+});
+
+describe("AgentFormDialog edit mode: a version saved elsewhere meanwhile", () => {
+  const show = () => {
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const ui = (editAgent: AgentRecord) => (
+      <QueryClientProvider client={client}>
+        <MemoryRouter>
+          <AgentFormDialog open onClose={() => {}} editAgent={editAgent} allAgents={[]} customSkills={[]} modelCards={[modelCard]} runtimes={[]} />
+        </MemoryRouter>
+      </QueryClientProvider>
+    );
+    const view = render(ui(agent));
+    return (next: AgentRecord) => view.rerender(ui(next));
+  };
+  const instructions = () => screen.getByRole("textbox", { name: "Instructions" });
+  const v4: AgentRecord = { ...agent, version: 4, system: "You triage and label issues." };
+
+  it("keeps unsaved edits, still guarded by the version they started from, until asked to load the new one", async () => {
+    const refresh = show();
+    await settle();
+    fireEvent.change(instructions(), { target: { value: "unsaved" } });
+    refresh(v4);
+    expect(instructions()).toHaveValue("unsaved");
+    expect(screen.getByText("Version 4 was saved while you were editing")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Save changes" }));
+    await waitFor(() => expect(saved).toHaveLength(1));
+    expect(saved[0]).toMatchObject({ version: 3, system: "unsaved" });
+  });
+
+  it("loads the new version on request", async () => {
+    const refresh = show();
+    await settle();
+    fireEvent.change(instructions(), { target: { value: "unsaved" } });
+    refresh(v4);
+    fireEvent.click(screen.getByRole("button", { name: "Load version 4" }));
+    expect(instructions()).toHaveValue(v4.system);
+    expect(screen.queryByText(/was saved while you were editing/)).not.toBeInTheDocument();
+  });
+
+  it("follows the new version while nothing has been typed", async () => {
+    const refresh = show();
+    await settle();
+    refresh(v4);
+    expect(instructions()).toHaveValue(v4.system);
+  });
+});
+
+describe("AgentFormDialog edit mode: MCP servers", () => {
+  const odd = { name: "Bad Name", type: "url", url: "not-a-url" };
+
+  it("an odd server the agent already has does not block an unrelated edit", async () => {
+    const onSaved = vi.fn();
+    renderEdit({ onSaved, editAgent: { ...agent, mcp_servers: [odd] } as AgentRecord });
+    await settle();
+    fireEvent.change(screen.getByRole("textbox", { name: "Name" }), { target: { value: "Renamed" } });
+    expect((await saveAndRead(onSaved)).mcp_servers).toEqual([odd]);
+  });
+});

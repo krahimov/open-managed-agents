@@ -76,6 +76,10 @@ export function ToolsSection({ form, setForm }: { form: FormState; setForm: Form
     { value: "always_ask", label: "Ask first" },
     { value: "disabled", label: "Off" },
   ];
+  const inherited: (typeof overrideOptions)[number] = {
+    value: "enabled",
+    label: `On · ${form.toolDefaultPermission === "always_ask" ? "Ask first" : "Allow"}`,
+  };
   const setOverride = (name: string, v: ToolOverride) => {
     const next = { ...form.toolOverrides };
     if (v === "default") delete next[name];
@@ -141,7 +145,7 @@ export function ToolsSection({ form, setForm }: { form: FormState; setForm: Form
                     aria-label={`Permission for ${bt.name}`}
                     value={current}
                     onValueChange={(v) => setOverride(bt.name, v)}
-                    options={overrideOptions}
+                    options={current === "enabled" ? [inherited, ...overrideOptions] : overrideOptions}
                     size="sm"
                     // Tools on the default stay quiet; an exception keeps the
                     // control's edge, so overrides stand out when scanning.
@@ -494,12 +498,19 @@ export function McpSection({
   addMcpFromRegistry,
   updateMcp,
   removeMcp,
+  problems,
+  checks,
 }: {
   form: FormState;
   addMcp: () => void;
   addMcpFromRegistry: (entry: McpRegistryEntry) => void;
   updateMcp: (i: number, field: keyof McpEntry, val: string) => void;
   removeMcp: (i: number) => void;
+  /** Per server, what keeps it from being saved. */
+  problems: Array<{ name?: string; url?: string } | null>;
+  /** How often saving was stopped by one. Nothing is marked before that, so
+   *  a server is not called wrong while it is still being typed. */
+  checks: number;
 }) {
   const [pickerOpen, setPickerOpen] = useState(false);
   // One server is open for editing at a time. A server added by URL has
@@ -511,6 +522,13 @@ export function McpSection({
     if (n > count.current && !form.mcpServers[n - 1]?.url) setOpen(n - 1);
     count.current = n;
   }, [form.mcpServers]);
+  const shown = checks > 0 ? problems : [];
+  // Saving was stopped: open the first server that needs something.
+  useEffect(() => {
+    const first = checks > 0 ? problems.findIndex(Boolean) : -1;
+    if (first >= 0) setOpen(first);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [checks]);
   const addButtons = (size: "sm" | "default") => (
     <>
       <Popover open={pickerOpen} onOpenChange={setPickerOpen}>
@@ -613,7 +631,7 @@ export function McpSection({
                 {isOpen && (
                   <div className="animate-fade-in space-y-4 border-t border-border bg-bg-inset/60 px-3.5 pt-3.5 pb-4">
                     <div className="grid grid-cols-[minmax(0,1fr)_8rem] gap-3">
-                      <Field label="Name" hint="How the agent refers to it. Lowercase, no spaces.">
+                      <Field label="Name" hint="How the agent refers to it. Lowercase, no spaces." error={shown[i]?.name}>
                         <Input
                           id={`mcp-name-${i}`}
                           value={mcp.name}
@@ -627,7 +645,7 @@ export function McpSection({
                         <PickSelect value={mcp.type} onValueChange={(v) => updateMcp(i, "type", v)} options={TRANSPORT_OPTIONS} />
                       </Field>
                     </div>
-                    <Field label="URL">
+                    <Field label="URL" error={shown[i]?.url}>
                       <Input
                         id={`mcp-url-${i}`}
                         value={mcp.url}
