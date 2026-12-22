@@ -21,6 +21,7 @@ class FakeBucket {
   /** Runs once before the next PUT reaches the bucket. */
   beforePut: (() => void) | null = null;
   failPuts = false;
+  failGet: string | null = null;
 
   set(key: string, text: string) { this.objects.set(key, Buffer.from(text)); }
   text(key: string) { return this.objects.get(key)?.toString("utf8") ?? null; }
@@ -36,6 +37,7 @@ class FakeBucket {
         Contents: [...this.objects].filter(([k]) => k.startsWith(Prefix)).map(([Key, b]) => ({ Key, Size: b.byteLength, ETag: etag(b) })),
       })),
       GetObjectCommand: command(({ Key }) => {
+        if (Key === this.failGet) throw fail("ServiceUnavailable", 503);
         const b = this.objects.get(Key);
         if (!b) throw fail("NoSuchKey", 404);
         return { Body: b, ETag: etag(b) };
@@ -288,12 +290,8 @@ describe("memory store sync on a computer several sessions share", () => {
     expect(f.bucket.text("store-1/note.md")).toBe("from-a\nfrom-b\n");
   });
 
-  // A plain session box has no /var/lib/oma its user may write to.
-  it.each([
-    ["agent", "/var/lib/oma"],
-    ["session", "/tmp/oma"],
-  ] as const)("does not bring back files an earlier release left on the box, and keeps them aside (%s scope)", async (scope, base) => {
-    const f = fixture(scope);
+  it("does not bring back files an earlier release left on the box, and keeps them aside", async () => {
+    const f = fixture("agent");
     f.bucket.set("store-1/note.md", "v1");
     // The box as the previous release left it: files, and no record of them.
     const a = f.adapter();
@@ -302,6 +300,24 @@ describe("memory store sync on a computer several sessions share", () => {
     await a.exec("true");
     expect([...f.bucket.objects.keys()]).toEqual(["store-1/note.md"]);
     expect(f.sb().isFile("/mnt/memory/notes/deleted.md")).toBe(false);
-    expect(f.sb().readText(`${base}/memory-set-aside/notes/deleted.md`)).toBe("gone\n");
+    expect(f.sb().readText("/var/lib/oma/memory-set-aside/notes/deleted.md")).toBe("gone\n");
+  });
+
+  // A session box starts with an empty mount, so only a first pull that
+  // stopped partway leaves files without a record. Its user may not be able
+  // to write to /var/lib/oma.
+  it("sets files of an interrupted first pull aside under /tmp on a session box", async () => {
+    const f = fixture("session");
+    f.bucket.set("store-1/a.md", "a");
+    f.bucket.set("store-1/b.md", "b");
+    f.bucket.failGet = "store-1/b.md";
+    const a = f.adapter();
+    await expect(f.mount(a)).rejects.toThrow();
+    f.bucket.failGet = null;
+    f.bucket.objects.delete("store-1/a.md");
+    await a.exec("true");
+    expect([...f.bucket.objects.keys()]).toEqual(["store-1/b.md"]);
+    expect(f.sb().isFile("/mnt/memory/notes/a.md")).toBe(false);
+    expect(f.sb().readText("/tmp/oma/memory-set-aside/notes/a.md")).toBe("a");
   });
 });
