@@ -66,9 +66,11 @@ import type { VaultService } from "@open-managed-agents/vaults-store";
 import type { CredentialService } from "@open-managed-agents/credentials-store";
 import type { SessionService } from "@open-managed-agents/sessions-store";
 import type { AgentService } from "@open-managed-agents/agents-store";
-import type {
-  SessionEvent,
-  UserMessageEvent,
+import {
+  injectMcpServersIntoSnapshot,
+  type AgentConfig,
+  type SessionEvent,
+  type UserMessageEvent,
 } from "@open-managed-agents/shared";
 import { getLogger } from "@open-managed-agents/observability";
 
@@ -97,9 +99,9 @@ export interface NodeInstallBridgeOpts {
    *  table for this; we accept it as a callback so the bridge stays
    *  agnostic to better-auth wiring. */
   resolveTenantId: (userId: string) => Promise<string | null>;
-  /** Optional: append a webhook-driven event onto an existing session. When
-   *  unset, `InProcessSessionCreator.resume` is a no-op (older callers
-   *  don't depend on it; main-node wires it). */
+  /** Optional: append a webhook-driven event onto a session, new or existing.
+   *  When unset the event is only logged (older callers don't depend on it;
+   *  main-node wires it). */
   appendUserEvent?: AppendUserEventHook;
   /** Attach the agent's own memory store (per its memory mode) to a session
    *  this bridge creates. Must not throw. */
@@ -607,6 +609,17 @@ class InProcessSessionCreator implements SessionCreator {
       agentBase.system = existing + sep + input.additionalSystemPrompt;
     }
 
+    // The provider's own MCP server (Slack / Linear / GitHub). Without it the
+    // session holds the vault but the model sees none of the provider's tools.
+    // A server the agent already declares under that name wins.
+    const injected = injectMcpServersIntoSnapshot(agentBase as unknown as AgentConfig, input.mcpServers);
+    const snapshotBase: Record<string, unknown> = {
+      ...injected,
+      mcp_servers: injected.mcp_servers?.filter(
+        (server, i, all) => all.findIndex((other) => other.name === server.name) === i,
+      ),
+    };
+
     // Self-host agents always run on local-runtime. We use a synthetic env
     // snapshot rather than reading from environments-store; main-node
     // accepts any environment_id today (loadEnvironment returns a synthetic
@@ -615,8 +628,8 @@ class InProcessSessionCreator implements SessionCreator {
     const envSnapshot = { id: input.environmentId, runtime: "local", sandbox_template: null };
     const meta = Object.keys(input.metadata ?? {}).length === 0 ? undefined : input.metadata;
     const agentSnapshot = this.opts.prepareAgentSnapshot && input.vaultIds.length > 0
-      ? await this.opts.prepareAgentSnapshot(tenantId, [...input.vaultIds], agentBase).catch(() => agentBase)
-      : agentBase;
+      ? await this.opts.prepareAgentSnapshot(tenantId, [...input.vaultIds], snapshotBase).catch(() => snapshotBase)
+      : snapshotBase;
     const { session } = await this.opts.sessions.create({
       tenantId,
       agentId: input.agentId,
@@ -645,18 +658,25 @@ class InProcessSessionCreator implements SessionCreator {
       metadata: meta as Record<string, unknown> | undefined,
       principalId: input.userId,
     });
+    // The event that opened the session. If it cannot be stored the session
+    // is useless, so take it back and let the provider release its claim.
+    try {
+      await this.appendEvent(session.id, tenantId, input.agentId, input.initialEvent);
+    } catch (err) {
+      await this.opts.sessions
+        .delete({ tenantId, sessionId: session.id })
+        .catch((cleanupErr: unknown) =>
+          log.warn(
+            { op: "install_bridge.create.cleanup_failed", session_id: session.id, err: String(cleanupErr) },
+            "could not remove a session whose first event failed",
+          ),
+        );
+      throw err;
+    }
     return { sessionId: session.id as SessionId };
   }
 
-  async resume(userId: UserId, sessionId: SessionId, event: SessionEventInput): Promise<void> {
-    if (!this.opts.appendUserEvent) {
-      // Bridge wired without an append hook (e.g. unit tests).
-      log.warn(
-        { op: "install_bridge.resume.no_hook", session_id: sessionId, user_id: userId },
-        "session resume invoked but appendUserEvent hook is not wired",
-      );
-      return;
-    }
+  async resume(_userId: UserId, sessionId: SessionId, event: SessionEventInput): Promise<void> {
     // Resolve session + agent so the harness gets the right (sid, tenantId,
     // agentId) tuple. 404/410 surface to the provider's webhook handler,
     // which logs and returns 200 (webhook contract — never re-deliver).
@@ -668,7 +688,23 @@ class InProcessSessionCreator implements SessionCreator {
       agentId: session.agent_id,
     });
     if (!agentRow) throw new Error(`agent_gone: ${session.agent_id}`);
+    await this.appendEvent(sessionId, session.tenant_id, agentRow.id, event);
+  }
 
+  private async appendEvent(
+    sessionId: string,
+    tenantId: string,
+    agentId: string,
+    event: SessionEventInput,
+  ): Promise<void> {
+    if (!this.opts.appendUserEvent) {
+      // Bridge wired without an append hook (e.g. unit tests).
+      log.warn(
+        { op: "install_bridge.append.no_hook", session_id: sessionId },
+        "integration event received but appendUserEvent hook is not wired",
+      );
+      return;
+    }
     // SessionEventInput from integrations-core is structurally a SessionEvent
     // (type + content). Translation rule: webhook events normalize to a
     // user.message with the provider's pre-formatted markdown body. Provider
@@ -679,7 +715,7 @@ class InProcessSessionCreator implements SessionCreator {
       content: event.content,
       ...(event.metadata ? { metadata: event.metadata } : {}),
     } as unknown as UserMessageEvent;
-    await this.opts.appendUserEvent(sessionId, session.tenant_id, agentRow.id, userMsg);
+    await this.opts.appendUserEvent(sessionId, tenantId, agentId, userMsg);
   }
 }
 
