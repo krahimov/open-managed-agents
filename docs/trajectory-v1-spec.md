@@ -76,7 +76,7 @@ export type TrajectoryOutcome =
   | "success"          // session.status_idle reached without errors
   | "failure"          // session.error or supervisor failed
   | "timeout"          // wall-clock or turn limit hit
-  | "interrupted"      // user.interrupt
+  | "interrupted"      // user.interrupt, also when the session then went idle
   | "running";         // not yet ended
 
 export interface TrajectorySummary {

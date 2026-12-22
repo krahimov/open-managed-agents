@@ -155,6 +155,24 @@ describe("a history longer than one page, with no live stream", () => {
 });
 
 describe("the trajectory", () => {
+  it("is read again, once, when the turn ended before the page could see it running", async () => {
+    let answer: unknown = { outcome: "running", summary: { num_turns: 0 }, events: [] };
+    rig.history = [said("u1", "Quick one"), running("r1"), idle("i1")];
+    rig.onGet = (path) => {
+      if (!path.endsWith("/trajectory")) return undefined;
+      const now = answer;
+      answer = { outcome: "running", summary: { num_turns: 1 }, events: [{}] };
+      return now;
+    };
+    mountSession();
+    await screen.findByText("Quick one");
+    const count = () => api.mock.calls.filter((c) => String(c[0]).endsWith("/trajectory")).length;
+    await waitFor(() => expect(count()).toBe(2));
+    // Still "running": that is the server's answer, not a reason to keep asking.
+    await act(() => new Promise((r) => setTimeout(r, 50)));
+    expect(count()).toBe(2);
+  });
+
   it("is the session as it is now when the viewer opens, and cannot be downloaded before", async () => {
     let current: unknown = { outcome: "running", summary: { num_turns: 0 }, events: [] };
     let hold: Promise<void> | null = null;

@@ -222,6 +222,24 @@ describe("a tool call", () => {
     expect(blocksOf(c).map((b) => b.kind)).toEqual(["approval"]);
   });
 
+  it("is not called approved when the runtime refused the call without asking", () => {
+    const refused = (extra: Array<Record<string, unknown>>) =>
+      buildConversation(
+        events([
+          ask(),
+          { type: "agent.tool_use", id: "c1", name: "bash", input: { command: "env" }, evaluated_permission: "ask" },
+          ...extra,
+          { type: "agent.tool_result", tool_use_id: "c1", content: "Model tried to call unavailable tool 'bash'", is_error: true },
+          { type: "session.status_idle", stop_reason: { type: "end_turn" } },
+        ]),
+      );
+    const approvalOf = (c: ReturnType<typeof refused>) =>
+      blocksOf(c).flatMap((b) => (b.kind === "tools" ? b.calls.map((call) => call.approval) : []));
+    expect(approvalOf(refused([]))).toEqual([undefined]);
+    // One a person did allow stays approved, although it then failed.
+    expect(approvalOf(refused([{ type: "user.tool_confirmation", tool_use_id: "c1", result: "allow" }]))).toContain("allowed");
+  });
+
   it("waits for a person when the runtime leaves out the action type or the ids", () => {
     const noType = buildConversation(
       events([

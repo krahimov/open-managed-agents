@@ -540,6 +540,8 @@ function TurnCard({
           <span className="font-medium text-fg">{formatElapsed(turnDurationMs) || "0s"}</span>
           {turn.status === "awaiting_client" ? (
             <StatusBadge status="idle" label="Waiting for the app" className="text-xs" />
+          ) : turn.status === "interrupted" ? (
+            <StatusBadge status="terminated" label="Stopped" className="text-xs" />
           ) : (
             <StatusBadge status={turn.status} className="text-xs" />
           )}

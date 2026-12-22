@@ -140,6 +140,21 @@ describe("bucketIntoTurns", () => {
     expect(turns.map((t) => t.status)).toEqual(["approval"]);
   });
 
+  it("does not call a turn someone stopped completed, or carry that to the next one", () => {
+    const turns = bucketIntoTurns([
+      at({ type: "user.message" }),
+      at({ type: "session.status_running" }),
+      at({ type: "user.interrupt" }),
+      at({ type: "session.status_idle", stop_reason: { type: "end_turn" } }),
+      at({ type: "user.message" }),
+      at({ type: "session.status_running" }),
+      at({ type: "session.status_idle", stop_reason: { type: "end_turn" } }),
+      // Stop pressed after the turn had already finished.
+      at({ type: "user.interrupt" }),
+    ]);
+    expect(turns.map((t) => t.status)).toEqual(["interrupted", "completed"]);
+  });
+
   it("settles that turn once it is answered", () => {
     const turns = bucketIntoTurns([
       at({ type: "user.message" }),

@@ -469,7 +469,9 @@ export function bucketIntoTurns(events: Event[]): Turn[] {
       continue;
     }
     current.events.push(e);
-    if (e.type === "session.status_running" && current.status === "errored") {
+    if (e.type === "user.interrupt") {
+      if (current.status === "running") current.status = "interrupted";
+    } else if (e.type === "session.status_running" && (current.status === "errored" || current.status === "interrupted")) {
       // Tried again within the same turn: how it ends is open once more.
       current.status = "running";
       current.endedAt = undefined;
@@ -479,8 +481,8 @@ export function bucketIntoTurns(events: Event[]): Turn[] {
       // completed; the next turn starts with the answer.
       const stop = (e as { stop_reason?: { type?: string; action_type?: string; event_ids?: unknown } }).stop_reason;
       const parked = stop?.type === "requires_action" || stop?.action_type === "tool_confirmation" || stop?.action_type === "custom_tool_result";
-      // The runtime idles after a failed turn as well: it ended, it did not complete.
-      if (!parked) current.status = current.status === "errored" ? "errored" : "completed";
+      // The runtime idles after a failed or stopped turn as well: it ended, it did not complete.
+      if (!parked) current.status = current.status === "errored" || current.status === "interrupted" ? current.status : "completed";
       else if (stop?.action_type === "custom_tool_result") current.status = "awaiting_client";
       else if (stop?.action_type === "tool_confirmation") current.status = "approval";
       else {

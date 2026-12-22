@@ -185,6 +185,23 @@ describe("Workspace operations", () => {
     expect(api).toHaveBeenCalledWith("/v1/sessions/session_sample/events", expect.objectContaining({ body: JSON.stringify({ events: [{ type: "user.message", content: [{ type: "text", text: SAMPLE_TASK }] }] }) }));
   });
 
+  it("offers environments that report no build status, which never need one, and no unfinished ones", async () => {
+    respond(async (path: string, init?: RequestInit) => {
+      if (path.startsWith("/v1/agents")) return { data: [{ id: "agent_1", name: "Researcher", model: "test" }] };
+      if (path.startsWith("/v1/environments")) return { data: [{ id: "env_1", name: "Default" }, { id: "env_2", name: "Half built", status: "building" }] };
+      if (path === "/v1/sessions" && init?.method === "POST") return { id: "session_sample" };
+      return { data: [] };
+    });
+    show(<FirstRunGuide />);
+    await screen.findByRole("option", { name: "Researcher" });
+    await userEvent.selectOptions(screen.getByRole("combobox", { name: "Agent for sample task" }), "agent_1");
+    await screen.findByRole("option", { name: "Default" });
+    expect(screen.queryByRole("option", { name: "Half built" })).toBeNull();
+    await userEvent.selectOptions(screen.getByRole("combobox", { name: "Environment" }), "env_1");
+    await userEvent.click(screen.getByRole("button", { name: "Run sample task" }));
+    await waitFor(() => expect(api).toHaveBeenCalledWith("/v1/sessions", expect.objectContaining({ body: expect.stringContaining('"environment_id":"env_1"') })));
+  });
+
   it("requires deliberate policy saving and preserves the new-session scope", async () => {
     respond(async () => ({ authorization: { role: "admin", kind: "session" } }));
     const saved = vi.fn();

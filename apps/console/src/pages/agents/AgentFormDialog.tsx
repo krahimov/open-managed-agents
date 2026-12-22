@@ -961,6 +961,19 @@ export function AgentFormDialog({
   // After an agent is created, drop the user into its first session in SETUP
   // MODE: the agent reads its own harness (the YAML) and interviews the user to
   // refine it live. Falls back to the agent page if a session can't be started.
+  /** The trigger set up in the form, which is a record of its own: the agent
+   *  is saved by now, so a failure here is said and does not undo that. */
+  const createTrigger = async (agentId: string, body: Record<string, unknown> | null) => {
+    if (!body) return;
+    try {
+      await api(`/v1/agents/${agentId}/ambient-rules`, { method: "POST", body: JSON.stringify(body) });
+    } catch (err) {
+      toast.error("The agent was saved, but its trigger was not created.", {
+        description: err instanceof Error ? err.message : undefined,
+      });
+    }
+  };
+
   const goToSetup = async (agent: Agent) => {
     try {
       // The agent's own default, else the first ordinary environment: never a
@@ -1076,22 +1089,7 @@ export function AgentFormDialog({
         method: "POST",
         body: JSON.stringify(payload),
       });
-      if (ambientRuleBody) {
-        try {
-          await api(`/v1/agents/${agent.id}/ambient-rules`, {
-            method: "POST",
-            body: JSON.stringify(ambientRuleBody),
-          });
-        } catch (ambientErr) {
-          const message =
-            ambientErr instanceof Error
-              ? ambientErr.message
-              : "Failed to create ambient rule";
-          toast.error("Agent created, but ambient setup failed.", {
-            description: message,
-          });
-        }
-      }
+      await createTrigger(agent.id, ambientRuleBody);
       // Keep the dialog (and its busy button) up until the setup chat is
       // ready, then leave: closing first showed the list for a beat.
       clearAgentDraft();
@@ -1214,15 +1212,7 @@ export function AgentFormDialog({
       payload._oma = oma;
 
       const agent = await api<Agent>(`/v1/agents/${editAgent.id}`, { method: "POST", body: JSON.stringify(payload) });
-      if (ambientRuleBody) {
-        try {
-          await api(`/v1/agents/${agent.id}/ambient-rules`, { method: "POST", body: JSON.stringify(ambientRuleBody) });
-        } catch (ambientErr) {
-          toast.error("The agent was saved, but its trigger was not created.", {
-            description: ambientErr instanceof Error ? ambientErr.message : undefined,
-          });
-        }
-      }
+      await createTrigger(agent.id, ambientRuleBody);
       toast.success(`Saved as version ${agent.version}`);
       onSaved?.(agent);
       closeCreate();
@@ -1401,11 +1391,14 @@ export function AgentFormDialog({
       const codeHarness = (parsed as { _oma?: { harness?: unknown } })._oma?.harness;
       const keepsEngine = !!editAgent && (codeHarness ?? "default") === (editAgent._oma?.harness ?? "default");
       if (!keepsEngine && !(await engineCanRun(codeHarness))) return;
+      // The code cannot show a trigger set up in the form, but it is saved too.
+      const ambientRuleBody = form.ambientEnabled ? buildAmbientRuleBody({ ...form, name: String(parsed.name) }) : null;
       if (editAgent) {
         const agent = await api<Agent>(`/v1/agents/${editAgent.id}`, {
           method: "POST",
           body: JSON.stringify({ version: editAgent.version, ...parsed }),
         });
+        await createTrigger(agent.id, ambientRuleBody);
         toast.success(`Saved as version ${agent.version}`);
         onSaved?.(agent);
         closeCreate();
@@ -1416,6 +1409,7 @@ export function AgentFormDialog({
         method: "POST",
         body: JSON.stringify(parsed),
       });
+      await createTrigger(agent.id, ambientRuleBody);
       clearAgentDraft();
       onCreated?.();
       await goToSetup(agent);
@@ -1701,6 +1695,7 @@ export function AgentFormDialog({
                     <p className="mb-3 max-w-[72ch] text-small text-fg-muted">
                       The whole agent as {createMode === "yaml" ? "YAML" : "JSON"}. {isEdit ? "Saving" : "Creating"} from
                       here sends it as written. Switching back to the form keeps only the fields the form can show.
+                      {form.ambientEnabled && " The trigger set up in the form is not part of this text, but is created with it."}
                     </p>
                     <Textarea
                       value={codeValue}

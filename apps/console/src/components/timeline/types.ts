@@ -147,9 +147,9 @@ export type TurnTriggerKind =
  * `approval`: the turn stopped to ask a person, and nobody has answered yet.
  * `awaiting_client`: the turn stopped for a custom tool's result, which the
  * app that runs the session sends back. Neither has completed: the next
- * turn starts with the answer.
+ * turn starts with the answer. `interrupted`: a person stopped it.
  */
-export type TurnStatus = "completed" | "running" | "errored" | "terminated" | "approval" | "awaiting_client";
+export type TurnStatus = "completed" | "interrupted" | "running" | "errored" | "terminated" | "approval" | "awaiting_client";
 
 export interface Turn {
   id: string;

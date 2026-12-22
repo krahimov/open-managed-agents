@@ -99,6 +99,33 @@ describe("buildTrajectory", () => {
     expect(t.outcome).toBe("interrupted");
   });
 
+  it.each([
+    ["an error, then idle", ["session.status_running", "session.error", "session.status_idle"], "failure"],
+    ["a turn that failed before it started", ["session.status_idle", "session.error", "session.status_idle"], "failure"],
+    ["a stop, then idle", ["session.status_running", "user.interrupt", "session.status_idle"], "interrupted"],
+    ["an error that a retry got past", ["session.status_running", "session.error", "session.status_running", "session.status_idle"], "success"],
+    ["a good turn after a stopped one", ["session.status_running", "user.interrupt", "session.status_idle", "session.status_running", "session.status_idle"], "success"],
+    ["a good turn after a failed one", ["session.status_running", "session.error", "session.status_idle", "session.status_running", "session.status_idle"], "success"],
+  ])("reads how the last run ended: %s", async (_name, types, outcome) => {
+    const t = await buildTrajectory(makeSession(), {
+      fetchAllEvents: async () => types.map((type, i) => ev(i + 1, type)),
+      fetchFullStatus: async () => null,
+    });
+    expect(t.outcome).toBe(outcome);
+  });
+
+  it("does not take a sub-agent's error for the session's", async () => {
+    const t = await buildTrajectory(makeSession(), {
+      fetchAllEvents: async () => [
+        ev(1, "session.status_running"),
+        ev(2, "session.error", { session_thread_id: "sthr_sub" }),
+        ev(3, "session.status_idle"),
+      ],
+      fetchFullStatus: async () => null,
+    });
+    expect(t.outcome).toBe("success");
+  });
+
   it("derives outcome=running when no terminal event", async () => {
     const events = [ev(1, "user.message"), ev(2, "session.status_running")];
     const t = await buildTrajectory(makeSession(), {

@@ -920,11 +920,22 @@ export function SessionDetail() {
     if (id && status === "idle") void refreshSessionOutputs(id);
   }, [id, status]);
   // The trajectory read before this turn says "running" and lacks its events.
+  // A quick first turn can end before this page ever sees it running, so one
+  // that still says "running" is read again too, once per end of a turn.
   const wasRunning = useRef(false);
+  const readForEnd = useRef<string | null>(null);
+  const saysRunning = typeof trajectory === "object" && trajectory?.outcome === "running";
   useEffect(() => {
-    if (id && status === "idle" && wasRunning.current) loadTrajectory(id, !showTrajectory);
+    if (id && status === "idle" && (wasRunning.current || saysRunning)) {
+      const end = events.filter((e) => e.type === "session.status_idle").at(-1);
+      const key = end ? `${id}:${eventKey(end)}` : null;
+      if (wasRunning.current || (key && key !== readForEnd.current)) {
+        readForEnd.current = key;
+        loadTrajectory(id, !showTrajectory);
+      }
+    }
     wasRunning.current = status === "running";
-  }, [id, status]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [id, status, saysRunning, events.length]); // eslint-disable-line react-hooks/exhaustive-deps
 
   // ── What a person can do when the session is waiting on them ──
   const ops = useSessionOperations(id);

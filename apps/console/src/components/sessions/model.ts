@@ -701,7 +701,9 @@ export function buildConversation(events: Event[], opts: { running?: boolean } =
               ? confirmation.result === "deny"
                 ? "denied"
                 : "allowed"
-              : asks && result
+              : // Its answer is not in this log, but it ran. An error may be the
+                // runtime refusing the call without asking anyone.
+                asks && result && !isError
                 ? "allowed"
                 : undefined,
           denyMessage: confirmation?.message,

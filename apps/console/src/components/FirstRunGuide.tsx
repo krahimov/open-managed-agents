@@ -39,7 +39,7 @@ export function FirstRunGuide() {
   const agentList = agents.data?.data ?? [];
   const selected = agentList.find((agent) => agent.id === chosenAgent);
   const needsEnvironment = !!selected && !selected._oma?.default_environment_id && !selected._oma?.runtime_binding;
-  const environments = useApiQuery<{ data: Array<{ id: string; name: string; status: string }> }>("/v1/environments", undefined, { enabled: needsEnvironment });
+  const environments = useApiQuery<{ data: Array<{ id: string; name: string; status?: string }> }>("/v1/environments", undefined, { enabled: needsEnvironment });
   const sample = useAsyncAction(async () => {
     if (!selected || (needsEnvironment && !environmentId)) return;
     setSampleError(null);
@@ -149,7 +149,7 @@ export function FirstRunGuide() {
               wrapperClassName="mt-1.5 font-normal"
             >
               <option value="">Choose a ready environment</option>
-              {environments.data?.data.filter((row) => row.status === "ready").map((row) => <option key={row.id} value={row.id}>{row.name}</option>)}
+              {environments.data?.data.filter((row) => !row.status || row.status === "ready").map((row) => <option key={row.id} value={row.id}>{row.name}</option>)}
             </NativeSelect>
           </label>
         )}

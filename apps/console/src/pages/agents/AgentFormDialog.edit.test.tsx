@@ -381,6 +381,28 @@ describe("AgentFormDialog edit mode: what a save keeps", () => {
   });
 });
 
+describe("AgentFormDialog edit mode: a new trigger and the config as code", () => {
+  it.each(["JSON", "YAML"])("saving from %s creates the trigger set up in the form", async (mode) => {
+    const rules: Array<Record<string, unknown>> = [];
+    server.use(
+      http.post("*/v1/agents/agent_1/ambient-rules", async ({ request }) => {
+        rules.push((await request.json()) as Record<string, unknown>);
+        return HttpResponse.json({ id: "rule_1" }, { status: 201 });
+      }),
+    );
+    const onSaved = vi.fn();
+    renderEdit({ onSaved });
+    await settle();
+    fireEvent.click(screen.getByRole("tab", { name: /Triggers/ }));
+    fireEvent.click(await screen.findByRole("switch"));
+    fireEvent.change(screen.getByRole("textbox", { name: "Name" }), { target: { value: "Daily check" } });
+    fireEvent.click(screen.getByRole("radio", { name: mode }));
+    expect(screen.getByText(/is created with it/)).toBeInTheDocument();
+    await saveAndRead(onSaved);
+    expect(rules).toEqual([expect.objectContaining({ name: "Daily check" })]);
+  });
+});
+
 describe("AgentFormDialog edit mode: a version saved elsewhere meanwhile", () => {
   const show = () => {
     const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
