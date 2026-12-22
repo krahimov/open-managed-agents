@@ -128,10 +128,17 @@ export class AmbientRuleService {
     if (!existing) throw new AmbientRuleNotFoundError();
 
     const nowMs = this.clock.nowMs();
+    // A wake computed from the old schedule says nothing about the new one:
+    // drop it, and the re-arm below computes the right one.
+    const rescheduled =
+      opts.input.trigger !== undefined &&
+      scheduleKey(normalizeTrigger(opts.input.trigger)) !== scheduleKey(existing.trigger);
     let nextWakeAt =
       opts.input.next_wake_at !== undefined
         ? parseOptionalIso(opts.input.next_wake_at, "next_wake_at")
-        : parseOptionalIso(existing.next_wake_at, "next_wake_at");
+        : rescheduled
+          ? undefined
+          : parseOptionalIso(existing.next_wake_at, "next_wake_at");
     const lastWakeAt =
       opts.input.last_wake_at !== undefined
         ? parseOptionalIso(opts.input.last_wake_at, "last_wake_at")
@@ -273,6 +280,16 @@ function normalizeLastDecision(
   }
   parseRequiredIso(input.decided_at, "last_decision.decided_at");
   return input;
+}
+
+/** The parts of a trigger that decide when it fires. */
+function scheduleKey(trigger: AmbientTriggerConfig): string {
+  const { cron, timezone } = trigger.config ?? {};
+  return JSON.stringify([
+    trigger.source,
+    typeof cron === "string" ? cron.trim() : "",
+    typeof timezone === "string" ? timezone : "",
+  ]);
 }
 
 /** First occurrence of a schedule trigger's cron (config.cron, optional

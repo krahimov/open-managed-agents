@@ -88,7 +88,6 @@ import {
 } from "@open-managed-agents/model-cards-store";
 import { toFileRecord } from "@open-managed-agents/files-store";
 import { SqlEventLog } from "@open-managed-agents/event-log/sql";
-import { sessionErrorAlreadyEmitted } from "@open-managed-agents/session-runtime";
 import type { AgentConfig, CredentialAuth, CredentialConfig, EnvironmentConfig, SessionEvent, Trajectory } from "@open-managed-agents/shared";
 import { generateEventId, extractTextFromContent, extractTraceFacts, composioPlatformKeyEnvFor, isComposioMcpUrl, normalizeMcpServerUrl, vaultMcpServersMayAdd, withVaultMcpServers } from "@open-managed-agents/shared";
 import type { TraceFacts, VaultMcpCredentialGroups } from "@open-managed-agents/shared";
@@ -177,7 +176,10 @@ import {
   buildNodeProvidersForRequest,
 } from "./lib/node-install-bridge.js";
 import { OmaVaultResolver } from "@open-managed-agents/oma-cap-adapter";
-import { NodeSessionRouter } from "./lib/node-session-router.js";
+import { NodeSessionRouter, publishCancelledInputs } from "./lib/node-session-router.js";
+import { readSessionState } from "./lib/session-state.js";
+import { AmbientOccurrenceClaims } from "./lib/ambient-occurrence-claims.js";
+import { turnSettlement } from "./lib/turn-settlement.js";
 import { buildEvalSandboxFetcher } from "./lib/eval-sandbox-fetcher.js";
 import {
   buildApprovalHistory,
@@ -878,6 +880,7 @@ if (usePostgres) {
   hub = await PgEventStreamHub.create({
     dsn: dbUrl,
     fetchEventsAfter: (sid, afterSeq) => newEventLog(sid).getEventsAsync(afterSeq),
+    fetchLastSeq: (sid) => newEventLog(sid).getLastSeqAsync(),
   });
 } else {
   hub = new InProcessEventStreamHub();
@@ -1446,17 +1449,6 @@ async function appendAndPublish(sessionId: string, event: SessionEvent): Promise
   return stored;
 }
 
-/** A queue input that failed before its turn promoted it would vanish from
- *  the transcript (it only lives in session_work_items) — record it. */
-async function ensurePromoted(item: { sessionId: string; eventId: string; event: SessionEvent }): Promise<void> {
-  if (await newEventLog(item.sessionId).hasEventAsync(item.eventId)) return;
-  await appendAndPublish(item.sessionId, {
-    ...item.event,
-    id: item.eventId,
-    processed_at: new Date().toISOString(),
-  } as SessionEvent);
-}
-
 // Turn queue + pending queue + leases. See node-session-work-queue.ts for
 // the recovery policy (stale lease → resume with orphan reconciliation,
 // capped at OMA_TURN_MAX_ATTEMPTS, then dead-letter + session.error).
@@ -1465,6 +1457,8 @@ const sessionWorkQueue = new NodeSessionWorkQueue({
   dialect,
   staleAfterMs: parsePositiveIntEnv(process.env.OMA_TURN_LEASE_MS),
   maxAttempts: parsePositiveIntEnv(process.env.OMA_TURN_MAX_ATTEMPTS),
+  sessionState: (sessionId) => readSessionState(sql, sessionId),
+  onCancelled: (sessionId, rows) => publishCancelledInputs(hub, sessionId, rows),
   run: async (item, ctx) => {
     const entry = await sessionRegistry.getOrCreate(item.sessionId, item.tenantId);
     await entry.sandbox.setTurnActive?.(true);
@@ -1519,36 +1513,7 @@ const sessionWorkQueue = new NodeSessionWorkQueue({
       });
     }
   },
-  onError: async (item, err) => {
-    // The machine already recorded session.error for harness failures;
-    // only failures before/around the machine (session build, agent
-    // lookup, ...) need one here.
-    if (sessionErrorAlreadyEmitted(err)) return;
-    await ensurePromoted(item);
-    await appendAndPublish(item.sessionId, {
-      type: "session.error",
-      error: "harness_turn_failed",
-      message: err instanceof Error ? err.message : String(err),
-      work_item_id: item.id,
-    } as unknown as SessionEvent);
-  },
-  onAbandoned: async (item, reason) => {
-    await ensurePromoted(item);
-    await appendAndPublish(item.sessionId, {
-      type: "session.error",
-      error: reason === "dead" ? "turn_abandoned" : "turn_interrupted",
-      message:
-        reason === "dead"
-          ? `turn abandoned after ${item.attempts} attempt(s): the worker running it kept dying before it could finish`
-          : "the worker running this turn died after it was interrupted",
-      work_item_id: item.id,
-    } as unknown as SessionEvent);
-    // Reconcile the dead attempt's turn marker + cut-off tool calls so the
-    // session reads idle and the next message sees a valid history.
-    const entry = await sessionRegistry.getOrCreate(item.sessionId, item.tenantId);
-    await entry.machine.onWake();
-    await appendAndPublish(item.sessionId, { type: "session.status_idle" } as SessionEvent);
-  },
+  ...turnSettlement(sessionRegistry, newEventLog),
 });
 await sessionWorkQueue.ensureSchema();
 
@@ -1558,6 +1523,7 @@ await sessionWorkQueue.ensureSchema();
 const sessionWakeups = new NodeSessionWakeups({
   sql,
   dialect,
+  sessionState: (sessionId) => readSessionState(sql, sessionId),
   enqueue: async (item) => {
     await sessionWorkQueue.enqueue(item);
     void sessionWorkQueue.wake(item.sessionId);
@@ -2379,7 +2345,14 @@ const sessionRouter = new NodeSessionRouter({
   newEventLog,
   workQueue: sessionWorkQueue,
   recordedUsage: (sessionId) => usageTracker.sessionTotals(sessionId),
+  wakeups: sessionWakeups,
 });
+
+/** For callers with no response to forward: a refused event must not look delivered. */
+async function appendOrThrow(sessionId: string, event: SessionEvent): Promise<void> {
+  const res = await sessionRouter.appendEvent(sessionId, event);
+  if (res.status >= 400) throw new Error(`event refused (${res.status}): ${res.body}`);
+}
 
 const channelMembership = async (userId: string, tenantId: string) =>
   !!await sql.prepare("SELECT 1 AS one FROM membership WHERE user_id=? AND tenant_id=?").bind(userId, tenantId).first();
@@ -3798,7 +3771,7 @@ if (platformRootSecret) {
       // Webhook → session-resume drives the same NodeSessionRouter the
       // public POST /v1/sessions/:id/events route uses, so the harness
       // wakes up via the existing event-driven runtime.
-      await sessionRouter.appendEvent(sessionId, event);
+      await appendOrThrow(sessionId, event);
     },
   });
 }
@@ -4187,7 +4160,10 @@ desktopGateway.attach(httpServer as import("node:http").Server);
 // applied) webhook-events retention. Linear dispatch is left un-wired here
 // because main-node doesn't construct a LinearProvider; pass `linearSweeper`
 // when an in-process gateway lands.
+const ambientOccurrenceClaims = new AmbientOccurrenceClaims(sql, dialect);
+await ambientOccurrenceClaims.ensureSchema();
 const ambientDispatcher = new NodeAmbientDispatcher({
+  claims: ambientOccurrenceClaims,
   resolveEnvironment: async (tenantId, environmentId) => {
     const environment = await environmentsService.get({ tenantId, environmentId });
     return environment ? toEnvironmentConfig(environment) : null;
@@ -4199,7 +4175,7 @@ const ambientDispatcher = new NodeAmbientDispatcher({
   // Same lever the integrations bridge uses: append a user.message via
   // NodeSessionRouter so the harness runs a real turn.
   appendUserEvent: async (sessionId, _tenantId, _agentId, event) => {
-    await sessionRouter.appendEvent(sessionId, event);
+    await appendOrThrow(sessionId, event);
   },
   // Vault credentials → the spawned snapshot's vault servers: the
   // dispatcher applies the sessions route's withVaultMcpServers ("all"

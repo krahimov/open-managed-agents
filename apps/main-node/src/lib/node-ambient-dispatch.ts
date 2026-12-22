@@ -36,6 +36,7 @@ import {
   type VaultMcpCredentialGroups,
 } from "@open-managed-agents/shared";
 import { getLogger } from "@open-managed-agents/observability";
+import type { AmbientOccurrenceClaims } from "./ambient-occurrence-claims.js";
 
 const log = getLogger("ambient-dispatch");
 
@@ -85,6 +86,9 @@ export interface AmbientDispatcherDeps {
     agentSnapshot: import("@open-managed-agents/shared").AgentConfig;
     metadata?: Record<string, unknown> | null;
   }): Promise<void>;
+  /** Makes servers that sweep the same rules start each occurrence once.
+   *  Unset: this process is the only one. */
+  claims?: Pick<AmbientOccurrenceClaims, "claim">;
   now?(): number;
 }
 
@@ -110,8 +114,17 @@ export class NodeAmbientDispatcher {
     const due = await this.deps.ambientRules.listDue({ now: nowMs, limit });
     let fired = 0;
     for (const rule of due) {
+      // The scheduled instant names the occurrence. Clocks of two servers differ.
+      const claim = await this.deps.claims?.claim(rule.id, dueAt(rule, nowMs), nowMs);
+      if (claim?.state === "held") continue;
+      if (claim?.state === "finished") {
+        // It ran, but the wake time was put back (a rule edit that read the
+        // rule before it advanced).
+        await this.finishRule(rule, nowMs, null);
+        continue;
+      }
       try {
-        await this.fireRule(rule, nowMs);
+        await this.fireRule(rule, nowMs, undefined, claim?.sessionId);
         fired++;
       } catch (err) {
         log.warn(
@@ -126,6 +139,7 @@ export class NodeAmbientDispatcher {
           reason: err instanceof Error ? err.message : "dispatch failed",
         }).catch(() => {});
       }
+      await claim?.finish();
     }
     return fired;
   }
@@ -148,6 +162,8 @@ export class NodeAmbientDispatcher {
     rule: AmbientRuleRow,
     nowMs: number,
     manual?: { runId: string },
+    /** Session id of the claimed occurrence; exists already on a takeover. */
+    claimedSessionId?: string,
   ): Promise<string | null> {
     const decidedAt = new Date(nowMs).toISOString();
     const keepNextWake = !!manual;
@@ -251,7 +267,7 @@ export class NodeAmbientDispatcher {
       ...(scheduledFor ? { scheduled_for: scheduledFor } : {}),
       ...(manual ? { manual: true } : {}),
     };
-    const { session } = await this.deps.sessions.create({
+    const session = await this.createOrResume(claimedSessionId, {
       tenantId: rule.tenant_id,
       agentId: rule.agent_id,
       environmentId,
@@ -276,7 +292,7 @@ export class NodeAmbientDispatcher {
         // Deterministic per (rule, occurrence): work-queue's unique
         // (session_id, event_id) index turns crash-retries into no-ops.
         // A manual run is keyed by its run id instead.
-        id: manual ? `sevt_amb_${rule.id}_run_${manual.runId}` : `sevt_amb_${rule.id}_${nowMs}`,
+        id: manual ? `sevt_amb_${rule.id}_run_${manual.runId}` : `sevt_amb_${rule.id}_${dueAt(rule, nowMs)}`,
         // The text stays an ordinary user turn: harnesses build the model's
         // context from the event log. The metadata only says who sent it.
         content: [{ type: "text", text: buildWakePrompt(rule) }],
@@ -317,31 +333,61 @@ export class NodeAmbientDispatcher {
     return session.id;
   }
 
+  private async createOrResume(
+    sessionId: string | undefined,
+    input: Parameters<SessionService["create"]>[0],
+  ): Promise<{ id: string }> {
+    if (!sessionId) return (await this.deps.sessions.create(input)).session;
+    const existing = () => this.deps.sessions.get({ tenantId: input.tenantId, sessionId });
+    const found = await existing();
+    if (found) return found;
+    try {
+      return (await this.deps.sessions.create({ ...input, sessionId })).session;
+    } catch (err) {
+      const raced = await existing();
+      if (raced) return raced;
+      throw err;
+    }
+  }
+
   /** Stamp last_wake/last_decision and advance next_wake_at (cron) or
    *  clear it (one-shot). forceClearNextWake DISABLES the rule as well —
    *  the service re-arms any enabled schedule rule with an empty wake
    *  (the dormant-rule fix), so "stop firing permanently" must flip
    *  enabled off, which is also the honest UI state for an orphan rule.
-   *  keepNextWake (a manual run) records the wake but leaves the cadence. */
+   *  keepNextWake (a manual run) records the wake but leaves the cadence.
+   *  So does a wake time that changed since the sweep read it: someone
+   *  edited the schedule. A null decision only advances. */
   private async finishRule(
     rule: AmbientRuleRow,
     nowMs: number,
-    decision: { outcome: "observe" | "create_session" | "error"; decided_at: string; reason?: string; session_id?: string },
+    decision: { outcome: "observe" | "create_session" | "error"; decided_at: string; reason?: string; session_id?: string } | null,
     opts?: { forceClearNextWake?: boolean; keepNextWake?: boolean },
   ): Promise<void> {
-    const next = opts?.forceClearNextWake ? null : computeNextWake(rule, nowMs);
+    const current = await this.deps.ambientRules.get({
+      tenantId: rule.tenant_id,
+      agentId: rule.agent_id,
+      ruleId: rule.id,
+    });
+    const keepNextWake = opts?.keepNextWake || (!!current && current.next_wake_at !== rule.next_wake_at);
+    const next = opts?.forceClearNextWake ? null : computeNextWake(current ?? rule, nowMs);
     await this.deps.ambientRules.update({
       tenantId: rule.tenant_id,
       agentId: rule.agent_id,
       ruleId: rule.id,
       input: {
-        last_wake_at: new Date(nowMs).toISOString(),
-        ...(opts?.keepNextWake ? {} : { next_wake_at: next ? new Date(next).toISOString() : null }),
-        last_decision: decision,
+        ...(decision ? { last_wake_at: new Date(nowMs).toISOString(), last_decision: decision } : {}),
+        ...(keepNextWake ? {} : { next_wake_at: next ? new Date(next).toISOString() : null }),
         ...(opts?.forceClearNextWake ? { enabled: false } : {}),
       },
     });
   }
+}
+
+/** The instant a due rule was scheduled for. */
+function dueAt(rule: AmbientRuleRow, nowMs: number): number {
+  const at = rule.next_wake_at ? Date.parse(rule.next_wake_at) : Number.NaN;
+  return Number.isFinite(at) ? at : nowMs;
 }
 
 /** Next occurrence for schedule rules ({cron, timezone} in trigger.config);

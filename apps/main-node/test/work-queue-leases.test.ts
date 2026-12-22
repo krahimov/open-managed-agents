@@ -12,9 +12,12 @@ import { BetterSqlite3SqlClient } from "@open-managed-agents/sql-client/adapters
 import type { SqlClient } from "@open-managed-agents/sql-client";
 import {
   SqlEventLog,
+  SqlStreamRepo,
   ensureSchema as ensureEventLogSchema,
 } from "@open-managed-agents/event-log/sql";
-import type { SessionEvent, UserMessageEvent } from "@open-managed-agents/shared";
+import { RuntimeAdapterImpl, SessionStateMachine } from "@open-managed-agents/session-runtime";
+import type { AgentConfig, SessionEvent, UserMessageEvent } from "@open-managed-agents/shared";
+import type { SandboxExecutor } from "@open-managed-agents/sandbox";
 import {
   NodeSessionWorkQueue,
   type NodeSessionWorkItem,
@@ -213,6 +216,167 @@ describe("NodeSessionWorkQueue leases", () => {
       .run();
     await q.sweep();
     expect(seen).toEqual([2]);
+  });
+
+  it("a worker that lost its lease before beginTurn can't mark the finished session running", async () => {
+    const { sql, log } = await setup();
+    await sql.exec(`CREATE TABLE sessions (id TEXT PRIMARY KEY, status TEXT, turn_id TEXT,
+      turn_started_at INTEGER, updated_at INTEGER)`);
+    await sql.prepare(`INSERT INTO sessions (id, status) VALUES (?, 'idle')`).bind(SID).run();
+    let loaded!: () => void;
+    let resume!: () => void;
+    const atLoad = new Promise<void>((r) => (loaded = r));
+    const gate = new Promise<void>((r) => (resume = r));
+    const sandbox: SandboxExecutor = { exec: async () => "", readFile: async () => "", writeFile: async () => "" };
+    const worker = (workerId: string, loadAgent: () => Promise<AgentConfig>) => {
+      const machine = new SessionStateMachine({
+        sessionId: SID,
+        tenantId: "t",
+        adapter: new RuntimeAdapterImpl({ sql, eventLog: log, streams: new SqlStreamRepo(sql, SID), sandbox }),
+        sandbox,
+        loadAgent,
+        buildModel: async () => ({}) as never,
+        buildTools: async () => ({}),
+        buildHarness: () => ({ run: async () => {} }),
+        buildHarnessContext: async () => ({}),
+        publish: () => {},
+        logger: { warn: () => {}, log: () => {} },
+      });
+      return queue(
+        sql,
+        async (item, ctx) => {
+          await machine.runTurn("ag", item.event, {
+            signal: ctx.signal,
+            eventLog: log.withGuard(ctx.guard),
+            recoverOrphans: true,
+          });
+        },
+        { workerId, staleAfterMs: 1_000, heartbeatMs: 60_000 },
+      );
+    };
+    const agent = { id: "ag" } as unknown as AgentConfig;
+    const a = worker("A", async () => {
+      loaded();
+      await gate;
+      return agent;
+    });
+    const b = worker("B", async () => agent);
+    await a.ensureSchema();
+    await a.enqueue({ tenantId: "t", sessionId: SID, agentId: "ag", event: msg("m1") });
+
+    const aRunning = a.wake(SID);
+    await atLoad;
+    await sql.prepare(`UPDATE session_work_items SET locked_at=1`).run();
+    await b.sweep(); // reclaims and finishes the turn
+    resume();
+    await aRunning;
+
+    expect(await sql.prepare(`SELECT status, turn_id FROM sessions`).first()).toEqual({
+      status: "idle",
+      turn_id: null,
+    });
+    const events = await log.getEventsAsync();
+    expect(events.filter((e) => e.type === "session.status_idle")).toHaveLength(1);
+  });
+
+  it("an interrupt that lands while a stale lease is reclaimed still stops the turn", async () => {
+    const { sql } = await setup();
+    let runs = 0;
+    const abandoned: string[] = [];
+    const other = queue(sql, async () => {});
+    // The interrupt arrives right before the reclaim returns stale rows to pending.
+    let injected = false;
+    const racing = new Proxy(sql, {
+      get(target, prop) {
+        if (prop !== "prepare") {
+          const v = Reflect.get(target, prop) as unknown;
+          return typeof v === "function" ? v.bind(target) : v;
+        }
+        return (query: string) => {
+          const stmt = target.prepare(query);
+          if (injected || !/SET status='pending'/.test(query)) return stmt;
+          injected = true;
+          return {
+            bind: (...params: unknown[]) => ({
+              run: async () => {
+                await other.requestCancel(SID);
+                return stmt.bind(...params).run();
+              },
+            }),
+          };
+        };
+      },
+    });
+    const q = queue(racing, async () => void runs++, {
+      onAbandoned: (_item, reason) => void abandoned.push(reason),
+    });
+    await q.ensureSchema();
+    await q.enqueue({ tenantId: "t", sessionId: SID, agentId: "ag", event: msg("m1") });
+    await sql
+      .prepare(`UPDATE session_work_items SET status='running', attempts=1, lease_epoch=1, locked_at=1`)
+      .run();
+
+    await q.sweep();
+    await q.sweep();
+
+    expect(injected).toBe(true);
+    expect(runs).toBe(0);
+    expect(abandoned).toEqual(["cancelled"]);
+    expect(await sql.prepare(`SELECT status FROM session_work_items`).first()).toEqual({ status: "cancelled" });
+  });
+
+  it("cancels, not re-runs, an interrupted row an older process put back to pending", async () => {
+    const { sql } = await setup();
+    let runs = 0;
+    const q = queue(sql, async () => void runs++);
+    await q.ensureSchema();
+    await q.enqueue({ tenantId: "t", sessionId: SID, agentId: "ag", event: msg("m1") });
+    await sql.prepare(`UPDATE session_work_items SET attempts=1, lease_epoch=1, cancel_requested_at=5`).run();
+    await q.sweep();
+    expect(runs).toBe(0);
+    expect(await sql.prepare(`SELECT status FROM session_work_items`).first()).toEqual({ status: "cancelled" });
+  });
+
+  it("an interrupt follows a running row that is returned to pending underneath it", async () => {
+    const { sql } = await setup();
+    let runs = 0;
+    const q = queue(sql, async () => void runs++);
+    await q.ensureSchema();
+    await q.enqueue({ tenantId: "t", sessionId: SID, agentId: "ag", event: msg("m1") });
+    await sql.prepare(`UPDATE session_work_items SET status='running', attempts=1, locked_at=1`).run();
+    // Reclaim lands after requestCancel's first statement.
+    let reclaimed = false;
+    const racing = new Proxy(sql, {
+      get(target, prop) {
+        if (prop !== "prepare") {
+          const v = Reflect.get(target, prop) as unknown;
+          return typeof v === "function" ? v.bind(target) : v;
+        }
+        return (query: string) => {
+          const stmt = target.prepare(query);
+          return {
+            bind: (...params: unknown[]) => {
+              const bound = stmt.bind(...params);
+              const after = async <T>(p: Promise<T>) => {
+                const r = await p;
+                if (!reclaimed) {
+                  reclaimed = true;
+                  await sql
+                    .prepare(`UPDATE session_work_items SET status='pending', locked_at=NULL WHERE status='running'`)
+                    .run();
+                }
+                return r;
+              };
+              return { all: () => after(bound.all()), run: () => after(bound.run()), first: () => bound.first() };
+            },
+          };
+        };
+      },
+    });
+    await queue(racing, async () => {}).requestCancel(SID);
+    await q.sweep();
+    expect(reclaimed).toBe(true);
+    expect(runs).toBe(0);
   });
 
   it("interrupt cancels queued rows and aborts the running turn via its lease", async () => {

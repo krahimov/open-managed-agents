@@ -24,6 +24,7 @@ import { Cron } from "croner";
 import type { SqlClient } from "@open-managed-agents/sql-client";
 import type { SessionEvent, UserMessageEvent } from "@open-managed-agents/shared";
 import { generateEventId } from "@open-managed-agents/shared";
+import type { SessionState } from "./session-state.js";
 import { getLogger } from "@open-managed-agents/observability";
 
 const log = getLogger("node-session-wakeups");
@@ -82,6 +83,9 @@ export interface NodeSessionWakeupsDeps {
    *  wakeup user.message twice. Optional; when absent the pump appends
    *  unconditionally. */
   hasEvent?(sessionId: string, eventId: string): Promise<boolean>;
+  /** Checked before a wakeup fires; only an active session gets a turn.
+   *  Unset: every session is active. */
+  sessionState?(sessionId: string): Promise<SessionState>;
   /** Injectable clock for tests. */
   now?(): number;
   maxPending?: number;
@@ -216,6 +220,26 @@ export class NodeSessionWakeups {
     return { cancelled: (res.meta.changes ?? 0) > 0 };
   }
 
+  /** The session was archived: nothing scheduled for it may fire again. */
+  async cancelAll(sessionId: string): Promise<void> {
+    await this.deps.sql
+      .prepare(
+        `UPDATE session_wakeups SET cancelled_at = ?
+         WHERE session_id = ? AND cancelled_at IS NULL
+           AND (kind = 'cron' OR fired_at IS NULL)`,
+      )
+      .bind(this.now(), sessionId)
+      .run();
+  }
+
+  /** The session was deleted. */
+  async deleteAll(sessionId: string): Promise<void> {
+    await this.deps.sql
+      .prepare(`DELETE FROM session_wakeups WHERE session_id = ?`)
+      .bind(sessionId)
+      .run();
+  }
+
   /** Mirror of SessionDO.listWakeups. */
   async list(sessionId: string): Promise<
     Array<{ id: string; fire_at?: string; cron?: string; prompt: string; kind: "one_shot" | "cron" }>
@@ -274,6 +298,11 @@ export class NodeSessionWakeups {
     let fired = 0;
     for (const row of due.results ?? []) {
       try {
+        const state = (await this.deps.sessionState?.(row.session_id)) ?? "active";
+        if (state !== "active") {
+          await (state === "deleted" ? this.deleteAll(row.session_id) : this.cancelAll(row.session_id));
+          continue;
+        }
         const event: UserMessageEvent = {
           type: "user.message",
           // Deterministic per (row, occurrence) — the work queue's unique

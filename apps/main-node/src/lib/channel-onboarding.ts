@@ -324,7 +324,10 @@ export class ChannelOnboarding<D extends ChannelDeps = ChannelDeps> {
       )
       .bind(a.tenant_id, a.user_id, agentId)
       .first<{ session_id: string; transition_id: string | null }>();
-    if (existing && (!transitionId || existing.transition_id === transitionId)) {
+    // A chat outlives its session: once that is archived or deleted, the
+    // next message starts a new one instead of being refused forever.
+    const bound = existing && await this.d.sessions.get({ tenantId: a.tenant_id, sessionId: existing.session_id });
+    if (existing && bound && !bound.archived_at && (!transitionId || existing.transition_id === transitionId)) {
       await this.touch(a);
       return existing.session_id;
     }

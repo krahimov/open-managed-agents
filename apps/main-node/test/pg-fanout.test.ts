@@ -163,6 +163,39 @@ d("PgEventStreamHub fanout (two hubs, same PG)", () => {
       await hubB.stop();
     }
   });
+
+  it("two replicas writing at once give each viewer every event once, in order", async () => {
+    const sid = uniqSid("fanout-both");
+    sessions.push(sid);
+    const newLog = () => new SqlEventLog(sql, sid, () => {});
+    const opts = {
+      dsn: PG_URL,
+      fetchEventsAfter: (s: string, after: number) => new SqlEventLog(sql, s, () => {}).getEventsAsync(after),
+      fetchLastSeq: (s: string) => new SqlEventLog(sql, s, () => {}).getLastSeqAsync(),
+    };
+    const hubs = [await PgEventStreamHub.create(opts), await PgEventStreamHub.create(opts)];
+    try {
+      await newLog().appendAsync({ type: "agent.message", content: [] } as unknown as SessionEvent); // history
+      const got: number[][] = [[], []];
+      for (const [i, hub] of hubs.entries()) {
+        const since = await hub.lastSeq(sid);
+        hub.attach(sid, { closed: false, write: (e) => void got[i].push(e.seq!), close() {} }, since);
+      }
+      const total = 40;
+      await Promise.all(
+        Array.from({ length: total }, async (_, i) => {
+          const stored = await newLog().appendAsync({ type: "agent.message", content: [] } as unknown as SessionEvent);
+          hubs[i % 2].publish(sid, stored);
+        }),
+      );
+      await waitFor(() => got.every((g) => g.length >= total), 5000);
+      await new Promise((r) => setTimeout(r, 200)); // room for duplicates to show up
+      const want = Array.from({ length: total }, (_, i) => i + 2);
+      expect(got).toEqual([want, want]);
+    } finally {
+      for (const hub of hubs) await hub.stop();
+    }
+  });
 });
 
 function uniqSid(prefix: string): string {

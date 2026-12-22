@@ -512,6 +512,17 @@ it("authorizes Telegram access buttons for a drained session through the shared 
   expect(await f.service.miniAppConnection(signedLaunch(101), "drained-access", "old-request")).toMatchObject({ userId: "u" });
   expect(await f.service.miniAppConnection(signedLaunch(102), "drained-access", "old-request")).toBeNull();
 });
+it.each([["archived", { status: "idle", archived_at: "2026-12-22T00:00:00Z" }], ["deleted", null]])(
+  "starts a new session when the chat's session was %s",
+  async (_what, stored) => {
+    const f = await fixture(); await f.link();
+    f.deps.sessions.get = async ({ sessionId }: any) => (sessionId === "sess-1" ? stored : { status: "idle" });
+    f.deps.router.appendEvent.mockClear();
+    await f.post(985, "are you there?"); await f.service.tick();
+    await f.post(986, "again"); await f.service.tick();
+    expect(f.deps.router.appendEvent.mock.calls.map(([sid]: any) => sid)).toEqual(["sess-2", "sess-2"]);
+  },
+);
 it("does not repeat interrupted pre-upgrade inputs or /run transitions", async () => {
   const f = await fixture(); await f.link();
   f.deps.sessions.get = async () => ({ status: "idle", metadata: { telegram_user: "u" } });
