@@ -31,6 +31,7 @@
 // All runtime concerns (HTTP, storage, JWT, sessions) come from the
 // Container.
 
+import { SessionGoneError } from "@open-managed-agents/integrations-core";
 import type {
   Container,
   ContinueInstallInput,
@@ -1111,12 +1112,22 @@ export class GitHubProvider implements IntegrationProvider {
         return null;
       }
       if (existing && existing.status === "active") {
-        await this.container.sessions.resume(
-          publication.userId,
-          existing.sessionId,
-          sessionEvent,
-        );
-        return existing.sessionId;
+        try {
+          await this.container.sessions.resume(
+            publication.userId,
+            existing.sessionId,
+            sessionEvent,
+          );
+          return existing.sessionId;
+        } catch (err) {
+          if (!(err instanceof SessionGoneError)) throw err;
+          // Archived or deleted: carry on as if the issue never had one.
+          await this.container.githubIssueSessions.forgetSession(
+            publication.id,
+            issueKey,
+            existing.sessionId,
+          );
+        }
       }
       // Unsubscribe path: trigger label was removed — close the session.
       if (event.kind === "issue_unsubscribed" || event.kind === "pr_unsubscribed") {

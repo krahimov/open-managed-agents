@@ -477,4 +477,38 @@ describe("SlackProvider — per_channel granularity", () => {
       expect(c.sessions.resumed[0].sessionId).toBe("sess_channel");
     });
   });
+
+  describe("a channel whose session was archived or deleted", () => {
+    beforeEach(async () => {
+      await (await deliver(
+        memberJoinedChannelPayload({ channel: CHANNEL, eventId: "Ev_G0", user: BOT_USER_ID }),
+      )).deferredWork!();
+      c.sessions.gone.add("sess_1");
+    });
+    const bound = async () => (await c.sessionScopes.getByScope(pubId, CHANNEL_SCOPE))?.sessionId;
+
+    it("gets a new session on a mention, which receives the mention", async () => {
+      await (await deliver(
+        appMentionPayload({ channel: CHANNEL, ts: "1700000020.000100", eventId: "Ev_G1", text: `<@${BOT_USER_ID}> ping` }),
+      )).deferredWork!();
+      expect(c.sessions.created).toHaveLength(2);
+      expect(c.sessions.resumed.map((r) => r.sessionId)).toEqual(["sess_2"]);
+      expect(await bound()).toBe("sess_2");
+    });
+
+    it("gets a new session when the bot is added again", async () => {
+      await (await deliver(
+        memberJoinedChannelPayload({ channel: CHANNEL, eventId: "Ev_G2", user: BOT_USER_ID }),
+      )).deferredWork!();
+      expect(await bound()).toBe("sess_2");
+    });
+
+    it("gets none when the bot is removed", async () => {
+      await (await deliver(
+        memberLeftChannelPayload({ channel: CHANNEL, eventId: "Ev_G3", user: BOT_USER_ID }),
+      )).deferredWork!();
+      expect(c.sessions.created).toHaveLength(1);
+      expect(c.sessions.resumed).toHaveLength(0);
+    });
+  });
 });

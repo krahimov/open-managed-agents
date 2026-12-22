@@ -8,6 +8,7 @@
 // These fakes are intentionally simple: maps and arrays, no concurrency
 // guards. Tests should treat each instance as single-threaded.
 
+import { SessionGoneError } from "./index";
 import type {
   AppCredentials,
   AppRepo,
@@ -152,6 +153,8 @@ export class FakeHttpClient implements HttpClient {
 export class FakeSessionCreator implements SessionCreator {
   readonly created: CreateSessionInput[] = [];
   readonly resumed: { userId: string; sessionId: SessionId; event: SessionEventInput }[] = [];
+  /** Sessions that were archived or deleted. */
+  readonly gone = new Set<SessionId>();
   private counter = 0;
 
   async create(input: CreateSessionInput): Promise<{ sessionId: SessionId }> {
@@ -160,6 +163,7 @@ export class FakeSessionCreator implements SessionCreator {
     return { sessionId: `sess_${this.counter}` };
   }
   async resume(userId: string, sessionId: SessionId, event: SessionEventInput): Promise<void> {
+    if (this.gone.has(sessionId)) throw new SessionGoneError(sessionId);
     this.resumed.push({ userId, sessionId, event });
   }
 }
@@ -780,6 +784,11 @@ export class InMemorySessionScopeRepo implements SessionScopeRepo {
     const k = this.key(publicationId, scopeKey);
     const row = this.rows.get(k);
     if (row) this.rows.set(k, { ...row, status });
+  }
+
+  async forgetSession(publicationId: string, scopeKey: string, sessionId: string): Promise<void> {
+    const k = this.key(publicationId, scopeKey);
+    if (this.rows.get(k)?.sessionId === sessionId) this.rows.delete(k);
   }
 
   async reassignIfInactive(

@@ -240,6 +240,20 @@ export class SqlLinearIssueSessionRepo implements LinearIssueSessionRepo {
     );
   }
 
+  async forgetSession(publicationId: string, issueId: string, sessionId: string): Promise<void> {
+    await runOnce(
+      this.db
+        .delete(linear_issue_sessions)
+        .where(
+          and(
+            eq(linear_issue_sessions.publication_id, publicationId),
+            eq(linear_issue_sessions.issue_id, issueId),
+            eq(linear_issue_sessions.session_id, sessionId),
+          ),
+        ),
+    );
+  }
+
   /** Stale-pending takeover: re-bind only when row is terminal or pending+stale. */
   async reassignIfInactive(
     publicationId: string,

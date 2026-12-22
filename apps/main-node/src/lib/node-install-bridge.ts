@@ -7,6 +7,7 @@
 // — same code path the CF gateway already runs — just with different
 // adapters under them.
 
+import { SessionGoneError } from "@open-managed-agents/integrations-core";
 import type {
   ContinueInstallArgs,
   ContinueInstallResult,
@@ -754,7 +755,7 @@ class InProcessSessionCreator implements SessionCreator {
     // agentId) tuple. 404/410 surface to the provider's webhook handler,
     // which logs and returns 200 (webhook contract — never re-deliver).
     const session = await this.opts.sessions.getById({ sessionId });
-    if (!session) throw new Error(`session_not_found: ${sessionId}`);
+    if (!session || session.archived_at) throw new SessionGoneError(sessionId);
     if (!session.agent_id) throw new Error(`session_agent_missing: ${sessionId}`);
     const agentRow = await this.opts.agents.get({
       tenantId: session.tenant_id,

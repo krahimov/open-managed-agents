@@ -180,8 +180,9 @@ export interface GitHubIssueSessionRepo {
   ): Promise<GitHubIssueSession | null>;
 
   /**
-   * Two-phase webhook claim — phase 1. INSERT OR IGNORE at status='pending'
-   * with empty placeholder session_id. Returns true when this caller won
+   * Two-phase webhook claim — phase 1. Writes status='pending' with empty
+   * placeholder session_id, over nothing or over a claim nobody will finish
+   * (failed, or pending for more than 60s). Returns true when this caller won
    * the claim, false when a sibling webhook delivery beat us to it.
    */
   claimPending(args: {
@@ -202,4 +203,8 @@ export interface GitHubIssueSessionRepo {
   /** Two-phase webhook claim — abort. DELETE pending row on sessions.create
    *  failure so a retry can re-claim. */
   releasePending(publicationId: string, issueId: string): Promise<void>;
+
+  /** Drop the link to a session that is archived or deleted, so the next event
+   *  starts a new one. A link to any other session is left alone. */
+  forgetSession(publicationId: string, issueId: string, sessionId: SessionId): Promise<void>;
 }

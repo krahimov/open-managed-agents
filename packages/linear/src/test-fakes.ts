@@ -93,6 +93,11 @@ export class InMemoryLinearIssueSessionRepo implements LinearIssueSessionRepo {
     return true;
   }
 
+  async forgetSession(publicationId: string, issueId: string, sessionId: string): Promise<void> {
+    const k = this.key(publicationId, issueId);
+    if (this.rows.get(k)?.sessionId === sessionId) this.rows.delete(k);
+  }
+
   async fulfillPending(
     publicationId: string,
     issueId: string,

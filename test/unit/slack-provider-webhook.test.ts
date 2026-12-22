@@ -546,4 +546,52 @@ describe("SlackProvider — handleWebhook", () => {
     expect(c.sessions.resumed).toHaveLength(1);
     expect(c.sessions.resumed[0].sessionId).toBe("sess_winner");
   });
+
+  describe("a thread whose session was archived or deleted", () => {
+    const thread = "1700000000.000100";
+    const deliver = async (rawBody: string) => {
+      const ts = "1700000000";
+      const out = await provider.handleWebhook({
+        providerId: "slack",
+        installationId: appId,
+        deliveryId: null,
+        headers: { "x-slack-signature": validSig(rawBody, ts), "x-slack-request-timestamp": ts },
+        rawBody,
+      });
+      await out.deferredWork?.();
+      return out;
+    };
+    const mention = (ts: string, eventId: string) =>
+      deliver(appMentionPayload({ channel: "C0CHAN", ts, thread_ts: thread, eventId }));
+    const followUp = (ts: string, eventId: string) =>
+      deliver(messagePayload({ channel: "C0CHAN", ts, thread_ts: thread, eventId, text: "thanks" }));
+
+    beforeEach(async () => {
+      await c.sessionScopes.insert({
+        tenantId: "tnt_a",
+        publicationId: pubId,
+        scopeKey: `C0CHAN:${thread}`,
+        sessionId: "sess_archived",
+        status: "active",
+        createdAt: 1_700_000_000_000,
+      });
+      c.sessions.gone.add("sess_archived");
+    });
+
+    it("gets a new session on the next mention, which later messages continue", async () => {
+      await mention("1700000005.000200", "Ev_M");
+      expect(c.sessions.created).toHaveLength(1);
+      await followUp("1700000006.000200", "Ev_F");
+      expect(c.sessions.created).toHaveLength(1);
+      expect(c.sessions.resumed.map((r) => r.sessionId)).toEqual(["sess_1"]);
+    });
+
+    it("stays quiet for a follow-up that does not mention the bot", async () => {
+      await followUp("1700000005.000200", "Ev_F1");
+      const again = await followUp("1700000006.000200", "Ev_F2");
+      expect(again).toMatchObject({ handled: false, reason: "not_addressed_to_bot" });
+      expect(c.sessions.created).toHaveLength(0);
+      expect(c.sessions.resumed).toHaveLength(0);
+    });
+  });
 });

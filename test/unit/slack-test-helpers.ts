@@ -267,6 +267,11 @@ export class FakeSlackSessionScopeRepo implements SlackSessionScopeRepo {
     if (row) this.rows.set(k, { ...row, status });
   }
 
+  async forgetSession(publicationId: string, scopeKey: string, sessionId: string): Promise<void> {
+    const k = this.key(publicationId, scopeKey);
+    if (this.rows.get(k)?.sessionId === sessionId) this.rows.delete(k);
+  }
+
   async reassignIfInactive(
     publicationId: string,
     scopeKey: string,

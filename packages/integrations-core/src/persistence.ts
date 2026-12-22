@@ -393,6 +393,9 @@ export interface SessionScopeRepo {
     scopeKey: string,
     status: SessionScopeStatus,
   ): Promise<void>;
+  /** Drop the link to a session that is archived or deleted, so the next event
+   *  starts a new one. A link to any other session is left alone. */
+  forgetSession(publicationId: string, scopeKey: string, sessionId: string): Promise<void>;
   /**
    * Atomic "re-bind a non-active scope to a fresh session" — used when the
    * dispatcher creates a new session for a scope whose old row exists but

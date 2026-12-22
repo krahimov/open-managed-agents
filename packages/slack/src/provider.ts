@@ -12,6 +12,7 @@
 // - Per_thread session granularity, scopeKey = `${channel_id}:${thread_ts}`.
 // - MCP runs via vault outbound injection of the user xoxp- token.
 
+import { SessionGoneError } from "@open-managed-agents/integrations-core";
 import type {
   Container,
   ContinueInstallInput,
@@ -969,7 +970,12 @@ export class SlackProvider implements IntegrationProvider {
     // The route handler attaches this to executionCtx.waitUntil(...).
     const deferred = async () => {
       try {
-        const sessionId = await this.dispatchEvent(pub, installation.id, event, decision.intent);
+        const sessionId = await this.dispatchEvent(pub, installation.id, event, decision.intent).catch(
+          (err: unknown) => {
+            if (!(err instanceof SessionGoneError)) throw err;
+            return this.dispatchWithoutSession(pub, installation, event, err.sessionId);
+          },
+        );
         if (sessionId) {
           await this.container.webhookEvents.attachSession(env.event_id, sessionId);
         }
@@ -986,6 +992,32 @@ export class SlackProvider implements IntegrationProvider {
       tenantId: installation.tenantId,
       deferredWork: deferred,
     };
+  }
+
+  /**
+   * The thread's or channel's session was archived or deleted. Forget it and
+   * decide again as if there had never been one: a mention or a direct message
+   * opens a new session, chatter that was only a follow-up is left alone.
+   */
+  private async dispatchWithoutSession(
+    publication: Publication,
+    installation: { id: string; botUserId: string | null },
+    event: NormalizedSlackEvent,
+    goneSessionId: string,
+  ): Promise<string | null> {
+    const scopeKey = scopeKeyFor(event, publication.sessionGranularity);
+    if (scopeKey) {
+      await this.container.sessionScopes.forgetSession(publication.id, scopeKey, goneSessionId);
+    }
+    const decision = await this.classifyDispatch(publication, event, installation.botUserId);
+    if (decision.kind !== "dispatch") {
+      await this.container.webhookEvents.attachError(
+        event.deliveryId,
+        decision.kind === "drop" ? decision.reason : decision.kind,
+      );
+      return null;
+    }
+    return this.dispatchEvent(publication, installation.id, event, decision.intent);
   }
 
   private async dispatchEvent(

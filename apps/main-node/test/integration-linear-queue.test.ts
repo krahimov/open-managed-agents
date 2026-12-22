@@ -136,6 +136,24 @@ it("takes over an issue whose session was being opened when the process died", a
   expect((await row("del_1"))?.processed_session_id).toBe(h.appended[0].sessionId);
 });
 
+it.each(["archive", "delete"] as const)("opens a new session for an issue after %s of its first one", async (end) => {
+  await mention("del_1");
+  await linear().drainPendingEvents(Date.now());
+  const first = h.appended[0];
+  await h.sessions[end]({ tenantId: first.tenantId, sessionId: first.sessionId });
+
+  await mention("del_2");
+  await linear().drainPendingEvents(Date.now());
+  await mention("del_3");
+  await linear().drainPendingEvents(Date.now());
+
+  const [, second, third] = h.appended.map((a) => a.sessionId);
+  expect(h.appended).toHaveLength(3);
+  expect(second).not.toBe(first.sessionId);
+  expect(third).toBe(second);
+  expect((await row("del_2"))?.processed_session_id).toBe(second);
+});
+
 it("records an event it had to give up on as failed, not as done", async () => {
   await mention("del_1");
   await claimIssue(Date.now());

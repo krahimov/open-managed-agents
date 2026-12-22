@@ -93,6 +93,20 @@ export class SqlSlackSessionScopeRepo implements SlackSessionScopeRepo {
     );
   }
 
+  async forgetSession(publicationId: string, scopeKey: string, sessionId: string): Promise<void> {
+    await runOnce(
+      this.db
+        .delete(slack_thread_sessions)
+        .where(
+          and(
+            eq(slack_thread_sessions.publication_id, publicationId),
+            eq(slack_thread_sessions.scope_key, scopeKey),
+            eq(slack_thread_sessions.session_id, sessionId),
+          ),
+        ),
+    );
+  }
+
   async reassignIfInactive(
     publicationId: string,
     scopeKey: string,

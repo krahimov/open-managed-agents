@@ -95,4 +95,8 @@ export interface LinearIssueSessionRepo {
   /** Two-phase webhook claim — abort. DELETE pending row on rollback so
    *  a retry can re-claim. WHERE status='pending' guards real sessions. */
   releasePending(publicationId: string, issueId: string): Promise<void>;
+
+  /** Drop the link to a session that is archived or deleted, so the next event
+   *  starts a new one. A link to any other session is left alone. */
+  forgetSession(publicationId: string, issueId: string, sessionId: SessionId): Promise<void>;
 }

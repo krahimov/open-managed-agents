@@ -152,12 +152,22 @@ export interface SessionEventInput {
   metadata?: Record<string, unknown>;
 }
 
+/** The session was deleted or archived, so it will never take an event again.
+ *  Providers drop their link to it and treat the thread or issue as new. */
+export class SessionGoneError extends Error {
+  constructor(readonly sessionId: SessionId) {
+    super(`session is archived or deleted: ${sessionId}`);
+    this.name = "SessionGoneError";
+  }
+}
+
 export interface SessionCreator {
   create(input: CreateSessionInput): Promise<{ sessionId: SessionId }>;
   /**
    * Append an event to an existing session (per_issue granularity). userId
    * is required so the host can resolve the session's tenant in O(1) without
    * scanning. Pass the same userId that owned the original `create` call.
+   * Throws SessionGoneError when the session can no longer take events.
    */
   resume(userId: UserId, sessionId: SessionId, event: SessionEventInput): Promise<void>;
 }

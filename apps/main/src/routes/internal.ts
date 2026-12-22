@@ -456,7 +456,9 @@ app.post("/sessions/:id/events", async (c) => {
   if (!tenantId) return c.json({ error: "user has no tenant" }, 404);
 
   const session = await c.var.services.sessions.get({ tenantId, sessionId });
-  if (!session) return c.json({ error: "session not found" }, 404);
+  if (!session || session.archived_at) {
+    return c.json({ error: "session is archived or deleted" }, 410);
+  }
   if (!session.environment_id) {
     return c.json({ error: "session has no environment_id" }, 400);
   }

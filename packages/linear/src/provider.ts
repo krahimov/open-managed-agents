@@ -7,6 +7,7 @@
 // via the Container. The provider itself is pure logic and unit-testable
 // with the in-memory fakes from @open-managed-agents/integrations-core/test-fakes.
 
+import { SessionGoneError } from "@open-managed-agents/integrations-core";
 import type {
   Container,
   ContinueInstallInput,
@@ -946,12 +947,20 @@ export class LinearProvider implements IntegrationProvider {
       if (existing && existing.status === "active") {
         // Linear is the source of truth; we don't track session lifecycle in
         // our DB. The row's status field is just a "claim marker" — assume
-        // any active row points at a still-resumable session. If resume
-        // fails (session was archived/deleted), fall through to claim.
+        // any active row points at a still-resumable session. If that was
+        // archived or deleted, forget it so the claim below succeeds; after
+        // any other failure the claim is refused and the event is retried.
         try {
           await this.container.sessions.resume(publication.userId, existing.sessionId, sessionEvent);
           return existing.sessionId;
         } catch (err) {
+          if (err instanceof SessionGoneError) {
+            await this.container.linearIssueSessions.forgetSession(
+              publication.id,
+              event.issueId,
+              existing.sessionId,
+            );
+          }
           console.warn(
             `[linear-dispatch] resume failed for session=${existing.sessionId} issue=${event.issueId} — falling through to claim. err=${
               err instanceof Error ? err.message : String(err)
