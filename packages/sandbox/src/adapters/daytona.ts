@@ -1071,7 +1071,9 @@ export class DaytonaSandbox implements SandboxExecutor {
         // them back could undo a delete, so they are kept outside the mount.
         for (const rel of local) {
           if (stored.has(rel)) continue;
-          const aside = remoteJoin(`/var/lib/oma/memory-set-aside/${encodeURIComponent(mount.storeName)}`, rel);
+          // Only agent computers prepare /var/lib/oma for the sandbox user.
+          const base = this.box.scope === "session" ? "/tmp/oma" : "/var/lib/oma";
+          const aside = remoteJoin(`${base}/memory-set-aside/${encodeURIComponent(mount.storeName)}`, rel);
           await this.runSetup(
             sb,
             `mkdir -p ${shellEscape(remoteDirname(aside))} && mv -f ${shellEscape(remoteJoin(mount.mountPoint, rel))} ${shellEscape(aside)}`,

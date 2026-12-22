@@ -288,8 +288,12 @@ describe("memory store sync on a computer several sessions share", () => {
     expect(f.bucket.text("store-1/note.md")).toBe("from-a\nfrom-b\n");
   });
 
-  it("does not bring back files an earlier release left on the box, and keeps them aside", async () => {
-    const f = fixture("agent");
+  // A plain session box has no /var/lib/oma its user may write to.
+  it.each([
+    ["agent", "/var/lib/oma"],
+    ["session", "/tmp/oma"],
+  ] as const)("does not bring back files an earlier release left on the box, and keeps them aside (%s scope)", async (scope, base) => {
+    const f = fixture(scope);
     f.bucket.set("store-1/note.md", "v1");
     // The box as the previous release left it: files, and no record of them.
     const a = f.adapter();
@@ -298,6 +302,6 @@ describe("memory store sync on a computer several sessions share", () => {
     await a.exec("true");
     expect([...f.bucket.objects.keys()]).toEqual(["store-1/note.md"]);
     expect(f.sb().isFile("/mnt/memory/notes/deleted.md")).toBe(false);
-    expect(f.sb().readText("/var/lib/oma/memory-set-aside/notes/deleted.md")).toBe("gone\n");
+    expect(f.sb().readText(`${base}/memory-set-aside/notes/deleted.md`)).toBe("gone\n");
   });
 });
