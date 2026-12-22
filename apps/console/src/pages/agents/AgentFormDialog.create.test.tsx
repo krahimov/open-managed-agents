@@ -535,3 +535,40 @@ describe("New agent: MCP servers", () => {
     expect(created[0].mcp_servers).toEqual([{ name: "github", type: "url", url: "https://mcp.example.com/mcp" }]);
   });
 });
+
+describe("New agent: app sign-in", () => {
+  it("is finished by its own window, not by a sign-in from another tab", async () => {
+    const popup = { closed: false, location: { href: "" }, close: vi.fn() };
+    vi.spyOn(window, "open").mockReturnValue(popup as unknown as Window);
+    let callback = "";
+    server.use(
+      http.get("*/v1/composio/status", () => HttpResponse.json({ configured: true })),
+      http.get("*/v1/vaults", () => HttpResponse.json({ data: [{ id: "vlt_1", name: "Connected Apps" }] })),
+      http.post("*/v1/vaults/vlt_1/credentials/composio_accounts/link", async ({ request }) => {
+        callback = ((await request.json()) as { callback_url: string }).callback_url;
+        return HttpResponse.json({ redirect_url: "https://connect.example/x", connected_account_id: "ca_1", auth_config_id: "ac_1" });
+      }),
+    );
+    const finished = (flow_id: string | null) =>
+      act(() => {
+        window.dispatchEvent(
+          new MessageEvent("message", {
+            origin: window.location.origin,
+            data: { type: "composio_auth_complete", toolkit: new URL(callback).searchParams.get("toolkit"), flow_id },
+          }),
+        );
+      });
+    renderCreate();
+    await pickBlank();
+    fireEvent.click(screen.getByRole("tab", { name: /Apps/ }));
+    await waitFor(() => expect(screen.getAllByRole("button", { name: "Connect account" })[0]).toBeEnabled());
+    fireEvent.click(screen.getAllByRole("button", { name: "Connect account" })[0]);
+    expect(await screen.findByRole("button", { name: "Finish sign-in" })).toBeInTheDocument();
+
+    finished("another-tab");
+    expect(screen.queryByRole("button", { name: "Connected" })).not.toBeInTheDocument();
+    finished(new URL(callback).searchParams.get("flow"));
+    expect(screen.getByRole("button", { name: "Connected" })).toBeInTheDocument();
+    vi.restoreAllMocks();
+  });
+});

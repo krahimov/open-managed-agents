@@ -23,7 +23,7 @@ import { ApiError, getActiveTenantId, readApiErrorMessage, useApi } from "../../
 import { useConfirmEngine } from "../../lib/server-features";
 import { getClerkBearerToken } from "../../lib/clerk-auth";
 import { useApiQuery } from "../../lib/useApiQuery";
-import { subscribeOAuthMessages } from "../../lib/oauth-popup";
+import { isOAuthFlowResult, newOAuthFlowId, subscribeOAuthMessages } from "../../lib/oauth-popup";
 import { pickDefaultEnvironmentId } from "../../lib/default-environment";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogTitle } from "@/components/ui/dialog";
@@ -222,6 +222,8 @@ export function AgentFormDialog({
   const composioAuthWaitersRef = useRef<
     Map<string, Set<(completion: ComposioAuthCompletion) => void>>
   >(new Map());
+  /** The app sign-ins this form opened: it hears the ones of other tabs too. */
+  const flowsRef = useRef(new Set<string>());
   const composioAuthFailureWaitersRef = useRef<Map<string, Set<(err: Error) => void>>>(
     new Map(),
   );
@@ -502,11 +504,12 @@ export function AgentFormDialog({
             toolkit?: string;
             connected_account_id?: string;
             auth_config_id?: string;
+            flow_id?: string;
             error?: string;
           };
         }
       ).data;
-      if (data?.type !== "composio_auth_complete") return;
+      if (data?.type !== "composio_auth_complete" || !isOAuthFlowResult(data, flowsRef.current)) return;
       if ("error" in data && typeof data.error === "string" && data.error) {
         const toolkit = data.toolkit ? normalizeToolkitSlug(data.toolkit) : undefined;
         setConnectingIntegration(null);
@@ -744,7 +747,9 @@ export function AgentFormDialog({
     }));
     try {
       const vault = await ensureIntegrationVault();
-      const callbackParams = new URLSearchParams({ toolkit: slug });
+      const flow = newOAuthFlowId();
+      flowsRef.current.add(flow);
+      const callbackParams = new URLSearchParams({ toolkit: slug, flow });
       if (opts.keepCallbackOpen) callbackParams.set("keep_open", "1");
       const callbackUrl = `${window.location.origin}/composio/callback?${callbackParams.toString()}`;
       const link = await api<{
