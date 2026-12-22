@@ -328,48 +328,29 @@ export function buildEvalRoutes(deps: EvalRoutesDeps) {
   // POST /v1/evals/suites/:id — partial update
   app.post("/suites/:id", async (c) => {
     if (!deps.kv) return c.json({ error: "suites unavailable on this runtime" }, 501);
-    const t = c.var.tenant_id;
-    const key = suiteKey(t, c.req.param("id"));
-    const raw = await deps.kv.get(key);
-    if (raw === null) return c.json({ error: "Suite not found" }, 404);
-    const suite = JSON.parse(raw) as EvalSuite;
-
+    const key = suiteKey(c.var.tenant_id, c.req.param("id"));
     const body = await c.req
       .json<Partial<EvalSuite> & { append_task?: EvalTaskSpec }>()
       .catch(() => null);
     if (!body) return c.json({ error: "invalid JSON body" }, 400);
 
-    if (body.name !== undefined) {
-      if (typeof body.name !== "string" || !body.name.trim()) {
-        return c.json({ error: "name must be a non-empty string" }, 400);
+    // The suite is one JSON value, so two updates at once would drop one of
+    // them. Reapply the change to the newer value when it moved underneath.
+    for (let attempt = 0; attempt < 10; attempt++) {
+      const raw = await deps.kv.get(key);
+      if (raw === null) return c.json({ error: "Suite not found" }, 404);
+      const suite = JSON.parse(raw) as EvalSuite;
+      const error = applySuiteUpdate(suite, body);
+      if (error) return c.json({ error }, 400);
+      suite.updated_at = new Date().toISOString();
+      const next = JSON.stringify(suite);
+      if (!deps.kv.replace) {
+        await deps.kv.put(key, next);
+        return c.json(suite);
       }
-      suite.name = body.name.trim();
+      if (await deps.kv.replace(key, raw, next)) return c.json(suite);
     }
-    if (body.agent_id !== undefined) suite.agent_id = body.agent_id || undefined;
-    if (body.judge !== undefined) suite.judge = body.judge || undefined;
-    if (body.baseline_run_id !== undefined) suite.baseline_run_id = body.baseline_run_id || undefined;
-    if (body.tasks !== undefined) {
-      if (!Array.isArray(body.tasks)) return c.json({ error: "tasks must be an array" }, 400);
-      for (const task of body.tasks) {
-        const taskErr = taskSpecError(task);
-        if (taskErr) return c.json({ error: taskErr }, 400);
-      }
-      const dup = duplicateTaskId(body.tasks);
-      if (dup) return c.json({ error: `duplicate task id in suite: ${dup}` }, 400);
-      suite.tasks = body.tasks;
-    }
-    if (body.append_task !== undefined) {
-      const taskErr = taskSpecError(body.append_task);
-      if (taskErr) return c.json({ error: taskErr }, 400);
-      if (suite.tasks.some((task) => task.id === body.append_task!.id)) {
-        return c.json({ error: `task id already exists in suite: ${body.append_task.id}` }, 400);
-      }
-      suite.tasks = [...suite.tasks, body.append_task];
-    }
-
-    suite.updated_at = new Date().toISOString();
-    await deps.kv.put(key, JSON.stringify(suite));
-    return c.json(suite);
+    return c.json({ error: "Suite is being updated by someone else. Try again." }, 409);
   });
 
   // DELETE /v1/evals/suites/:id — hard delete
@@ -429,6 +410,40 @@ export function buildEvalRoutes(deps: EvalRoutesDeps) {
   });
 
   return app;
+}
+
+/** Applies a partial update in place; returns the validation error, if any. */
+function applySuiteUpdate(
+  suite: EvalSuite,
+  body: Partial<EvalSuite> & { append_task?: EvalTaskSpec },
+): string | null {
+  if (body.name !== undefined) {
+    if (typeof body.name !== "string" || !body.name.trim()) return "name must be a non-empty string";
+    suite.name = body.name.trim();
+  }
+  if (body.agent_id !== undefined) suite.agent_id = body.agent_id || undefined;
+  if (body.judge !== undefined) suite.judge = body.judge || undefined;
+  if (body.baseline_run_id !== undefined) suite.baseline_run_id = body.baseline_run_id || undefined;
+  if (body.tasks !== undefined) {
+    if (!Array.isArray(body.tasks)) return "tasks must be an array";
+    for (const task of body.tasks) {
+      const taskErr = taskSpecError(task);
+      if (taskErr) return taskErr;
+    }
+    const dup = duplicateTaskId(body.tasks);
+    if (dup) return `duplicate task id in suite: ${dup}`;
+    suite.tasks = body.tasks;
+  }
+  if (body.append_task !== undefined) {
+    const appended = body.append_task;
+    const taskErr = taskSpecError(appended);
+    if (taskErr) return taskErr;
+    if (suite.tasks.some((task) => task.id === appended.id)) {
+      return `task id already exists in suite: ${appended.id}`;
+    }
+    suite.tasks = [...suite.tasks, appended];
+  }
+  return null;
 }
 
 function rowToApi(run: EvalRunRow) {

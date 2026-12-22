@@ -42,7 +42,7 @@ import {
   extractResults,
   kvKey,
 } from "./types";
-import { computeTaskMetrics, computeRunRollup } from "./metrics";
+import { computeTaskMetrics, computeRunRollup, passThresholdOf, trialPassed } from "./metrics";
 
 /** Narrow services shape — just what the runner actually touches.
  *  Keeps the package decoupled from packages/services. CF satisfies
@@ -110,6 +110,16 @@ function fwd(
     headers: { "Content-Type": "application/json" },
     body: body !== undefined ? body : undefined,
   }));
+}
+
+/** `fwd` for calls the trial cannot proceed without: non-2xx throws. */
+async function fwdOk(...args: Parameters<typeof fwd>): Promise<Response> {
+  const res = await fwd(...args);
+  if (!res.ok) {
+    const body = await res.text().catch(() => "");
+    throw new Error(`${args[2] ?? "GET"} ${args[1].split("?")[0]} failed: HTTP ${res.status} ${body.slice(0, 200)}`);
+  }
+  return res;
 }
 
 // ---------- Run / task lifecycle ----------
@@ -187,7 +197,7 @@ async function createTaskSession(
     );
   }
 
-  await fwd(binding, `/sessions/${sessionId}/init`, "PUT", JSON.stringify({
+  await fwdOk(binding, `/sessions/${sessionId}/init`, "PUT", JSON.stringify({
     agent_id: run.agent_id,
     environment_id: run.environment_id,
     title: `eval ${run.id} :: ${task.id}`,
@@ -207,7 +217,7 @@ async function postUserMessage(
 ): Promise<void> {
   const binding = await ctx.getSandboxBinding(run.tenant_id, run.environment_id);
   if (!binding) throw new Error("environment binding lost");
-  await fwd(binding, `/sessions/${sessionId}/event`, "POST", JSON.stringify({
+  await fwdOk(binding, `/sessions/${sessionId}/event`, "POST", JSON.stringify({
     type: "user.message",
     content: [{ type: "text", text }],
   }));
@@ -488,8 +498,9 @@ async function buildAndStoreTrajectory(
       const all: StoredEvent[] = [];
       let afterSeq = 0;
       while (true) {
-        const res = await fwd(binding, `/sessions/${sessionId}/events?limit=1000&order=asc&after_seq=${afterSeq}`, "GET");
-        if (!res.ok) break;
+        // A failed page must fail the finalize (it is retried), never be
+        // graded as a shorter conversation.
+        const res = await fwdOk(binding, `/sessions/${sessionId}/events?limit=1000&order=asc&after_seq=${afterSeq}`, "GET");
         const body = (await res.json()) as { data?: StoredEvent[]; has_more?: boolean };
         const batch = body.data || [];
         all.push(...batch);
@@ -670,7 +681,10 @@ async function advanceTask(
 
   const completed = task.trials.filter((t) => t.status === "completed").length;
   const failed = task.trials.filter((t) => t.status === "failed").length;
-  task.trial_pass_count = completed;
+  const threshold = passThresholdOf(task);
+  task.trial_pass_count = task.trials.filter(
+    (t) => t.status === "completed" && t.ungraded !== true && trialPassed(t, threshold),
+  ).length;
   task.trial_total = task.trials.length;
   if (completed + failed === task.trials.length) {
     if (completed === task.trials.length) {

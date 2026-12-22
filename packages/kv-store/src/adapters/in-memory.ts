@@ -44,6 +44,12 @@ export class InMemoryKvStore implements KvStore {
     this.map.set(key, { value, expiresAt });
   }
 
+  async replace(key: string, expected: string, value: string): Promise<boolean> {
+    if ((await this.get(key)) !== expected) return false;
+    this.map.set(key, { ...this.map.get(key), value });
+    return true;
+  }
+
   async delete(key: string): Promise<void> {
     this.map.delete(key);
   }
