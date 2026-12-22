@@ -23,6 +23,7 @@ import { useNavigation } from "./navigation";
 import { NewSessionHost } from "./sessions/NewSessionDialog";
 import { IMessageOnboarding } from "./IMessageOnboarding";
 import { TelegramOnboarding } from "./TelegramOnboarding";
+import { useActiveWorkspace } from "./TenantSwitcher";
 import { Tip } from "./Tip";
 
 /**
@@ -94,6 +95,12 @@ function RouteChords() {
   return null;
 }
 
+/** Settles which workspace this tab works in, whether or not the sidebar is on screen. */
+function WorkspacePin() {
+  useActiveWorkspace();
+  return null;
+}
+
 export function AppShell() {
   const { isAuthenticated, isLoading } = useAuth();
   const { pathname, search, hash } = useLocation();
@@ -135,6 +142,7 @@ export function AppShell() {
           Skip to content
         </a>
         <NavigationProgress />
+        <WorkspacePin />
         <RouteChords />
         <CommandPalette />
         {/* The one place a session starts from; see lib/shell-events startSession(). */}
