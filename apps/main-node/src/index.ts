@@ -4,6 +4,7 @@ import { TelegramOnboarding } from "./lib/telegram-onboarding.js";
 import { ChannelKeyLinks, KEY_PAGE_PATH } from "./lib/channel-key-links.js";
 import { DesktopGateway } from "./lib/desktop-gateway.js";
 import { hasRunningSession } from "./lib/running-sessions.js";
+import { agentsWithBaselinePolicy, sessionsRecordingPolicy } from "./lib/baseline-policy.js";
 /**
  * apps/main-node — self-host Node entry for the Open Managed Agents API.
  *
@@ -2355,10 +2356,14 @@ const channelKeyLinks = new ChannelKeyLinks({
   log: (op, fields) => logger.info({ op, ...fields }, op),
 });
 
+// What schedules, channels, webhooks and evals create sessions with.
+const policyAgents = agentsWithBaselinePolicy(agentsService, permissionGrantService);
+const policySessions = sessionsRecordingPolicy(sessionsService, appendAndPublish);
+
 function channelDependencies(label: string): import("./lib/channel-onboarding.js").ChannelDeps {
   return {
     keyLinks: channelKeyLinks,
-    sql, agents: agentsService, sessions: sessionsService, router: sessionRouter,
+    sql, agents: policyAgents, sessions: policySessions, router: sessionRouter,
     attachAgentMemory: attachAgentMemoryQuietly,
     prepareAgentSnapshot: prepareVaultSessionSnapshot,
     publicBaseUrl: process.env.PUBLIC_BASE_URL,
@@ -3784,8 +3789,8 @@ if (platformRootSecret) {
     gatewayOrigin: gatewayOrigin.replace(/\/+$/, ""),
     vaults: vaultService,
     credentials: credentialService,
-    sessions: sessionsService,
-    agents: agentsService,
+    sessions: policySessions,
+    agents: policyAgents,
     attachAgentMemory: attachAgentMemoryQuietly,
     prepareAgentSnapshot: prepareVaultSessionSnapshot,
     resolveTenantId: async (userId) => {
@@ -4196,8 +4201,8 @@ const ambientDispatcher = new NodeAmbientDispatcher({
     return environment ? toEnvironmentConfig(environment) : null;
   },
   ambientRules: ambientRulesService,
-  agents: agentsService,
-  sessions: sessionsService,
+  agents: policyAgents,
+  sessions: policySessions,
   attachAgentMemory: attachAgentMemoryQuietly,
   // Same lever the integrations bridge uses: append a user.message via
   // NodeSessionRouter so the harness runs a real turn.
@@ -4243,9 +4248,9 @@ if (process.env.DAYTONA_API_KEY && sandboxSweepCronFromEnv(process.env)) {
 const { buildNodeJudgeResolver } = await import("./lib/eval-judge.js");
 const scheduler = buildNodeScheduler({
   evalServices: {
-    agents: agentsService,
+    agents: policyAgents,
     environments: environmentsService,
-    sessions: sessionsService,
+    sessions: policySessions,
     evals: evalsService,
     kv,
   },

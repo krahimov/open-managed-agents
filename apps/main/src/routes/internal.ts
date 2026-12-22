@@ -337,7 +337,12 @@ app.post("/sessions", async (c) => {
   // the snapshot the DO uses, not just the one we persist below).
   const vaultIds = body.vaultIds ?? [];
   const { tenant_id: _atid, ...agentBase } = agentRow;
-  let agentSnapshot: AgentConfig = agentBase;
+  // Same baseline policy a session started through the API gets.
+  const policy = await c.var.services.permissionGrants.resolveEffectivePolicy({
+    tenantId,
+    agentId: body.agentId,
+  });
+  let agentSnapshot: AgentConfig = policy ? { ...agentBase, effective_policy: policy } : agentBase;
   if (body.mcpServers && body.mcpServers.length > 0) {
     agentSnapshot = injectMcpServersIntoSnapshot(agentSnapshot, body.mcpServers);
   }
