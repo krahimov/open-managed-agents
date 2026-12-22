@@ -10,15 +10,16 @@
 // stable. Each NOTIFY payload carries `{sid, seq}` so subscribers can
 // filter cheaply (skip when there's no local writer for sid).
 //
-// Missed-notify recovery: postgres.js auto-reconnects, but NOTIFYs
-// emitted while the LISTEN socket is down are lost. We track the last
-// forwarded seq per session and on every NOTIFY fetch
-// `seq > lastForwarded` so a single notify also flushes any gap.
+// Delivery: while a session has local writers, its stored events reach
+// them once each, in seq order. Seqs have no gaps, so the only state needed
+// is the last one delivered. The next seq goes straight out; anything
+// further ahead (another replica wrote in between, or a NOTIFY was lost)
+// first fetches what is missing, and later frames wait behind that fetch.
+// The echo of an own NOTIFY, or an overlapping one, is at or below the last
+// seq and is dropped. A session without writers has no state.
 //
-// publish() does the local fanout AND issues NOTIFY. Local writers on
-// the originating replica receive the event immediately; the NOTIFY
-// echo is filtered out by the lastForwarded watermark (we bump it
-// before NOTIFY, so the LISTEN callback's getEventsAfter returns []).
+// Frames that are not stored (token chunks, pending-queue notices) have no
+// place in that order. They are local only.
 
 import type { SessionEvent } from "@open-managed-agents/shared";
 import { getLogger } from "@open-managed-agents/observability";
@@ -57,11 +58,33 @@ export type FetchEventsAfter = (
 export interface PgEventStreamHubOptions {
   dsn: string;
   fetchEventsAfter: FetchEventsAfter;
+  /** Highest stored seq of a session, 0 when it has no events. */
+  fetchLastSeq?: (sessionId: string) => Promise<number>;
+}
+
+type StreamEvent = SessionEvent & { seq?: number };
+
+/** One thing to deliver: a frame, or word that `seq` was stored elsewhere. */
+type Item = { seq?: number; event?: StreamEvent };
+
+interface LiveSession {
+  writers: Set<EventWriter>;
+  /** Last stored seq the writers were given (or had before they joined). */
+  last: number | undefined;
+  /** Non-null while a fetch runs; whatever comes in meanwhile waits here. */
+  waiting: Item[] | null;
+  retry: ReturnType<typeof setTimeout> | null;
+}
+
+const RETRY_MS = 1_000;
+
+/** The promotion notice repeats the seq of the message it is about. */
+function storedSeq(event: StreamEvent): number | undefined {
+  return (event.type as string) === "system.user_message_promoted" ? undefined : event.seq;
 }
 
 export class PgEventStreamHub implements EventStreamHub {
-  private subs = new Map<string, Set<EventWriter>>();
-  private lastForwarded = new Map<string, number>();
+  private subs = new Map<string, LiveSession>();
   private listenHandle: PgListenHandle | null = null;
   private listenSql: PgSql | null = null;
   private notifySql: PgSql | null = null;
@@ -78,57 +101,68 @@ export class PgEventStreamHub implements EventStreamHub {
     // bursts of NOTIFYs don't starve the LISTEN reconnect path.
     hub.listenSql = mod.default(opts.dsn, { max: 1 });
     hub.notifySql = mod.default(opts.dsn, { max: 2 });
-    hub.listenHandle = await hub.listenSql.listen(CHANNEL, (payload) =>
-      void hub.onNotify(payload),
+    hub.listenHandle = await hub.listenSql.listen(
+      CHANNEL,
+      (payload) => hub.onNotify(payload),
+      // Also runs after a reconnect: NOTIFYs sent meanwhile are lost.
+      () => {
+        for (const sid of hub.subs.keys()) hub.deliver(sid, { seq: Number.POSITIVE_INFINITY });
+      },
     );
     return hub;
   }
 
-  attach(sessionId: string, writer: EventWriter): () => void {
-    let set = this.subs.get(sessionId);
-    if (!set) {
-      set = new Set();
-      this.subs.set(sessionId, set);
+  /** Where a stream that is about to attach starts: pass it to attach().
+   *  Undefined when unknown; the first event then sets the start. */
+  async lastSeq(sessionId: string): Promise<number | undefined> {
+    try {
+      return await this.opts.fetchLastSeq?.(sessionId);
+    } catch (err) {
+      log.warn({ err, op: "pg_hub.fetch_last_seq_failed", session_id: sessionId }, "fetchLastSeq failed");
+      return undefined;
     }
-    set.add(writer);
+  }
+
+  attach(sessionId: string, writer: EventWriter, sinceSeq?: number): () => void {
+    let live = this.subs.get(sessionId);
+    if (!live) {
+      live = { writers: new Set(), last: undefined, waiting: null, retry: null };
+      this.subs.set(sessionId, live);
+    }
+    live.last ??= sinceSeq;
+    live.writers.add(writer);
+    const joined = live;
     return () => {
-      set!.delete(writer);
-      if (set!.size === 0) {
-        this.subs.delete(sessionId);
-        this.lastForwarded.delete(sessionId);
-      }
+      joined.writers.delete(writer);
+      this.dropIfUnused(sessionId, joined);
     };
   }
 
-  publish(sessionId: string, event: SessionEvent & { seq?: number }): void {
-    // Local fanout first so the originating replica's clients see the
-    // event even if NOTIFY round-trips slowly. Bump lastForwarded BEFORE
-    // notifying so the echo callback short-circuits on the local side.
-    this.localFanout(sessionId, event);
-    if (event.seq !== undefined) {
-      const cur = this.lastForwarded.get(sessionId) ?? -1;
-      if (event.seq > cur) this.lastForwarded.set(sessionId, event.seq);
-    }
-    const payload = JSON.stringify({ sid: sessionId, seq: event.seq ?? null });
-    if (this.notifySql) {
-      void this.notifySql.notify(CHANNEL, payload).catch((err) => {
-        log.warn({ err, op: "pg_hub.notify_failed" }, "NOTIFY failed");
-      });
-    }
+  publish(sessionId: string, event: StreamEvent): void {
+    // Local delivery first so the originating replica's clients see the
+    // event even if NOTIFY round-trips slowly.
+    const seq = storedSeq(event);
+    this.deliver(sessionId, { event, seq });
+    // Other replicas read the event from the log; without a seq there is
+    // nothing there to read.
+    if (seq === undefined || !this.notifySql) return;
+    void this.notifySql.notify(CHANNEL, JSON.stringify({ sid: sessionId, seq })).catch((err) => {
+      log.warn({ err, op: "pg_hub.notify_failed" }, "NOTIFY failed");
+    });
   }
 
   closeSession(sessionId: string): void {
-    const set = this.subs.get(sessionId);
-    if (!set) return;
-    for (const w of set) {
+    const live = this.subs.get(sessionId);
+    if (!live) return;
+    for (const w of live.writers) {
       try {
         w.close();
       } catch {
         // ignore
       }
     }
-    this.subs.delete(sessionId);
-    this.lastForwarded.delete(sessionId);
+    live.writers.clear();
+    this.dropIfUnused(sessionId, live);
   }
 
   async stop(): Promise<void> {
@@ -151,40 +185,74 @@ export class PgEventStreamHub implements EventStreamHub {
 
   // ── internals ──────────────────────────────────────────────────────
 
-  /** NOTIFY callback. Fetches events newer than what this replica has
-   *  already forwarded for the session and pushes to local writers. */
-  private async onNotify(payload: string): Promise<void> {
-    let sid: string;
+  private onNotify(payload: string): void {
     try {
-      const parsed = JSON.parse(payload) as { sid?: string };
-      if (typeof parsed.sid !== "string") return;
-      sid = parsed.sid;
+      const { sid, seq } = JSON.parse(payload) as { sid?: string; seq?: number | null };
+      // No seq: a process from before this version announcing a frame it
+      // did not store.
+      if (typeof sid === "string" && typeof seq === "number") this.deliver(sid, { seq });
     } catch {
-      return;
+      // not ours
     }
-    const set = this.subs.get(sid);
-    if (!set || set.size === 0) return;
-    const after = this.lastForwarded.get(sid) ?? -1;
-    let events: Array<SessionEvent & { seq?: number }> = [];
-    try {
-      events = await this.opts.fetchEventsAfter(sid, after);
-    } catch (err) {
-      log.warn({ err, op: "pg_hub.fetch_events_failed", session_id: sid }, "fetchEventsAfter failed");
-      return;
-    }
-    if (events.length === 0) return;
-    for (const ev of events) this.localFanout(sid, ev);
-    const last = events[events.length - 1];
-    const lastSeq = (last as { seq?: number }).seq;
-    if (lastSeq !== undefined) this.lastForwarded.set(sid, lastSeq);
   }
 
-  private localFanout(sessionId: string, event: SessionEvent & { seq?: number }): void {
-    const set = this.subs.get(sessionId);
-    if (!set) return;
-    for (const w of set) {
+  private deliver(sessionId: string, item: Item): void {
+    const live = this.subs.get(sessionId);
+    if (!live) return;
+    if (live.waiting) live.waiting.push(item);
+    else if (!this.deliverNow(sessionId, live, item)) void this.catchUp(sessionId, live, item);
+  }
+
+  /** False when `item` is ahead of what the writers have. */
+  private deliverNow(sessionId: string, live: LiveSession, { seq, event }: Item): boolean {
+    if (seq === undefined) {
+      if (event) this.localFanout(sessionId, live, event);
+      return true;
+    }
+    if (live.last === undefined) {
+      if (!Number.isFinite(seq)) return true;
+      live.last = seq - 1;
+    }
+    if (seq <= live.last) return true;
+    if (!event || seq > live.last + 1) return false;
+    live.last = seq;
+    this.localFanout(sessionId, live, event);
+    return true;
+  }
+
+  private async catchUp(sessionId: string, live: LiveSession, first: Item): Promise<void> {
+    const waiting = (live.waiting = [first]);
+    try {
+      for (let item = waiting.shift(); item; item = waiting.shift()) {
+        if (this.deliverNow(sessionId, live, item)) continue;
+        const events = await this.opts.fetchEventsAfter(sessionId, live.last!);
+        if (this.subs.get(sessionId) !== live) return; // everyone left meanwhile
+        for (const event of events) this.deliverNow(sessionId, live, { event, seq: event.seq });
+        // Announced but not in the log: the session was deleted. Pass it on
+        // rather than ask again forever.
+        if (item.event && item.seq! > live.last!) {
+          live.last = item.seq;
+          this.localFanout(sessionId, live, item.event);
+        }
+      }
+    } catch (err) {
+      log.warn({ err, op: "pg_hub.fetch_events_failed", session_id: sessionId }, "fetchEventsAfter failed");
+      // The log still has everything stored, so only other frames are lost.
+      // Nothing else may ever be published for this session: ask again.
+      live.retry ??= setTimeout(() => {
+        live.retry = null;
+        this.deliver(sessionId, { seq: Number.POSITIVE_INFINITY });
+      }, RETRY_MS);
+      live.retry.unref?.();
+    } finally {
+      live.waiting = null;
+    }
+  }
+
+  private localFanout(sessionId: string, live: LiveSession, event: StreamEvent): void {
+    for (const w of live.writers) {
       if (w.closed) {
-        set.delete(w);
+        live.writers.delete(w);
         continue;
       }
       try {
@@ -193,5 +261,12 @@ export class PgEventStreamHub implements EventStreamHub {
         // half-closed; sweep next time
       }
     }
+    this.dropIfUnused(sessionId, live);
+  }
+
+  private dropIfUnused(sessionId: string, live: LiveSession): void {
+    if (live.writers.size > 0 || this.subs.get(sessionId) !== live) return;
+    this.subs.delete(sessionId);
+    if (live.retry) clearTimeout(live.retry);
   }
 }

@@ -298,6 +298,15 @@ export class SqlEventLog implements EventLogRepo {
     return max;
   }
 
+  /** Highest seq of any type, 0 when the session has no events. */
+  async getLastSeqAsync(): Promise<number> {
+    const r = await this.sql
+      .prepare(`SELECT MAX(seq) AS seq FROM session_events WHERE session_id = ?`)
+      .bind(this.sessionId)
+      .first<{ seq: number | null }>();
+    return Number(r?.seq ?? 0);
+  }
+
   async getLastEventSeqAsync(type: string): Promise<number> {
     const r = await this.sql
       .prepare(

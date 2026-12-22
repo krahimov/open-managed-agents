@@ -389,7 +389,8 @@ export class NodeSessionRouter implements SessionRouter {
     // Subscribe BEFORE awaiting the SQL snapshot. Events committed after
     // that snapshot are buffered, then delivered after history, so neither
     // side of the replay/live handoff can lose them.
-    const detach = this.deps.hub.attach(sessionId, writer);
+    const sinceSeq = this.deps.hub.lastSeq ? await this.deps.hub.lastSeq(sessionId) : undefined;
+    const detach = this.deps.hub.attach(sessionId, writer, sinceSeq);
     try {
       if (needsReplay && includeChunks && this.deps.workQueue) {
         // Outbox replay (CF parity): a reconnecting chunks-enabled client

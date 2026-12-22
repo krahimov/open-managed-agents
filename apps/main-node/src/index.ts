@@ -874,6 +874,7 @@ if (usePostgres) {
   hub = await PgEventStreamHub.create({
     dsn: dbUrl,
     fetchEventsAfter: (sid, afterSeq) => newEventLog(sid).getEventsAsync(afterSeq),
+    fetchLastSeq: (sid) => newEventLog(sid).getLastSeqAsync(),
   });
 } else {
   hub = new InProcessEventStreamHub();
