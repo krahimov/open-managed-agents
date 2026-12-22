@@ -7,7 +7,7 @@ import {
   type UseMutationOptions,
   type UseQueryOptions,
 } from "@tanstack/react-query";
-import { useCallback, useMemo } from "react";
+import { useCallback, useMemo, useRef } from "react";
 import { ApiError, useApi } from "./api";
 import { reportReadFailure } from "./read-failures";
 
@@ -52,6 +52,9 @@ function isFinal(error: unknown): boolean {
   if (!(error instanceof ApiError)) return false;
   return error.status >= 400 && error.status < 500 && error.status !== 408 && error.status !== 429;
 }
+
+/** The server's answer to a page cursor it does not know (GET /v1/files: the row was deleted). */
+const isLostCursor = (error: unknown): boolean => error instanceof ApiError && error.status === 400;
 
 /**
  * The retry rule for reads: the client's own count (one retry, none in
@@ -251,8 +254,9 @@ export function useInfiniteApiQuery<T>(
         // A failed refresh of a list that is on screen is not reported. A
         // failed "load more" is: `pageParam` is set, and the rows asked for
         // are missing.
-        const refreshing = pageParam === undefined && client.getQueryData(queryKey) !== undefined;
-        if (refreshing && typeof err === "object" && err !== null) refreshFailures.add(err);
+        // So is a cursor the server no longer knows: `loadMore` recovers from it.
+        const quiet = (pageParam === undefined && client.getQueryData(queryKey) !== undefined) || (pageParam !== undefined && isLostCursor(err));
+        if (quiet && typeof err === "object" && err !== null) refreshFailures.add(err);
         throw err;
       }
     },
@@ -279,11 +283,20 @@ export function useInfiniteApiQuery<T>(
     return pages.flatMap((p) => p.data);
   }, [query.data]);
 
+  const lostCursor = useRef<unknown>(undefined);
   const loadMore = useCallback(() => {
-    if (query.hasNextPage && !query.isFetchingNextPage) {
-      void query.fetchNextPage();
-    }
-  }, [query]);
+    if (!query.hasNextPage || query.isFetchingNextPage) return;
+    const pages = query.data?.pages ?? [];
+    const cursor = getNextCursor(pages[pages.length - 1]);
+    void query.fetchNextPage().then((after) => {
+      // The row the cursor names was deleted meanwhile. The rows on screen
+      // are out of date, so read them again; that gives a cursor that works.
+      // Once per cursor: a server that refuses every cursor is not asked forever.
+      if (!isLostCursor(after.error) || lostCursor.current === cursor) return;
+      lostCursor.current = cursor;
+      void query.refetch();
+    });
+  }, [query, getNextCursor]);
 
   const refresh = useCallback(() => {
     void query.refetch();
