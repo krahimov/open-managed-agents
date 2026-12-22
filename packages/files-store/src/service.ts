@@ -156,7 +156,25 @@ export class FileService {
       order: opts.order ?? "desc",
       limit,
     };
-    return this.repo.list(opts.tenantId, listOpts);
+    // Awaited here so a bad cursor rejects this call, see `create`.
+    return await this.repo.list(opts.tenantId, listOpts);
+  }
+
+  /** `list` plus whether anything follows the page. */
+  async listPage(
+    opts: Parameters<FileService["list"]>[0] & { limit: number },
+  ): Promise<{ items: FileRow[]; hasMore: boolean }> {
+    const items = await this.list(opts);
+    const last = items[items.length - 1];
+    if (!last || items.length < opts.limit) return { items, hasMore: false };
+    // Probe past the last row rather than asking for limit + 1, which the
+    // MAX_LIST_LIMIT clamp would cut off on the largest page.
+    const next = await this.list({
+      ...opts,
+      ...(opts.order === "asc" ? { afterId: last.id } : { beforeId: last.id }),
+      limit: 1,
+    });
+    return { items, hasMore: next.length > 0 };
   }
 }
 

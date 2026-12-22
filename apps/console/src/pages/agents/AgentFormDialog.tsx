@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { useNavigate } from "react-router";
 import yaml from "js-yaml";
+import { useQueryClient } from "@tanstack/react-query";
 import {
   ArrowLeftIcon,
   BoxIcon,
@@ -18,11 +19,11 @@ import {
 import { VaultIcon } from "@/components/icons";
 import { toast } from "sonner";
 
-import { getActiveTenantId, readApiErrorMessage, useApi } from "../../lib/api";
+import { ApiError, getActiveTenantId, readApiErrorMessage, useApi } from "../../lib/api";
 import { useConfirmEngine } from "../../lib/server-features";
 import { getClerkBearerToken } from "../../lib/clerk-auth";
 import { useApiQuery } from "../../lib/useApiQuery";
-import { subscribeOAuthMessages } from "../../lib/oauth-popup";
+import { isOAuthFlowResult, newOAuthFlowId, subscribeOAuthMessages } from "../../lib/oauth-popup";
 import { pickDefaultEnvironmentId } from "../../lib/default-environment";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogTitle } from "@/components/ui/dialog";
@@ -54,6 +55,7 @@ import { BasicsSection, ModelSection } from "./form/BasicsSections";
 import { AppsSection, DelegationSection, McpSection, SkillsSection, ToolsSection } from "./form/CapabilitySections";
 import {
   COMPOSIO_MCP_SERVER,
+  DEFAULT_MODEL,
   INITIAL_FORM,
   uniqueStrings,
   type CallableEntry,
@@ -67,6 +69,7 @@ import {
   type McpEntry,
   engineLabel,
   isSubscriptionHarness,
+  mcpServerProblem,
   reasoningLevelForWire,
   type HarnessValue,
   type RuntimeLite,
@@ -93,7 +96,8 @@ interface AgentFormDialogProps {
    *  form starts from its configuration, there is no template step, and
    *  saving posts a new version to /v1/agents/:id (guarded by `version`,
    *  so a version saved meanwhile, for example by the setup chat, is not
-   *  overwritten). */
+   *  overwritten). When a newer version arrives here, a form with unsaved
+   *  changes stays on the one it started from and offers to load it. */
   editAgent?: Agent | null;
   /** Edit mode: called with the saved agent. */
   onSaved?: (agent: Agent) => void;
@@ -137,7 +141,7 @@ export function AgentFormDialog({
   open,
   onClose,
   onCreated,
-  editAgent,
+  editAgent: latestAgent = null,
   onSaved,
   onOpenSetup,
   allAgents,
@@ -147,6 +151,10 @@ export function AgentFormDialog({
 }: AgentFormDialogProps) {
   const { api } = useApi();
   const nav = useNavigate();
+  const queryClient = useQueryClient();
+  /** The agent the form was filled from. It is what a save is guarded by and
+   *  compared with, so it only moves on with the form (see below). */
+  const [editAgent, setEditAgent] = useState<Agent | null>(latestAgent);
   const isEdit = !!editAgent;
 
   const [createError, setCreateError] = useState("");
@@ -177,6 +185,8 @@ export function AgentFormDialog({
   const [creating, setCreating] = useState(false);
   const [createMode, setCreateMode] = useState<"form" | "yaml" | "json">("form");
   const [codeValue, setCodeValue] = useState("");
+  /** How often saving was stopped by an MCP server (0: not yet). */
+  const [mcpChecks, setMcpChecks] = useState(0);
   const [integrationSearch, setIntegrationSearch] = useState("");
   const [vaults, setVaults] = useState<VaultLite[]>([]);
   const [environments, setEnvironments] = useState<EnvironmentLite[]>([]);
@@ -201,6 +211,9 @@ export function AgentFormDialog({
   const pristineFormRef = useRef<FormState | null>(null);
   // Set once the person types in the YAML/JSON editor.
   const codeEditedRef = useRef(false);
+  // The YAML/JSON as it was written out from the form. While the editor still
+  // holds exactly this there is nothing in it to read back.
+  const codeFromFormRef = useRef<string | null>(null);
   /** Edit mode: the footer is asking whether to throw the changes away. */
   const [confirmDiscard, setConfirmDiscard] = useState(false);
   /** Create mode: the form came back from a draft left earlier. */
@@ -209,6 +222,8 @@ export function AgentFormDialog({
   const composioAuthWaitersRef = useRef<
     Map<string, Set<(completion: ComposioAuthCompletion) => void>>
   >(new Map());
+  /** The app sign-ins this form opened: it hears the ones of other tabs too. */
+  const flowsRef = useRef(new Set<string>());
   const composioAuthFailureWaitersRef = useRef<Map<string, Set<(err: Error) => void>>>(
     new Map(),
   );
@@ -379,7 +394,13 @@ export function AgentFormDialog({
     codeEditedRef.current = false;
     setTemplateName(draft.templateName);
     setTab(draft.tab);
-    setCreateMode("form");
+    // Text left in the code editor comes back in it, word for word.
+    if (draft.code) {
+      setCodeValue(draft.code.text);
+      codeFromFormRef.current = null;
+      codeEditedRef.current = true;
+    }
+    setCreateMode(draft.code?.mode ?? "form");
     setCreateStep("form");
     setRestoredDraft(true);
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -393,6 +414,7 @@ export function AgentFormDialog({
     setCreateError("");
     setCreateMode("form");
     setCodeValue("");
+    setMcpChecks(0);
     setIntegrationSearch("");
     setComposioConnectionsSynced({});
     composioAuthWaitersRef.current.clear();
@@ -415,6 +437,13 @@ export function AgentFormDialog({
    *  picker has nothing worth keeping). */
   const unsaved = () => createStep === "form" && (codeEditedRef.current || formChanged());
 
+  // The record behind an open form is read again now and then (on focus, after
+  // the setup chat saved). It is followed until there is something to lose.
+  if (latestAgent !== editAgent && (!open || latestAgent?.id !== editAgent?.id || !unsaved())) {
+    setEditAgent(latestAgent);
+  }
+  const newer = editAgent && latestAgent && latestAgent.version > editAgent.version ? latestAgent : null;
+
   /** Escape, the close button and Cancel. A new agent with something in it
    *  is kept as a draft and comes back on the next open; changes to an
    *  existing agent are only thrown away once the person says so. */
@@ -429,11 +458,16 @@ export function AgentFormDialog({
       setConfirmDiscard(true);
       return;
     }
-    // The code view's text is folded back into the form first, so what
-    // comes back is what was written.
-    const kept = createMode === "form" ? form : (codeToForm(createMode, codeValue) ?? form);
-    const saved = writeAgentDraft({ form: kept, pristine: pristineFormRef.current ?? kept, templateName, tab });
-    if (saved) toast("Your new agent is kept as a draft", { description: "It comes back the next time you open New agent." });
+    // Text in the code editor is kept as text: the form cannot show all of a
+    // config, and an unfinished one does not parse.
+    const code =
+      createMode !== "form" && codeValue !== codeFromFormRef.current ? { mode: createMode, text: codeValue } : undefined;
+    const saved = writeAgentDraft({ form, pristine: pristineFormRef.current ?? form, templateName, tab, code });
+    if (!saved) {
+      setConfirmDiscard(true);
+      return;
+    }
+    toast("Your new agent is kept as a draft", { description: "It comes back the next time you open New agent." });
     closeCreate();
   };
 
@@ -447,6 +481,7 @@ export function AgentFormDialog({
     setTemplateName("");
     setCreateMode("form");
     setCodeValue("");
+    setMcpChecks(0);
     setCreateError("");
     setTemplateSearch("");
     setCreateStep("template");
@@ -455,6 +490,8 @@ export function AgentFormDialog({
   // Each section starts at its top.
   useEffect(() => {
     bodyRef.current?.scrollTo?.({ top: 0 });
+    // On a phone the sections are one scrolling row.
+    document.getElementById(`agent-form-tab-${tab}`)?.scrollIntoView?.({ block: "nearest", inline: "nearest" });
   }, [tab, createMode, createStep]);
 
   useEffect(() => {
@@ -467,11 +504,12 @@ export function AgentFormDialog({
             toolkit?: string;
             connected_account_id?: string;
             auth_config_id?: string;
+            flow_id?: string;
             error?: string;
           };
         }
       ).data;
-      if (data?.type !== "composio_auth_complete") return;
+      if (data?.type !== "composio_auth_complete" || !isOAuthFlowResult(data, flowsRef.current)) return;
       if ("error" in data && typeof data.error === "string" && data.error) {
         const toolkit = data.toolkit ? normalizeToolkitSlug(data.toolkit) : undefined;
         setConnectingIntegration(null);
@@ -502,6 +540,7 @@ export function AgentFormDialog({
       .filter(([, v]) => v !== "default")
       .map(([name, v]) => {
         if (v === "disabled") return { name, enabled: false };
+        if (v === "enabled") return { name, enabled: true };
         return {
           name,
           enabled: true,
@@ -708,7 +747,9 @@ export function AgentFormDialog({
     }));
     try {
       const vault = await ensureIntegrationVault();
-      const callbackParams = new URLSearchParams({ toolkit: slug });
+      const flow = newOAuthFlowId();
+      flowsRef.current.add(flow);
+      const callbackParams = new URLSearchParams({ toolkit: slug, flow });
       if (opts.keepCallbackOpen) callbackParams.set("keep_open", "1");
       const callbackUrl = `${window.location.origin}/composio/callback?${callbackParams.toString()}`;
       const link = await api<{
@@ -893,9 +934,46 @@ export function AgentFormDialog({
     return hasComposio ? form.mcpServers : [COMPOSIO_MCP_SERVER, ...form.mcpServers];
   };
 
+  /** The model to send. An unchanged one keeps its {id, speed}; the form only
+   *  shows the id. */
+  const modelForWire = (): Agent["model"] => {
+    const id = form.runtimeId
+      ? form.model
+      : isSubscriptionHarness(form.harness)
+        ? // Subscription harnesses need no model card; an empty model falls back
+          // to "default", which matches neither harness's pass-through pattern so
+          // both use the subscription's own default model.
+          form.model.trim() || "default"
+        : form.model || DEFAULT_MODEL;
+    const original = editAgent?.model;
+    return typeof original === "object" && original?.id === id ? original : id;
+  };
+
+  const mcpProblems = form.mcpServers.map((s) => mcpServerProblem(s, editAgent?.mcp_servers as McpEntry[] | undefined));
+  /** False, with the servers in question marked, when one cannot be saved. */
+  const mcpServersReady = () => {
+    if (!mcpProblems.some(Boolean)) return true;
+    setTab("mcp");
+    setMcpChecks((n) => n + 1);
+    return false;
+  };
+
   // After an agent is created, drop the user into its first session in SETUP
   // MODE: the agent reads its own harness (the YAML) and interviews the user to
   // refine it live. Falls back to the agent page if a session can't be started.
+  /** The trigger set up in the form, which is a record of its own: the agent
+   *  is saved by now, so a failure here is said and does not undo that. */
+  const createTrigger = async (agentId: string, body: Record<string, unknown> | null) => {
+    if (!body) return;
+    try {
+      await api(`/v1/agents/${agentId}/ambient-rules`, { method: "POST", body: JSON.stringify(body) });
+    } catch (err) {
+      toast.error("The agent was saved, but its trigger was not created.", {
+        description: err instanceof Error ? err.message : undefined,
+      });
+    }
+  };
+
   const goToSetup = async (agent: Agent) => {
     try {
       // The agent's own default, else the first ordinary environment: never a
@@ -936,6 +1014,7 @@ export function AgentFormDialog({
   const create = async () => {
     if (creating) return;
     setCreateError("");
+    if (!mcpServersReady()) return;
     setCreating(true);
     try {
       // A restored draft or pasted config can carry an engine this server
@@ -952,13 +1031,9 @@ export function AgentFormDialog({
       const ambientRuleBody = form.ambientEnabled ? buildAmbientRuleBody(form) : null;
       const defaultVaultIds = await ensureComposioCredentialForAgent();
       const mcpServers = mergedMcpServersForCreate();
-      // Subscription harnesses need no model card; an empty model falls back
-      // to "default", which matches neither harness's pass-through pattern so
-      // both use the subscription's own default model.
-      const subscriptionHarness = !form.runtimeId && isSubscriptionHarness(form.harness);
       const payload: Record<string, unknown> = {
         name: form.name,
-        model: subscriptionHarness ? form.model.trim() || "default" : form.model,
+        model: modelForWire(),
         system: form.system || undefined,
         description: form.description || undefined,
         tools: buildToolsField(),
@@ -1014,22 +1089,7 @@ export function AgentFormDialog({
         method: "POST",
         body: JSON.stringify(payload),
       });
-      if (ambientRuleBody) {
-        try {
-          await api(`/v1/agents/${agent.id}/ambient-rules`, {
-            method: "POST",
-            body: JSON.stringify(ambientRuleBody),
-          });
-        } catch (ambientErr) {
-          const message =
-            ambientErr instanceof Error
-              ? ambientErr.message
-              : "Failed to create ambient rule";
-          toast.error("Agent created, but ambient setup failed.", {
-            description: message,
-          });
-        }
-      }
+      await createTrigger(agent.id, ambientRuleBody);
       // Keep the dialog (and its busy button) up until the setup chat is
       // ready, then leave: closing first showed the list for a beat.
       clearAgentDraft();
@@ -1054,17 +1114,31 @@ export function AgentFormDialog({
         .filter((t) => t?.type === "mcp_toolset" && typeof t.mcp_server_name === "string")
         .map((t) => [t.mcp_server_name as string, t]),
     );
+    // A tool policy nobody touched goes back as it is stored: the form shows
+    // less than a policy can say.
+    const policy = (f: FormState) => JSON.stringify([f.toolDefaultEnabled, f.toolDefaultPermission, f.toolOverrides]);
+    const stored = configToForm(editAgent as unknown as Record<string, unknown>);
+    const builtin =
+      policy(form) === policy(stored) ? existing.find((t) => t?.type === "agent_toolset_20260401") : undefined;
     const generated = buildToolsField().map((t) =>
-      "mcp_server_name" in t ? (existingMcp.get(t.mcp_server_name) ?? t) : t,
+      "mcp_server_name" in t ? (existingMcp.get(t.mcp_server_name) ?? t) : (builtin ?? t),
     );
     const passthrough = existing.filter((t) => t?.type !== "agent_toolset_20260401" && t?.type !== "mcp_toolset");
     return [...generated, ...passthrough];
+  };
+
+  /** Someone else saved a version first: fetch it, so it can be loaded. */
+  const noteConflict = (e: unknown) => {
+    if (editAgent && e instanceof ApiError && e.status === 409) {
+      void queryClient.invalidateQueries({ queryKey: [`/v1/agents/${editAgent.id}`] });
+    }
   };
 
   const save = async () => {
     if (!editAgent || creating) return;
     setCreateError("");
     setConfirmDiscard(false);
+    if (!mcpServersReady()) return;
     setCreating(true);
     try {
       // Moving the agent onto a host engine is checked like creating one
@@ -1077,16 +1151,12 @@ export function AgentFormDialog({
       const ambientRuleBody = form.ambientEnabled ? buildAmbientRuleBody(form) : null;
       const defaultVaultIds = await ensureComposioCredentialForAgent();
       const mcpServers = mergedMcpServersForCreate();
-      const original = editAgent.model;
-      const subscriptionHarness = !form.runtimeId && isSubscriptionHarness(form.harness);
-      const model = subscriptionHarness ? form.model.trim() || "default" : form.model;
       const payload: Record<string, unknown> = {
         // A version saved since this dialog opened (the setup chat edits the
         // same agent) is refused rather than overwritten.
         version: editAgent.version,
         name: form.name,
-        // An unchanged model keeps its {id, speed}.
-        model: typeof original === "object" && original?.id === model ? original : model,
+        model: modelForWire(),
         system: form.system || null,
         description: form.description || null,
         tools: toolsForEdit(),
@@ -1142,27 +1212,22 @@ export function AgentFormDialog({
       payload._oma = oma;
 
       const agent = await api<Agent>(`/v1/agents/${editAgent.id}`, { method: "POST", body: JSON.stringify(payload) });
-      if (ambientRuleBody) {
-        try {
-          await api(`/v1/agents/${agent.id}/ambient-rules`, { method: "POST", body: JSON.stringify(ambientRuleBody) });
-        } catch (ambientErr) {
-          toast.error("The agent was saved, but its trigger was not created.", {
-            description: ambientErr instanceof Error ? ambientErr.message : undefined,
-          });
-        }
-      }
+      await createTrigger(agent.id, ambientRuleBody);
       toast.success(`Saved as version ${agent.version}`);
       onSaved?.(agent);
       closeCreate();
     } catch (e: unknown) {
+      noteConflict(e);
       setCreateError(e instanceof Error ? e.message : "The agent could not be saved");
     } finally {
       setCreating(false);
     }
   };
 
-  const addMcp = () =>
+  const addMcp = () => {
+    setMcpChecks(0);
     setForm({ ...form, mcpServers: [...form.mcpServers, { name: "", type: "url", url: "" }] });
+  };
   const addMcpFromRegistry = (entry: { id: string; name: string; url: string }) => {
     if (form.mcpServers.some((m) => m.url === entry.url)) return;
     setForm({
@@ -1237,7 +1302,7 @@ export function AgentFormDialog({
   const formToConfig = () => {
     const config: Record<string, unknown> = {
       name: form.name,
-      model: form.model,
+      model: modelForWire(),
     };
     if (form.system) config.system = form.system;
     if (form.description) config.description = form.description;
@@ -1281,28 +1346,22 @@ export function AgentFormDialog({
     if (createMode === "form") {
       // form → code: serialize current form
       const config = formToConfig();
-      setCodeValue(
-        mode === "yaml" ? yaml.dump(config, { lineWidth: -1 }) : JSON.stringify(config, null, 2),
-      );
+      const text = mode === "yaml" ? yaml.dump(config, { lineWidth: -1 }) : JSON.stringify(config, null, 2);
+      codeFromFormRef.current = text;
+      setCodeValue(text);
     } else if (mode === "form") {
-      // code → form: parse it back (best effort; the form keeps only the
-      // fields it shows).
-      const next = codeToForm(createMode, codeValue);
-      if (next) {
-        // A round trip through an untouched code view is not an edit, even
-        // though parsing back loses what the form cannot show.
-        if (!codeEditedRef.current && !formChanged()) pristineFormRef.current = next;
-        setForm(next);
-      }
+      // code → form: parse an edited config back (best effort; the form keeps
+      // only the fields it shows). One that was only looked at leaves the form
+      // as it is.
+      const next = codeValue === codeFromFormRef.current ? null : codeToForm(createMode, codeValue);
+      if (next) setForm({ ...next, ...notInConfig(form) });
     } else {
       // yaml ↔ json: convert between formats
       try {
         const parsed = createMode === "yaml" ? yaml.load(codeValue) : JSON.parse(codeValue);
-        setCodeValue(
-          mode === "yaml"
-            ? yaml.dump(parsed, { lineWidth: -1 })
-            : JSON.stringify(parsed, null, 2),
-        );
+        const text = mode === "yaml" ? yaml.dump(parsed, { lineWidth: -1 }) : JSON.stringify(parsed, null, 2);
+        if (codeValue === codeFromFormRef.current) codeFromFormRef.current = text;
+        setCodeValue(text);
       } catch {
         /* keep current value if parse fails */
       }
@@ -1332,11 +1391,14 @@ export function AgentFormDialog({
       const codeHarness = (parsed as { _oma?: { harness?: unknown } })._oma?.harness;
       const keepsEngine = !!editAgent && (codeHarness ?? "default") === (editAgent._oma?.harness ?? "default");
       if (!keepsEngine && !(await engineCanRun(codeHarness))) return;
+      // The code cannot show a trigger set up in the form, but it is saved too.
+      const ambientRuleBody = form.ambientEnabled ? buildAmbientRuleBody({ ...form, name: String(parsed.name) }) : null;
       if (editAgent) {
         const agent = await api<Agent>(`/v1/agents/${editAgent.id}`, {
           method: "POST",
           body: JSON.stringify({ version: editAgent.version, ...parsed }),
         });
+        await createTrigger(agent.id, ambientRuleBody);
         toast.success(`Saved as version ${agent.version}`);
         onSaved?.(agent);
         closeCreate();
@@ -1347,11 +1409,13 @@ export function AgentFormDialog({
         method: "POST",
         body: JSON.stringify(parsed),
       });
+      await createTrigger(agent.id, ambientRuleBody);
       clearAgentDraft();
       onCreated?.();
       await goToSetup(agent);
       closeCreate();
     } catch (e: unknown) {
+      noteConflict(e);
       const msg = e instanceof Error ? e.message : "Invalid config";
       setCreateError(msg);
     } finally {
@@ -1403,8 +1467,9 @@ export function AgentFormDialog({
   const onNavKeyDown = (e: React.KeyboardEvent) => {
     const i = navOrder.indexOf(tab);
     let next = i;
-    if (e.key === "ArrowDown") next = Math.min(navOrder.length - 1, i + 1);
-    else if (e.key === "ArrowUp") next = Math.max(0, i - 1);
+    // Left and right too: on a phone the sections are a row.
+    if (e.key === "ArrowDown" || e.key === "ArrowRight") next = Math.min(navOrder.length - 1, i + 1);
+    else if (e.key === "ArrowUp" || e.key === "ArrowLeft") next = Math.max(0, i - 1);
     else if (e.key === "Home") next = 0;
     else if (e.key === "End") next = navOrder.length - 1;
     else return;
@@ -1426,6 +1491,44 @@ export function AgentFormDialog({
         ? "Give the agent a name to create it."
         : "Next, the agent opens a setup chat and asks what you want it to do.";
   const errorTitle = isEdit ? "The agent was not saved" : "The agent was not created";
+  /** Above the form and the code editor alike. */
+  const notices = (
+    <>
+      {createError && (
+        <Callout tone="danger" title={errorTitle} className="mb-5">
+          {createError}
+        </Callout>
+      )}
+      {newer && !creating && (
+        <Callout
+          tone="warning"
+          title={`Version ${newer.version} was saved while you were editing`}
+          className="mb-5"
+          action={
+            <Button variant="outline" size="sm" onClick={() => setEditAgent(newer)}>
+              Load version {newer.version}
+            </Button>
+          }
+        >
+          Your changes started from version {editAgent?.version}, so they cannot be saved over it. Loading the new
+          version discards them.
+        </Callout>
+      )}
+      {restoredDraft && !isEdit && (
+        <Callout
+          title="Picking up where you left off"
+          className="mb-5"
+          action={
+            <Button variant="outline" size="sm" onClick={startOver}>
+              Start over
+            </Button>
+          }
+        >
+          This is the agent you were setting up. Nothing has been created yet.
+        </Callout>
+      )}
+    </>
+  );
 
   return (
     <Dialog
@@ -1524,19 +1627,20 @@ export function AgentFormDialog({
               />
             </header>
 
-            <div className="flex min-h-0 flex-1">
+            {/* On a phone the sections are a row above the form, so the form has the width. */}
+            <div className="flex min-h-0 flex-1 flex-col md:flex-row">
               {createMode === "form" && (
                 <nav
                   role="tablist"
                   aria-orientation="vertical"
                   aria-label="Agent configuration sections"
                   onKeyDown={onNavKeyDown}
-                  className="w-[13.5rem] shrink-0 space-y-4 overflow-y-auto border-r border-border bg-bg-inset/60 p-3"
+                  className="flex shrink-0 gap-1 overflow-x-auto border-b border-border bg-bg-inset/60 p-2 md:block md:w-[13.5rem] md:space-y-4 md:overflow-x-visible md:overflow-y-auto md:border-r md:border-b-0 md:p-3"
                 >
                   {navGroups.map((group) => (
-                    <div key={group.label}>
-                      <div className="px-2.5 pb-1 text-xs font-medium text-fg-subtle">{group.label}</div>
-                      <div className="space-y-0.5">
+                    <div key={group.label} className="contents md:block">
+                      <div className="hidden px-2.5 pb-1 text-xs font-medium text-fg-subtle md:block">{group.label}</div>
+                      <div className="contents md:block md:space-y-0.5">
                         {group.items.map((item) => {
                           const active = tab === item.id;
                           return (
@@ -1550,7 +1654,7 @@ export function AgentFormDialog({
                               tabIndex={active ? 0 : -1}
                               onClick={() => setTab(item.id)}
                               className={cn(
-                                "flex h-9 w-full items-center gap-2.5 rounded-md px-2.5 text-left text-small-size font-medium transition-quick",
+                                "flex h-9 shrink-0 items-center gap-2.5 rounded-md px-2.5 md:w-full text-left text-small-size font-medium transition-quick",
                                 active
                                   ? "bg-bg-surface text-fg shadow-[var(--shadow-xs)] dark:bg-bg-pressed"
                                   : "text-fg-muted hover:bg-bg-hover hover:text-fg",
@@ -1586,15 +1690,12 @@ export function AgentFormDialog({
 
               <div ref={bodyRef} className="min-w-0 flex-1 overflow-y-auto">
                 {createMode !== "form" ? (
-                  <div className="flex h-full min-h-[320px] flex-col px-8 py-6">
-                    {createError && (
-                      <Callout tone="danger" title={errorTitle} className="mb-4">
-                        {createError}
-                      </Callout>
-                    )}
+                  <div className="flex h-full min-h-[320px] flex-col px-4 py-6 md:px-8">
+                    {notices}
                     <p className="mb-3 max-w-[72ch] text-small text-fg-muted">
                       The whole agent as {createMode === "yaml" ? "YAML" : "JSON"}. {isEdit ? "Saving" : "Creating"} from
                       here sends it as written. Switching back to the form keeps only the fields the form can show.
+                      {form.ambientEnabled && " The trigger set up in the form is not part of this text, but is created with it."}
                     </p>
                     <Textarea
                       value={codeValue}
@@ -1612,26 +1713,9 @@ export function AgentFormDialog({
                     id="agent-form-panel"
                     role="tabpanel"
                     aria-labelledby={`agent-form-tab-${tab}`}
-                    className="mx-auto w-full max-w-[720px] px-8 pt-6 pb-10"
+                    className="mx-auto w-full max-w-[720px] px-4 pt-6 pb-10 md:px-8"
                   >
-                    {createError && (
-                      <Callout tone="danger" title={errorTitle} className="mb-5">
-                        {createError}
-                      </Callout>
-                    )}
-                    {restoredDraft && !isEdit && (
-                      <Callout
-                        title="Picking up where you left off"
-                        className="mb-5"
-                        action={
-                          <Button variant="outline" size="sm" onClick={startOver}>
-                            Start over
-                          </Button>
-                        }
-                      >
-                        This is the agent you were setting up. Nothing has been created yet.
-                      </Callout>
-                    )}
+                    {notices}
                     {tab === "basic" && <BasicsSection form={form} setForm={setForm} />}
                     {tab === "model" && (
                       <ModelSection
@@ -1673,6 +1757,8 @@ export function AgentFormDialog({
                         addMcpFromRegistry={addMcpFromRegistry}
                         updateMcp={updateMcp}
                         removeMcp={removeMcp}
+                        problems={mcpProblems}
+                        checks={mcpChecks}
                       />
                     )}
                     {tab === "agents" && (
@@ -1699,7 +1785,7 @@ export function AgentFormDialog({
               </div>
             </div>
 
-            <footer className="flex shrink-0 items-center justify-between gap-4 border-t border-border bg-bg-inset/60 px-6 py-3.5">
+            <footer className="flex shrink-0 items-center justify-between gap-4 border-t border-border bg-bg-inset/60 px-4 py-3.5 md:px-6">
               {confirmDiscard ? (
                 <>
                   <p role="alert" className="min-w-0 truncate text-small font-medium text-fg">
@@ -1804,6 +1890,9 @@ export function configToForm(parsed: Record<string, unknown>): FormState {
     if (c.enabled === false) overrides[c.name] = "disabled";
     else if (c.permission_policy?.type === "always_ask") overrides[c.name] = "always_ask";
     else if (c.permission_policy?.type === "always_allow") overrides[c.name] = "always_allow";
+    // On, with the default's permission: "default" would drop it, and with it
+    // the only tool of an agent whose others are off.
+    else if (c.enabled === true) overrides[c.name] = "enabled";
   }
   const rawModel = parsed.model;
   const model =
@@ -1824,7 +1913,7 @@ export function configToForm(parsed: Record<string, unknown>): FormState {
     name: String(parsed.name || ""),
     // Paste-mode fallback: a config with no model gets claude-sonnet-4-6, a
     // real model id; the form's own picker offers the workspace's keys.
-    model: model || "claude-sonnet-4-6",
+    model: model || DEFAULT_MODEL,
     system: String(parsed.system || ""),
     description: String(parsed.description || ""),
     avatar: formatFace(parseFace(metadata[FACE_METADATA_KEY])),
@@ -1857,6 +1946,35 @@ export function configToForm(parsed: Record<string, unknown>): FormState {
   };
 }
 
+/** What the form holds that an agent's config does not: its trigger is created
+ *  by a request of its own. */
+function notInConfig(form: FormState) {
+  const {
+    ambientEnabled,
+    ambientRuleName,
+    ambientRuleDescription,
+    ambientRuleActive,
+    ambientTrigger,
+    ambientWakeMode,
+    ambientNextWakeAt,
+    ambientDecisionPreset,
+    ambientBudgetPreset,
+    browserAutoOverride,
+  } = form;
+  return {
+    ambientEnabled,
+    ambientRuleName,
+    ambientRuleDescription,
+    ambientRuleActive,
+    ambientTrigger,
+    ambientWakeMode,
+    ambientNextWakeAt,
+    ambientDecisionPreset,
+    ambientBudgetPreset,
+    browserAutoOverride,
+  };
+}
+
 /** The code view's text as a form, or null when it does not parse. */
 function codeToForm(mode: "yaml" | "json" | "form", text: string): FormState | null {
   if (mode === "form") return null;
@@ -1878,6 +1996,8 @@ interface AgentDraft {
   pristine: FormState;
   templateName: string;
   tab: FormTab;
+  /** What was written in the code editor, when it was left open there. */
+  code?: { mode: "yaml" | "json"; text: string };
 }
 
 const draftKey = () => `oma-agent-draft:${getActiveTenantId() ?? "default"}`;
@@ -1895,6 +2015,9 @@ function readAgentDraft(): AgentDraft | null {
       pristine: { ...INITIAL_FORM, ...(draft.pristine ?? draft.form) } as FormState,
       templateName: typeof draft.templateName === "string" ? draft.templateName : "",
       tab: (draft.tab as FormTab) || "basic",
+      ...((draft.code?.mode === "yaml" || draft.code?.mode === "json") && typeof draft.code.text === "string"
+        ? { code: draft.code }
+        : {}),
     };
   } catch {
     return null;

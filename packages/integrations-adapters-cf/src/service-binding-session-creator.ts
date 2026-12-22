@@ -6,11 +6,12 @@
 // both workers) so it can't be hit from the public internet even though both
 // workers technically share a hostname.
 
-import type {
-  CreateSessionInput,
-  SessionCreator,
-  SessionEventInput,
-  SessionId,
+import {
+  SessionGoneError,
+  type CreateSessionInput,
+  type SessionCreator,
+  type SessionEventInput,
+  type SessionId,
 } from "@open-managed-agents/integrations-core";
 
 export interface ServiceBindingSessionCreatorOptions {
@@ -73,6 +74,7 @@ export class ServiceBindingSessionCreator implements SessionCreator {
     });
     if (!res.ok) {
       const body = await res.text();
+      if (res.status === 410) throw new SessionGoneError(sessionId);
       throw new Error(`SessionCreator.resume: ${res.status} ${body}`);
     }
   }

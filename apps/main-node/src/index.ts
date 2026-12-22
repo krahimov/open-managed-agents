@@ -3,6 +3,8 @@ import { buildTelegramConnectRoutes } from "./lib/telegram-connect-routes.js";
 import { TelegramOnboarding } from "./lib/telegram-onboarding.js";
 import { ChannelKeyLinks, KEY_PAGE_PATH } from "./lib/channel-key-links.js";
 import { DesktopGateway } from "./lib/desktop-gateway.js";
+import { hasRunningSession } from "./lib/running-sessions.js";
+import { agentsWithBaselinePolicy, sessionsRecordingPolicy } from "./lib/baseline-policy.js";
 /**
  * apps/main-node — self-host Node entry for the Open Managed Agents API.
  *
@@ -29,6 +31,7 @@ import { serve } from "@hono/node-server";
 import { mountConsoleUi } from "./lib/console-static";
 import { Hono } from "hono";
 import { bodyLimit } from "hono/body-limit";
+import { HTTPException } from "hono/http-exception";
 import {
   createNodeLogger,
 } from "@open-managed-agents/observability/logger/node";
@@ -85,8 +88,7 @@ import {
 } from "@open-managed-agents/model-cards-store";
 import { toFileRecord } from "@open-managed-agents/files-store";
 import { SqlEventLog } from "@open-managed-agents/event-log/sql";
-import { sessionErrorAlreadyEmitted } from "@open-managed-agents/session-runtime";
-import type { AgentConfig, CredentialConfig, EnvironmentConfig, SessionEvent, Trajectory } from "@open-managed-agents/shared";
+import type { AgentConfig, CredentialAuth, CredentialConfig, EnvironmentConfig, SessionEvent, Trajectory } from "@open-managed-agents/shared";
 import { generateEventId, extractTextFromContent, extractTraceFacts, composioPlatformKeyEnvFor, isComposioMcpUrl, normalizeMcpServerUrl, vaultMcpServersMayAdd, withVaultMcpServers } from "@open-managed-agents/shared";
 import type { TraceFacts, VaultMcpCredentialGroups } from "@open-managed-agents/shared";
 import { DefaultHarness } from "@open-managed-agents/agent/harness/default-loop";
@@ -139,6 +141,7 @@ import {
   routerCarryOver,
   ComposioRouterRefresher,
   buildSessionRoutes,
+  jsonObjectBodies,
   buildDeploymentRoutes,
   buildPublicGatewayRoutes,
   buildMemoryRoutes,
@@ -152,7 +155,6 @@ import {
   type ApiKeyStorage,
   type ApiKeyMeta,
   type ApiKeyRecord,
-  type InstallProxyForwarder,
   mintApiKeyOnStorage,
   sha256Hex,
   handleFileUpload,
@@ -170,10 +172,14 @@ import {
 } from "@open-managed-agents/integrations-adapters-node";
 import {
   NodeInstallBridge,
+  bridgeAsInstallProxy,
   buildNodeProvidersForRequest,
 } from "./lib/node-install-bridge.js";
 import { OmaVaultResolver } from "@open-managed-agents/oma-cap-adapter";
-import { NodeSessionRouter } from "./lib/node-session-router.js";
+import { NodeSessionRouter, publishCancelledInputs } from "./lib/node-session-router.js";
+import { readSessionState } from "./lib/session-state.js";
+import { AmbientOccurrenceClaims } from "./lib/ambient-occurrence-claims.js";
+import { turnSettlement } from "./lib/turn-settlement.js";
 import { buildEvalSandboxFetcher } from "./lib/eval-sandbox-fetcher.js";
 import {
   buildApprovalHistory,
@@ -211,6 +217,7 @@ import {
 import {
   buildNodeOAuthRoutes,
   describeOAuthAppRequirement,
+  probeMcpAuthKind,
   type GrantNotification,
 } from "./lib/node-oauth-routes.js";
 import { matchMcpServerUrl, resolveAccessRoute, unsupportedAccessNote } from "./lib/access-request-route.js";
@@ -219,9 +226,11 @@ import {
   orderMatchingCredentials,
   pickComposioCandidate,
   forwardNodeMcpRequestWithRefresh,
+  nodeMcpProxyRefresh,
   verifyMcpCredential,
   type NodeMcpProxyRefresh,
 } from "./lib/node-mcp-proxy.js";
+import { bearerTokenOf } from "@open-managed-agents/vault-forward";
 import { NodeSessionWorkQueue } from "./lib/node-session-work-queue.js";
 import { createNodeOutcomeRunner } from "./lib/node-outcome.js";
 import { existsSync, mkdirSync, readFileSync } from "node:fs";
@@ -238,6 +247,7 @@ import { NodeSessionWakeups } from "./lib/node-session-wakeups";
 import { NodeUsageTracker } from "./lib/node-usage-tracker";
 import { buildWorkspaceAccessRoutes } from "./lib/workspace-access-routes";
 import { serverFeaturesBody } from "./lib/server-features";
+import { loadSessionEnvironment } from "./lib/session-environment";
 import {
   resolveClerkConfig,
   ClerkTokenVerifier,
@@ -870,6 +880,7 @@ if (usePostgres) {
   hub = await PgEventStreamHub.create({
     dsn: dbUrl,
     fetchEventsAfter: (sid, afterSeq) => newEventLog(sid).getEventsAsync(afterSeq),
+    fetchLastSeq: (sid) => newEventLog(sid).getLastSeqAsync(),
   });
 } else {
   hub = new InProcessEventStreamHub();
@@ -1294,7 +1305,13 @@ const sessionRegistry: SessionRegistry = new SessionRegistry({
       },
     };
   },
-  buildHarnessContext: async (input) => {
+  buildHarnessContext: async (turn) => {
+    // Servers connected from this conversation's own cards, as buildTools and
+    // the MCP proxy see them: the SDK harnesses configure MCP from ctx.agent.
+    const input = {
+      ...turn,
+      agent: (await loadSessionOAuth(sql, turn.tenantId, turn.sessionId, turn.agent)).agent,
+    };
     const harness = input.agent.harness ?? process.env.OMA_DEFAULT_HARNESS;
     const creds = harness === "codex-sdk" ? undefined : await resolveNodeModelCredentials(input.agent, input.tenantId);
     const runtime = new NodeHarnessRuntime({
@@ -1432,17 +1449,6 @@ async function appendAndPublish(sessionId: string, event: SessionEvent): Promise
   return stored;
 }
 
-/** A queue input that failed before its turn promoted it would vanish from
- *  the transcript (it only lives in session_work_items) — record it. */
-async function ensurePromoted(item: { sessionId: string; eventId: string; event: SessionEvent }): Promise<void> {
-  if (await newEventLog(item.sessionId).hasEventAsync(item.eventId)) return;
-  await appendAndPublish(item.sessionId, {
-    ...item.event,
-    id: item.eventId,
-    processed_at: new Date().toISOString(),
-  } as SessionEvent);
-}
-
 // Turn queue + pending queue + leases. See node-session-work-queue.ts for
 // the recovery policy (stale lease → resume with orphan reconciliation,
 // capped at OMA_TURN_MAX_ATTEMPTS, then dead-letter + session.error).
@@ -1451,6 +1457,8 @@ const sessionWorkQueue = new NodeSessionWorkQueue({
   dialect,
   staleAfterMs: parsePositiveIntEnv(process.env.OMA_TURN_LEASE_MS),
   maxAttempts: parsePositiveIntEnv(process.env.OMA_TURN_MAX_ATTEMPTS),
+  sessionState: (sessionId) => readSessionState(sql, sessionId),
+  onCancelled: (sessionId, rows) => publishCancelledInputs(hub, sessionId, rows),
   run: async (item, ctx) => {
     const entry = await sessionRegistry.getOrCreate(item.sessionId, item.tenantId);
     await entry.sandbox.setTurnActive?.(true);
@@ -1505,36 +1513,7 @@ const sessionWorkQueue = new NodeSessionWorkQueue({
       });
     }
   },
-  onError: async (item, err) => {
-    // The machine already recorded session.error for harness failures;
-    // only failures before/around the machine (session build, agent
-    // lookup, ...) need one here.
-    if (sessionErrorAlreadyEmitted(err)) return;
-    await ensurePromoted(item);
-    await appendAndPublish(item.sessionId, {
-      type: "session.error",
-      error: "harness_turn_failed",
-      message: err instanceof Error ? err.message : String(err),
-      work_item_id: item.id,
-    } as unknown as SessionEvent);
-  },
-  onAbandoned: async (item, reason) => {
-    await ensurePromoted(item);
-    await appendAndPublish(item.sessionId, {
-      type: "session.error",
-      error: reason === "dead" ? "turn_abandoned" : "turn_interrupted",
-      message:
-        reason === "dead"
-          ? `turn abandoned after ${item.attempts} attempt(s): the worker running it kept dying before it could finish`
-          : "the worker running this turn died after it was interrupted",
-      work_item_id: item.id,
-    } as unknown as SessionEvent);
-    // Reconcile the dead attempt's turn marker + cut-off tool calls so the
-    // session reads idle and the next message sees a valid history.
-    const entry = await sessionRegistry.getOrCreate(item.sessionId, item.tenantId);
-    await entry.machine.onWake();
-    await appendAndPublish(item.sessionId, { type: "session.status_idle" } as SessionEvent);
-  },
+  ...turnSettlement(sessionRegistry, newEventLog),
 });
 await sessionWorkQueue.ensureSchema();
 
@@ -1544,6 +1523,7 @@ await sessionWorkQueue.ensureSchema();
 const sessionWakeups = new NodeSessionWakeups({
   sql,
   dialect,
+  sessionState: (sessionId) => readSessionState(sql, sessionId),
   enqueue: async (item) => {
     await sessionWorkQueue.enqueue(item);
     void sessionWorkQueue.wake(item.sessionId);
@@ -1909,10 +1889,23 @@ const authMw = buildAuthMw({
   ensureTenantForUser: (s) => ensureTenantSqlite(sql, s.userId, s.name, s.email),
 });
 
+/** Name and email for /v1/me. The user row lives with whichever provider
+ *  signed them in (better-auth may use its own SQLite file). */
+async function loadSignedInUser(userId: string) {
+  if (auth) {
+    const ctx = await auth.$context;
+    const user = await ctx.internalAdapter.findUserById(userId);
+    if (user) return { id: user.id, email: user.email, name: user.name };
+  }
+  const row = await clerkStore?.getByClerkId(userId);
+  return row ? { id: userId, email: row.email ?? "", name: row.name ?? null } : null;
+}
+
 const v1 = new Hono<{
   Variables: { tenant_id: string; user_id?: string };
 }>();
 v1.use("*", authMw);
+v1.use("*", jsonObjectBodies);
 v1.use("*", async (c, next) => {
   await ensureTenantDefaults(c.var.tenant_id);
   await next();
@@ -2027,8 +2020,12 @@ composioGraftRoutes.post("/:id/composio/graft", async (c) => {
   const tenantId = c.var.tenant_id;
   const sessionId = c.req.param("id");
   const body = await c.req
-    .json<{ toolkit?: string; vault_id?: string }>()
-    .catch(() => ({}) as { toolkit?: string; vault_id?: string });
+    .json<{ toolkit?: string; vault_id?: string; connected_account_id?: string }>()
+    .catch(() => ({}) as { toolkit?: string; vault_id?: string; connected_account_id?: string });
+  // The account this grant's sign-in created (from the link response).
+  // Without it the newest active account is taken, which is the OLD one
+  // while the new sign-in is still pending.
+  const accountId = typeof body.connected_account_id === "string" ? body.connected_account_id.trim() : "";
   // Composio slugs are bare alphanumerics ("google-drive" → googledrive).
   const toolkit = (body.toolkit ?? "").trim().toLowerCase().replace(/[-_.\s]+/g, "");
   const vaultId = (body.vault_id ?? "").trim();
@@ -2104,8 +2101,9 @@ composioGraftRoutes.post("/:id/composio/graft", async (c) => {
       return { ok: false, status: 502, error: "Could not list Composio connected accounts — retry in a moment." };
     }
     // Keep the router's other bindings while they are bindable; the
-    // just-granted toolkit takes its NEWEST ACTIVE account (the one this
-    // grant's OAuth produced), not an older one the router held.
+    // just-granted toolkit takes the account this grant's sign-in created
+    // (its NEWEST ACTIVE one when the caller did not name it), not an older
+    // one the router held.
     const carry = activeAuth ? routerCarryOver(activeAuth) : {};
     const keep: Record<string, string | string[]> = { ...(carry.preferredAccounts ?? {}) };
     for (const id of carry.preferredAccountIds ?? []) {
@@ -2114,12 +2112,20 @@ composioGraftRoutes.post("/:id/composio/graft", async (c) => {
       if (slug && !keep[slug]) keep[slug] = id;
     }
     delete keep[toolkit];
+    if (accountId) keep[toolkit] = accountId;
     const connectedAccounts = selectComposioAccountBindings({
       accounts,
       userId: composioUserId,
       enabled: allToolkits,
       preferred: keep,
     });
+    if (accountId && connectedAccounts[toolkit] !== accountId) {
+      return {
+        ok: false,
+        status: 409,
+        error: `The ${toolkit} sign-in is not finished yet. Complete it in the provider's window, then check again.`,
+      };
+    }
     if (!connectedAccounts[toolkit]) {
       return {
         ok: false,
@@ -2202,8 +2208,8 @@ composioGraftRoutes.post("/:id/composio/graft", async (c) => {
 composioGraftRoutes.post("/:id/access/attach", async (c) => {
   const tenantId = c.var.tenant_id;
   const body = await c.req
-    .json<{ service?: string; vault_id?: string; mcp_server_url?: string }>()
-    .catch(() => ({}) as { service?: string; vault_id?: string; mcp_server_url?: string });
+    .json<{ service?: string; vault_id?: string; mcp_server_url?: string; request_id?: string }>()
+    .catch(() => ({}) as { service?: string; vault_id?: string; mcp_server_url?: string; request_id?: string });
   const vaultId = (body.vault_id ?? "").trim();
   const mcpServerUrl = (body.mcp_server_url ?? "").trim();
   const service = (body.service ?? "").trim().toLowerCase();
@@ -2222,6 +2228,21 @@ composioGraftRoutes.post("/:id/access/attach", async (c) => {
   });
   if (!holds) return c.json({ error: "No credential for this server in that vault" }, 404);
   await attachGrantToAgent(agentsService, tenantId, session.agent_id, { vaultId, mcpServerUrl, service });
+  // The agent's new vault reaches its NEXT sessions. Recording the grant on
+  // the request gives this conversation the key too (loadSessionOAuth, which
+  // ignores a grant whose request, service or URL does not match).
+  const requestId = typeof body.request_id === "string" ? body.request_id.trim() : "";
+  if (requestId) {
+    const recorded = await sessionRouter.appendEvent(c.req.param("id"), {
+      type: "system.access_granted",
+      id: generateEventId(),
+      request_id: requestId,
+      service,
+      vault_id: vaultId,
+      mcp_server_url: mcpServerUrl,
+    } as SessionEvent);
+    if (recorded.status >= 400) return c.json({ error: "The grant could not be recorded on this session" }, 502);
+  }
   return c.json({ ok: true });
 });
 
@@ -2296,6 +2317,8 @@ v1.route("/agents", buildAgentRoutes({
   // Deleting an agent deletes its cloud computer; archiving stops and keeps it.
   onAgentDeleted: agentComputerCleanup.onAgentDeleted,
   onAgentArchived: agentComputerCleanup.onAgentArchived,
+  hasActiveSessionsByAgent: (tenantId, agentId) => hasRunningSession(sql, tenantId, { agentId }),
+  hasActiveEvalsByAgent: (tenantId, agentId) => evalsService.hasActiveByAgent({ tenantId, agentId }),
   sessionsApp: () => sessionRoutesApp,
   validateModel: validateNodeModel,
   // Auth-enabled deployments must not accept client-supplied approved_by on
@@ -2321,7 +2344,15 @@ const sessionRouter = new NodeSessionRouter({
   registry: sessionRegistry,
   newEventLog,
   workQueue: sessionWorkQueue,
+  recordedUsage: (sessionId) => usageTracker.sessionTotals(sessionId),
+  wakeups: sessionWakeups,
 });
+
+/** For callers with no response to forward: a refused event must not look delivered. */
+async function appendOrThrow(sessionId: string, event: SessionEvent): Promise<void> {
+  const res = await sessionRouter.appendEvent(sessionId, event);
+  if (res.status >= 400) throw new Error(`event refused (${res.status}): ${res.body}`);
+}
 
 const channelMembership = async (userId: string, tenantId: string) =>
   !!await sql.prepare("SELECT 1 AS one FROM membership WHERE user_id=? AND tenant_id=?").bind(userId, tenantId).first();
@@ -2335,10 +2366,14 @@ const channelKeyLinks = new ChannelKeyLinks({
   log: (op, fields) => logger.info({ op, ...fields }, op),
 });
 
+// What schedules, channels, webhooks and evals create sessions with.
+const policyAgents = agentsWithBaselinePolicy(agentsService, permissionGrantService);
+const policySessions = sessionsRecordingPolicy(sessionsService, appendAndPublish);
+
 function channelDependencies(label: string): import("./lib/channel-onboarding.js").ChannelDeps {
   return {
     keyLinks: channelKeyLinks,
-    sql, agents: agentsService, sessions: sessionsService, router: sessionRouter,
+    sql, agents: policyAgents, sessions: policySessions, router: sessionRouter,
     attachAgentMemory: attachAgentMemoryQuietly,
     prepareAgentSnapshot: prepareVaultSessionSnapshot,
     publicBaseUrl: process.env.PUBLIC_BASE_URL,
@@ -2530,38 +2565,6 @@ async function postMemoryEnabledCard(
  * Composio link/callback popup flow. Function declaration (hoisted) so the
  * buildTools/buildHarness closures above can reference it.
  */
-
-/**
- * Classify how a direct MCP server authenticates. RFC 9728: OAuth-capable
- * servers advertise protected-resource metadata (or point at it from a
- * WWW-Authenticate challenge). No metadata → the server almost certainly
- * wants a static API key (e.g. Retell's `Authorization: Bearer <key>`), so
- * the connect card should collect a key into the vault instead of opening
- * an OAuth popup that dies in discovery.
- */
-async function probeMcpAuthKind(url: string): Promise<"mcp_oauth" | "mcp_api_key"> {
-  try {
-    const u = new URL(url);
-    const meta = await fetch(`${u.origin}/.well-known/oauth-protected-resource`, {
-      redirect: "follow",
-      signal: AbortSignal.timeout(3500),
-    }).catch(() => null);
-    if (meta?.ok) {
-      const data = await meta.json().catch(() => null);
-      if (data && typeof data === "object") return "mcp_oauth";
-    }
-    const probe = await fetch(url, {
-      method: "GET",
-      signal: AbortSignal.timeout(3500),
-    }).catch(() => null);
-    const www = probe?.headers.get("www-authenticate") ?? "";
-    if (/resource_metadata|oauth/i.test(www)) return "mcp_oauth";
-  } catch {
-    // unreachable host → fall through; the key card still lets the user
-    // store a credential for when the server comes back
-  }
-  return "mcp_api_key";
-}
 
 async function postAccessRequest(
   tenantId: string,
@@ -2934,15 +2937,11 @@ const sessionRoutesApp = buildSessionRoutes({
   // Node sandboxes are selected by SANDBOX_PROVIDER. Environment rows still
   // carry the package/networking config and are snapshotted onto sessions.
   localRuntimeEnvId: "env-local-runtime",
-  loadEnvironment: async ({ tenantId, environmentId }) => {
-    const row = await environmentsService.get({ tenantId, environmentId });
-    if (row) return toEnvironmentConfig(row);
-    return {
-      id: environmentId,
-      runtime: "local",
-      sandbox_template: null,
-    } as unknown as import("@open-managed-agents/shared").EnvironmentConfig;
-  },
+  loadEnvironment: ({ tenantId, environmentId }) =>
+    loadSessionEnvironment(async () => {
+      const row = await environmentsService.get({ tenantId, environmentId });
+      return row ? toEnvironmentConfig(row) : null;
+    }, environmentId),
 });
 v1.route("/sessions", sessionRoutesApp);
 v1.route("/deployments", buildDeploymentRoutes({ services }));
@@ -2959,7 +2958,12 @@ v1.route("/vaults", buildVaultRoutes({
 }));
 v1.route(
   "/oauth",
-  buildNodeOAuthRoutes({ services, env: process.env, onGranted: recordAccessGrant }),
+  buildNodeOAuthRoutes({
+    services,
+    env: process.env,
+    hasMembership: channelMembership,
+    onGranted: recordAccessGrant,
+  }),
 );
 
 type SetupAccessRecord = {
@@ -3082,7 +3086,8 @@ async function postSavedLoginLine(
     .find((cred) => {
       if ((cred as { archived_at?: string | null }).archived_at) return false;
       const url = (cred as unknown as { auth?: { mcp_server_url?: unknown } }).auth?.mcp_server_url;
-      return typeof url === "string" && normalizeMcpUrlForMatch(url) === target;
+      return typeof url === "string" && normalizeMcpUrlForMatch(url) === target &&
+        credentialMatchesMcpServerUrl((cred as { auth: { type?: string; mcp_server_url?: string } }).auth, login.mcpServerUrl);
     });
   const authType = (credential as unknown as { auth?: { type?: string } } | undefined)?.auth?.type;
   await sessionRouter.appendEvent(sessionId, {
@@ -3130,40 +3135,21 @@ async function findCredentialVaultForUrl(
       const auth = (cred as unknown as { auth?: Record<string, unknown> }).auth ?? {};
       const url = auth.mcp_server_url;
       if (typeof url !== "string" || normalizeMcpUrlForMatch(url) !== target) continue;
-      const token = [auth.bearer_token, auth.token, auth.access_token].find(
-        (t): t is string => typeof t === "string" && t.length > 0,
-      );
+      // Another account of the same server (`?project_ref=…`): the proxy would
+      // refuse this login for it.
+      if (!credentialMatchesMcpServerUrl(auth as { type?: string; mcp_server_url?: string }, mcpServerUrl)) continue;
+      const token = bearerTokenOf(auth);
       if (!token) {
         // API-key / composio shapes: nothing to probe with a bearer — trust the row.
         return group.vault_id;
       }
       const credentialId = (cred as { id: string }).id;
       const vaultId = group.vault_id;
-      const refresh: NodeMcpProxyRefresh | undefined =
-        auth.type === "mcp_oauth" &&
-        typeof auth.refresh_token === "string" &&
-        typeof auth.token_endpoint === "string"
-          ? {
-              refreshToken: auth.refresh_token,
-              tokenEndpoint: auth.token_endpoint,
-              clientId: typeof auth.client_id === "string" ? auth.client_id : undefined,
-              clientSecret: typeof auth.client_secret === "string" ? auth.client_secret : undefined,
-              persist: async (t) => {
-                await credentialService.refreshAuth({
-                  tenantId,
-                  vaultId,
-                  credentialId,
-                  auth: {
-                    access_token: t.access_token,
-                    refresh_token: t.refresh_token,
-                    expires_at: t.expires_in
-                      ? new Date(Date.now() + t.expires_in * 1000).toISOString()
-                      : undefined,
-                  },
-                });
-              },
-            }
-          : undefined;
+      const refresh = nodeMcpProxyRefresh(
+        credentialService,
+        { tenantId, vaultId, credentialId },
+        auth as unknown as CredentialAuth,
+      );
       const check = await verifyMcpCredential({ url: mcpServerUrl, token, refresh });
       logger.info(
         { op: "setup.credential_check", mcp_server_url: mcpServerUrl, credential_id: credentialId, result: check },
@@ -3350,6 +3336,7 @@ v1.route("/memory_stores", buildMemoryRoutes({ services }));
 v1.route("/me", buildMeRoutes({
   services,
   authDisabled,
+  loadUser: loadSignedInUser,
   loadTenant: async (tenantId) => {
     const r = await sql
       .prepare(`SELECT id, name FROM "tenant" WHERE id = ?`)
@@ -3767,11 +3754,12 @@ if (platformRootSecret) {
     gatewayOrigin: gatewayOrigin.replace(/\/+$/, ""),
     vaults: vaultService,
     credentials: credentialService,
-    sessions: sessionsService,
-    agents: agentsService,
+    sessions: policySessions,
+    agents: policyAgents,
     attachAgentMemory: attachAgentMemoryQuietly,
     prepareAgentSnapshot: prepareVaultSessionSnapshot,
-    resolveTenantId: async (userId) => {
+    resolveTenantId: async (userId, tenantId) => {
+      if (tenantId) return (await channelMembership(userId, tenantId)) ? tenantId : null;
       const row = await sql
         .prepare(
           `SELECT tenant_id FROM membership WHERE user_id = ? ORDER BY created_at ASC, tenant_id ASC LIMIT 1`,
@@ -3784,7 +3772,7 @@ if (platformRootSecret) {
       // Webhook → session-resume drives the same NodeSessionRouter the
       // public POST /v1/sessions/:id/events route uses, so the harness
       // wakes up via the existing event-driven runtime.
-      await sessionRouter.appendEvent(sessionId, event);
+      await appendOrThrow(sessionId, event);
     },
   });
 }
@@ -3872,12 +3860,28 @@ v1.get("/files", async (c) => {
   let requested = limitParam ? parseInt(limitParam, 10) : 100;
   if (isNaN(requested) || requested < 1) requested = 100;
   if (requested > 1000) requested = 1000;
-  const rows = await filesService.list({
-    tenantId: t,
-    sessionId: scopeId,
-    limit: requested,
-  });
-  return c.json({ data: rows.map(toFileRecord), has_more: false });
+  try {
+    const page = await filesService.listPage({
+      tenantId: t,
+      sessionId: scopeId,
+      beforeId: c.req.query("before_id") || undefined,
+      afterId: c.req.query("after_id") || undefined,
+      order: c.req.query("order") === "asc" ? "asc" : "desc",
+      limit: requested,
+    });
+    const data = page.items.map(toFileRecord);
+    return c.json({
+      data,
+      has_more: page.hasMore,
+      first_id: data[0]?.id,
+      last_id: data[data.length - 1]?.id,
+    });
+  } catch (err) {
+    if ((err as { code?: string }).code === "file_cursor_not_found") {
+      return c.json({ error: (err as Error).message }, 400);
+    }
+    throw err;
+  }
 });
 v1.get("/files/:id/content", async (c) => {
   const id = c.req.param("id");
@@ -3949,6 +3953,47 @@ v1.route("/workspace", buildWorkspaceAccessRoutes({
   },
 }));
 
+// ── Session ↔ memory_store binding (Node-specific; not in package yet) ──
+v1.post("/sessions/:id/memory_stores", async (c) => {
+  const sid = c.req.param("id");
+  const session = await sql
+    .prepare(`SELECT id FROM sessions WHERE tenant_id = ? AND id = ?`)
+    .bind(c.var.tenant_id, sid)
+    .first();
+  if (!session) return c.json({ error: "Session not found" }, 404);
+  const body = await c.req.json<{ store_id: string; access?: string }>();
+  if (!body.store_id) return c.json({ error: "store_id is required" }, 400);
+  const store = await memoryService.getStore({
+    tenantId: c.var.tenant_id,
+    storeId: body.store_id,
+  });
+  if (!store) return c.json({ error: "Memory store not found" }, 404);
+  const access = body.access === "read_only" ? "read_only" : "read_write";
+  await sql
+    .prepare(
+      `INSERT INTO session_memory_stores (session_id, store_id, access, created_at)
+       VALUES (?, ?, ?, ?)
+       ON CONFLICT(session_id, store_id) DO UPDATE SET access = excluded.access`,
+    )
+    .bind(sid, body.store_id, access, Date.now())
+    .run();
+  return c.json({ session_id: sid, store_id: body.store_id, access }, 201);
+});
+v1.get("/sessions/:id/memory_stores", async (c) => {
+  const session = await sql
+    .prepare(`SELECT id FROM sessions WHERE tenant_id = ? AND id = ?`)
+    .bind(c.var.tenant_id, c.req.param("id"))
+    .first();
+  if (!session) return c.json({ error: "Session not found" }, 404);
+  const r = await sql
+    .prepare(
+      `SELECT store_id, access, created_at FROM session_memory_stores WHERE session_id = ?`,
+    )
+    .bind(c.req.param("id"))
+    .all<{ store_id: string; access: string; created_at: number }>();
+  return c.json({ data: r.results ?? [] });
+});
+
 app.route("/v1", v1);
 app.route("/public/v1", buildPublicGatewayRoutes({ kv, sessionsApp: sessionRoutesApp }));
 
@@ -3958,6 +4003,7 @@ app.route("/public/v1", buildPublicGatewayRoutes({ kv, sessionsApp: sessionRoute
 app.route("/v1/oma/me", buildMeRoutes({
   services,
   authDisabled,
+  loadUser: loadSignedInUser,
   loadTenant: async (tenantId) => {
     const r = await sql
       .prepare(`SELECT id, name FROM "tenant" WHERE id = ?`)
@@ -4081,42 +4127,6 @@ const _capResolver = new OmaVaultResolver({
 });
 void _capResolver;
 
-// ── Session ↔ memory_store binding (Node-specific; not in package yet) ──
-v1.post("/sessions/:id/memory_stores", async (c) => {
-  const sid = c.req.param("id");
-  const session = await sql
-    .prepare(`SELECT id FROM sessions WHERE tenant_id = ? AND id = ?`)
-    .bind(c.var.tenant_id, sid)
-    .first();
-  if (!session) return c.json({ error: "Session not found" }, 404);
-  const body = await c.req.json<{ store_id: string; access?: string }>();
-  if (!body.store_id) return c.json({ error: "store_id is required" }, 400);
-  const store = await memoryService.getStore({
-    tenantId: c.var.tenant_id,
-    storeId: body.store_id,
-  });
-  if (!store) return c.json({ error: "Memory store not found" }, 404);
-  const access = body.access === "read_only" ? "read_only" : "read_write";
-  await sql
-    .prepare(
-      `INSERT INTO session_memory_stores (session_id, store_id, access, created_at)
-       VALUES (?, ?, ?, ?)
-       ON CONFLICT(session_id, store_id) DO UPDATE SET access = excluded.access`,
-    )
-    .bind(sid, body.store_id, access, Date.now())
-    .run();
-  return c.json({ session_id: sid, store_id: body.store_id, access }, 201);
-});
-v1.get("/sessions/:id/memory_stores", async (c) => {
-  const r = await sql
-    .prepare(
-      `SELECT store_id, access, created_at FROM session_memory_stores WHERE session_id = ?`,
-    )
-    .bind(c.req.param("id"))
-    .all<{ store_id: string; access: string; created_at: number }>();
-  return c.json({ data: r.results ?? [] });
-});
-
 // ── Console UI (optional) ──
 const consoleDir = process.env.CONSOLE_DIR;
 if (consoleDir) {
@@ -4127,8 +4137,11 @@ if (consoleDir) {
 
 app.notFound((c) => c.json({ error: "not found" }, 404));
 app.onError((err, c) => {
+  if (err instanceof HTTPException) return err.getResponse();
   logger.error({ err, op: "main-node.unhandled" }, "unhandled error");
-  return c.json({ error: "internal_error", message: err.message }, 500);
+  // A database error's message carries the SQL and its parameters.
+  const message = err.message.startsWith("Failed query:") ? "Database error" : err.message;
+  return c.json({ error: "internal_error", message }, 500);
 });
 
 // ─── Listen ──────────────────────────────────────────────────────────────
@@ -4145,22 +4158,23 @@ const httpServer = serve({ fetch: app.fetch, port, hostname: host }, (info) => {
 desktopGateway.attach(httpServer as import("node:http").Server);
 
 // Cron — eval-tick + memory retention sweep + (when integrations schema is
-// applied) webhook-events retention. Linear dispatch is left un-wired here
-// because main-node doesn't construct a LinearProvider; pass `linearSweeper`
-// when an in-process gateway lands.
+// applied) webhook-events retention and Linear dispatch.
+const ambientOccurrenceClaims = new AmbientOccurrenceClaims(sql, dialect);
+await ambientOccurrenceClaims.ensureSchema();
 const ambientDispatcher = new NodeAmbientDispatcher({
+  claims: ambientOccurrenceClaims,
   resolveEnvironment: async (tenantId, environmentId) => {
     const environment = await environmentsService.get({ tenantId, environmentId });
     return environment ? toEnvironmentConfig(environment) : null;
   },
   ambientRules: ambientRulesService,
-  agents: agentsService,
-  sessions: sessionsService,
+  agents: policyAgents,
+  sessions: policySessions,
   attachAgentMemory: attachAgentMemoryQuietly,
   // Same lever the integrations bridge uses: append a user.message via
   // NodeSessionRouter so the harness runs a real turn.
   appendUserEvent: async (sessionId, _tenantId, _agentId, event) => {
-    await sessionRouter.appendEvent(sessionId, event);
+    await appendOrThrow(sessionId, event);
   },
   // Vault credentials → the spawned snapshot's vault servers: the
   // dispatcher applies the sessions route's withVaultMcpServers ("all"
@@ -4201,9 +4215,9 @@ if (process.env.DAYTONA_API_KEY && sandboxSweepCronFromEnv(process.env)) {
 const { buildNodeJudgeResolver } = await import("./lib/eval-judge.js");
 const scheduler = buildNodeScheduler({
   evalServices: {
-    agents: agentsService,
+    agents: policyAgents,
     environments: environmentsService,
-    sessions: sessionsService,
+    sessions: policySessions,
     evals: evalsService,
     kv,
   },
@@ -4217,6 +4231,9 @@ const scheduler = buildNodeScheduler({
   integrationsSql: platformRootSecret ? sql : null,
   wakeups: { pump: () => sessionWakeups.pump() },
   sandboxSweeper,
+  linearSweeper: installBridge
+    ? async () => buildNodeProvidersForRequest(installBridge!, gatewayOrigin).linear
+    : null,
 });
 await scheduler.start();
 logger.info({ op: "main-node.scheduler.started" }, "scheduler started");
@@ -4405,33 +4422,14 @@ async function resolveNodeMcpProxyTarget(
       continue;
     }
 
-    const token = auth.bearer_token ?? auth.token ?? auth.access_token;
+    const token = bearerTokenOf(auth);
     if (!token) continue;
     const credentialId = (credential as { id: string }).id;
-    const refresh: NodeMcpProxyRefresh | undefined =
-      auth.type === "mcp_oauth" && auth.refresh_token && auth.token_endpoint
-        ? {
-            refreshToken: auth.refresh_token,
-            tokenEndpoint: auth.token_endpoint,
-            clientId: auth.client_id,
-            clientSecret: auth.client_secret,
-            expiresAtMs: auth.expires_at ? Date.parse(auth.expires_at) || undefined : undefined,
-            persist: async (t) => {
-              await credentialService.refreshAuth({
-                tenantId,
-                vaultId,
-                credentialId,
-                auth: {
-                  access_token: t.access_token,
-                  refresh_token: t.refresh_token,
-                  expires_at: t.expires_in
-                    ? new Date(Date.now() + t.expires_in * 1000).toISOString()
-                    : undefined,
-                },
-              });
-            },
-          }
-        : undefined;
+    const refresh = nodeMcpProxyRefresh(
+      credentialService,
+      { tenantId, vaultId, credentialId },
+      auth as CredentialAuth,
+    );
     return { upstreamUrl: server.url, upstreamToken: token, ...(refresh ? { refresh } : {}) };
   }
   // Composio: several routers can match — pickComposioCandidate decides
@@ -4606,11 +4604,22 @@ function mountNodeEnvironmentRoutes(v1App: NodeV1App): void {
   });
 
   v1App.delete("/environments/:id", async (c) => {
+    const tenantId = c.get("tenant_id");
+    const environmentId = c.req.param("id");
+    if (await hasRunningSession(sql, tenantId, { environmentId })) {
+      return c.json(
+        { error: "Cannot delete environment while a session in it is running. Stop or archive the session first." },
+        409,
+      );
+    }
+    if (await evalsService.hasActiveByEnvironment({ tenantId, environmentId })) {
+      return c.json(
+        { error: "Cannot delete environment with active eval runs. Wait for them to finish first." },
+        409,
+      );
+    }
     try {
-      await environmentsService.delete({
-        tenantId: c.get("tenant_id"),
-        environmentId: c.req.param("id"),
-      });
+      await environmentsService.delete({ tenantId, environmentId });
       return c.json({ deleted: true });
     } catch (err) {
       if (err instanceof EnvironmentNotFoundError) {
@@ -5319,72 +5328,6 @@ function randomFallback(): string {
   return Array.from(crypto.getRandomValues(new Uint8Array(32)))
     .map((b) => b.toString(16).padStart(2, "0"))
     .join("");
-}
-
-/**
- * In-process forwarder for the package's `installProxy` deps. Each subpath
- * (e.g. "linear/publications/start-a1") routes to bridge.startInstallation.
- * Mirrors apps/main/src/routes/integrations.ts but skips the
- * INTEGRATIONS.fetch hop.
- *
- * Linear's publication-first endpoints use distinct subpath shapes:
- *   - POST  linear/publications                       → mode='create-publication'
- *   - PATCH linear/publications/<id>/credentials      → mode='submit-credentials-pub'
- * Slack/GitHub continue using the legacy /start-a1, /credentials,
- * /handoff-link variants until they ship their own publication-first
- * refactors.
- */
-function bridgeAsInstallProxy(bridge: NodeInstallBridge): InstallProxyForwarder {
-  return {
-    async forward({ subpath, body, method }) {
-      // Linear publication-first endpoints first — they share a subpath
-      // prefix with the legacy ones so order matters.
-      const newPub = /^linear\/publications$/.exec(subpath);
-      if (newPub && method === "POST") {
-        const result = await bridge.startInstallation!({
-          provider: "linear",
-          mode: "create-publication",
-          body: (body ?? {}) as Record<string, unknown>,
-        });
-        return new Response(JSON.stringify(result.body), {
-          status: result.status,
-          headers: { "content-type": "application/json" },
-        });
-      }
-      const newCreds = /^linear\/publications\/([^/]+)\/credentials$/.exec(subpath);
-      if (newCreds && (method === "PATCH" || method === "POST")) {
-        const result = await bridge.startInstallation!({
-          provider: "linear",
-          mode: "submit-credentials-pub",
-          body: { ...(body ?? {}), publicationId: newCreds[1] } as Record<string, unknown>,
-        });
-        return new Response(JSON.stringify(result.body), {
-          status: result.status,
-          headers: { "content-type": "application/json" },
-        });
-      }
-
-      const m = /^([^/]+)\/publications\/(start-a1|credentials|handoff-link|personal-token)$/.exec(
-        subpath,
-      );
-      if (!m) {
-        return new Response(
-          JSON.stringify({ error: `unsupported install proxy subpath: ${subpath}` }),
-          { status: 400, headers: { "content-type": "application/json" } },
-        );
-      }
-      const [, provider, mode] = m;
-      const result = await bridge.startInstallation!({
-        provider: provider as "linear" | "github" | "slack",
-        mode: mode as "start-a1" | "credentials" | "handoff-link" | "personal-token",
-        body: (body ?? {}) as Record<string, unknown>,
-      });
-      return new Response(JSON.stringify(result.body), {
-        status: result.status,
-        headers: { "content-type": "application/json" },
-      });
-    },
-  };
 }
 
 /**

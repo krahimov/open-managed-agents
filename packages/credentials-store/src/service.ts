@@ -90,7 +90,9 @@ export class CredentialService {
     vaultId: string;
     credentialId: string;
     displayName?: string;
-    /** Partial auth update — merged into existing auth. */
+    /** Partial auth update — merged into existing auth. A different `type`
+     *  replaces the auth instead: the old kind's secrets must not stay
+     *  behind (an API key kept next to a new OAuth login used to win). */
     auth?: Partial<CredentialAuth>;
   }): Promise<CredentialRow> {
     const existing = await this.requireCredential(opts);
@@ -106,7 +108,13 @@ export class CredentialService {
 
     const update: CredentialUpdateFields = { updatedAt: this.clock.nowMs() };
     if (opts.displayName !== undefined) update.displayName = opts.displayName;
-    if (opts.auth !== undefined) update.auth = { ...existing.auth, ...opts.auth };
+    if (opts.auth !== undefined) {
+      const typeChanged = opts.auth.type !== undefined && opts.auth.type !== existing.auth.type;
+      const base: CredentialAuth = typeChanged
+        ? { type: existing.auth.type, mcp_server_url: existing.auth.mcp_server_url }
+        : existing.auth;
+      update.auth = { ...base, ...opts.auth };
+    }
 
     return this.repo.update(opts.tenantId, opts.vaultId, opts.credentialId, update);
   }

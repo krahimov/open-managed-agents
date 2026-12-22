@@ -59,6 +59,11 @@ export interface KvStore {
 
   put(key: string, value: string, opts?: KvPutOptions): Promise<void>;
 
+  /** Write only if the key still holds `expected`; false when it changed or
+   *  is gone. Optional: Cloudflare KV has no conditional write, so callers
+   *  fall back to `put`. */
+  replace?(key: string, expected: string, value: string): Promise<boolean>;
+
   delete(key: string): Promise<void>;
 
   list(opts?: KvListOptions): Promise<KvListResult>;

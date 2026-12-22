@@ -179,19 +179,21 @@ export class InMemoryGitHubPublicationRepo
     publicationId: string;
     installationId: string;
     vaultId: string;
-  }): Promise<void> {
+  }): Promise<boolean> {
     const pub = await this.get(input.publicationId);
     if (!pub) {
       throw new Error(
         `bindInstallation: publication ${input.publicationId} not found`,
       );
     }
+    if (pub.status === "unpublished") return false;
     this.boundInstallations.set(input.publicationId, {
       installationId: input.installationId,
       vaultId: input.vaultId,
     });
     await this.updateStatus(input.publicationId, "live");
     this.vaultIds.set(input.publicationId, input.vaultId);
+    return true;
   }
 
   // Override get so bindInstallation's effect is visible to tests.
@@ -225,7 +227,7 @@ export class InMemoryGitHubPublicationRepo
 /**
  * In-memory fake of GitHubIssueSessionRepo. GitHub-only — webhook-mode
  * two-phase claim, no PAT-mode `claim`. Mirrors the SQL/D1 adapter's
- * INSERT OR IGNORE / UPDATE WHERE status='pending' / DELETE WHERE
+ * claim over nothing or a failed or stale claim / UPDATE WHERE status='pending' / DELETE WHERE
  * status='pending' semantics.
  */
 export class InMemoryGitHubIssueSessionRepo implements GitHubIssueSessionRepo {
@@ -249,7 +251,9 @@ export class InMemoryGitHubIssueSessionRepo implements GitHubIssueSessionRepo {
     nowMs: number;
   }): Promise<boolean> {
     const k = this.key(args.publicationId, args.issueId);
-    if (this.rows.has(k)) return false; // INSERT OR IGNORE semantics
+    const existing = this.rows.get(k);
+    if (existing?.status === "active") return false;
+    if (existing?.status === "pending" && existing.createdAt >= args.nowMs - 60_000) return false;
     this.rows.set(k, {
       tenantId: args.tenantId,
       publicationId: args.publicationId,
@@ -259,6 +263,11 @@ export class InMemoryGitHubIssueSessionRepo implements GitHubIssueSessionRepo {
       createdAt: args.nowMs,
     });
     return true;
+  }
+
+  async forgetSession(publicationId: string, issueId: string, sessionId: string): Promise<void> {
+    const k = this.key(publicationId, issueId);
+    if (this.rows.get(k)?.sessionId === sessionId) this.rows.delete(k);
   }
 
   async fulfillPending(

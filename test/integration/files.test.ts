@@ -447,17 +447,18 @@ describe("Session creation with resources", () => {
     expect(body.data[0].mount_path).toBe("/data.txt");
   });
 
-  it("skips nonexistent file resources silently", async () => {
+  it("refuses a nonexistent file resource and creates no session", async () => {
+    const count = async () =>
+      ((await (await get(`/v1/sessions?agent_id=${agentId}&limit=100`)).json()) as any).data.length;
+    const before = await count();
     const res = await post("/v1/sessions", {
       agent: agentId,
       environment_id: envId,
       resources: [{ type: "file", file_id: "file_nonexistent" }],
     });
-    expect(res.status).toBe(201);
-    const session = (await res.json()) as any;
-    // No resources should be created since the file doesn't exist —
-    // wire shape still includes the empty array per AMA convention.
-    expect(session.resources).toEqual([]);
+    expect(res.status).toBe(404);
+    expect(await res.text()).toContain("file_nonexistent");
+    expect(await count()).toBe(before);
   });
 
   it("creates session with memory_store resources", async () => {

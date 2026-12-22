@@ -153,3 +153,41 @@ describe("Edit agent", () => {
     expect(await screen.findByRole("tab", { name: /Model and engine/ })).toBeInTheDocument();
   });
 });
+
+describe("Edit agent: a version saved elsewhere meanwhile", () => {
+  const show = () => {
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const ui = (a: AgentRecord) => (
+      <QueryClientProvider client={client}>
+        <MemoryRouter>
+          <EditAgentDialog agent={a} open onClose={() => {}} />
+        </MemoryRouter>
+      </QueryClientProvider>
+    );
+    const view = render(ui(agent));
+    return (next: AgentRecord) => view.rerender(ui(next));
+  };
+  const v4: AgentRecord = { ...agent, version: 4, system: "You triage and label issues." };
+  const instructions = () => screen.getByRole("textbox", { name: "Instructions" });
+
+  it("keeps what was typed, guarded by the version it started from, and offers the new one", async () => {
+    const refresh = show();
+    fireEvent.change(instructions(), { target: { value: "unsaved" } });
+    refresh(v4);
+    expect(instructions()).toHaveValue("unsaved");
+    expect(screen.getByText("Version 4 was saved while you were editing")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Save changes" }));
+    await waitFor(() => expect(posts).toHaveLength(1));
+    expect(posts[0]).toMatchObject({ version: 3, system: "unsaved" });
+  });
+
+  it("loads the new version on request, and by itself while nothing was typed", () => {
+    const refresh = show();
+    fireEvent.change(instructions(), { target: { value: "unsaved" } });
+    refresh(v4);
+    fireEvent.click(screen.getByRole("button", { name: "Load version 4" }));
+    expect(instructions()).toHaveValue(v4.system);
+    refresh({ ...v4, version: 5, system: "v5" });
+    expect(instructions()).toHaveValue("v5");
+  });
+});

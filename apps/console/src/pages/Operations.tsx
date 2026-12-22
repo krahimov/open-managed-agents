@@ -99,7 +99,7 @@ export function Operations() {
 
   const report = query.data;
   const unsupported =
-    (!features.isLoading && !available) || (query.error instanceof ApiError && query.error.status === 501);
+    (!!features.data && !available) || (query.error instanceof ApiError && query.error.status === 501);
   // A server without roles lets everyone who is signed in act (as its own
   // session page does); one with them says who may.
   const canOperate = features.data && !accessOn ? true : !!access.data?.authorization && access.data.authorization.role !== "viewer";
@@ -165,6 +165,15 @@ export function Operations() {
             </Button>
           }
         />
+      </Page>
+    );
+  }
+
+  // Not knowing what the server has is not the same as it lacking this.
+  if (features.error && !features.data) {
+    return (
+      <Page header={header} width="wide">
+        <ErrorState title="Activity could not be loaded" error={features.error} retry={features.refetch} />
       </Page>
     );
   }

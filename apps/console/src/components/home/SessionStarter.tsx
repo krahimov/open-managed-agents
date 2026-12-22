@@ -14,13 +14,15 @@ import {
 
 import { Button } from "@/components/ui/button";
 import { Collapsible } from "@/components/ui/collapsible";
-import { useApi } from "@/lib/api";
+import { ApiError, useActiveTenantId, useApi } from "@/lib/api";
 import { buildUserMessageEvent } from "@/lib/attachments";
+import { useAuth } from "@/lib/auth";
 import { plural } from "@/lib/format";
 import { useAgentActivity, useAgents, useEntityName, useRecentSessions } from "@/lib/directory";
-import { useQuietQuery } from "@/lib/useApiQuery";
+import { useApiQuery, useQuietQuery } from "@/lib/useApiQuery";
 import { cn } from "@/lib/utils";
 import { useAsyncAction } from "@/hooks/useAsyncAction";
+import type { AgentRecord } from "@/types/agent";
 
 import { AgentPicker } from "../AgentPicker";
 import { Composer, ComposerNotice, type ComposerHandle } from "../Composer";
@@ -77,6 +79,11 @@ import { failureSentence } from "@/lib/failure-text";
  * way) is kept per agent in ./draft: closing the dialog, leaving Home or
  * reloading the page brings all of it back, and a starter opened for one
  * agent never takes over a draft written for another.
+ *
+ * The agent named is the agent sent to. One the directory does not list is
+ * read by its id, and until it is found nothing can be sent. If it is
+ * archived or gone the starter says so and waits for the person to choose
+ * another: it never sends to a different agent on its own.
  */
 
 type Problem = DraftProblem;
@@ -106,17 +113,7 @@ const STARTER_ICON: Record<StarterKind, typeof SparkleIcon> = {
   recent: HistoryIcon,
 };
 
-export function SessionStarter({
-  variant = "home",
-  initialAgentId,
-  initialEnvironmentId,
-  focusSignal,
-  autoFocus,
-  onNavigate,
-  onBusyChange,
-  quietFailure,
-  className,
-}: {
+interface SessionStarterProps {
   /** `home`: centred under the greeting. `dialog`: inside <NewSessionDialog>. */
   variant?: "home" | "dialog";
   /** Open for this agent: its own draft is shown, never another agent's. */
@@ -134,7 +131,28 @@ export function SessionStarter({
    *  the agents): the starter keeps its own failure notice out of the way. */
   quietFailure?: boolean;
   className?: string;
-}) {
+}
+
+export function SessionStarter(props: SessionStarterProps) {
+  const { user } = useAuth();
+  const account = user?.id ?? "";
+  const workspace = useActiveTenantId() ?? "";
+  // Before the starter reads its draft: drafts belong to one account in one workspace.
+  draftStore.open(account, workspace);
+  return <Starter key={`${account}/${workspace}`} {...props} />;
+}
+
+function Starter({
+  variant = "home",
+  initialAgentId,
+  initialEnvironmentId,
+  focusSignal,
+  autoFocus,
+  onNavigate,
+  onBusyChange,
+  quietFailure,
+  className,
+}: SessionStarterProps) {
   const nav = useNavigate();
   const { api } = useApi();
   const queryClient = useQueryClient();
@@ -211,10 +229,21 @@ export function SessionStarter({
   useEffect(() => {
     if (mostUsed && (agentId === null || !chosen.current)) setAgentId(mostUsed.id);
   }, [mostUsed]); // eslint-disable-line react-hooks/exhaustive-deps
-  // An agent that was asked for but cannot start a session (archived, gone)
-  // gives way to the default once the directory has loaded.
-  const asked = agentId ? byId.get(agentId) : undefined;
-  const agent = asked && !asked.archived_at ? asked : !agentsLoading && agentId && mostUsed ? mostUsed : undefined;
+  // The directory can be a minute old: an agent it does not list (created
+  // just now) is read by its id.
+  const listed = agentId ? byId.get(agentId) : undefined;
+  const single = useApiQuery<AgentRecord>(agentId && !listed && !agentsLoading ? `/v1/agents/${agentId}` : null);
+  // The id is compared because the previous agent stands in while one loads.
+  const asked = listed ?? (agentId && single.data?.id === agentId ? single.data : undefined);
+  const agent = asked && !asked.archived_at ? asked : undefined;
+  /** Why the agent asked for cannot be sent to. Null while it is being looked up. */
+  const blocked: "archived" | "gone" | "unread" | null = asked?.archived_at
+    ? "archived"
+    : agentId && !asked && single.error
+      ? single.error instanceof ApiError && single.error.status === 404
+        ? "gone"
+        : "unread"
+      : null;
 
   const options = useSessionOptions(agent, pinned, boot.draft?.options);
   const pinnedEnvironment = useEntityName("environment", pinned);
@@ -238,19 +267,20 @@ export function SessionStarter({
   });
   const hasOwnContent = draftHasContent(current(), pinned);
   if (hasOwnContent) chosen.current = true;
+  /** The person named this agent now, as opposed to it being the one used last time. */
+  const named = useRef(!!initialAgentId);
 
   // Everything in the box is written to the draft store as it changes.
   useEffect(() => {
     if (leaving.current) return;
-    const key = agent?.id ?? agentId ?? "";
-    // The agent resolved or gave way without the person choosing (the first
-    // agent arrived, an archived one fell back): the draft goes with it.
+    const key = agentId ?? "";
+    // The first agent arrived without the person choosing: the draft goes with it.
     if (keyRef.current !== key) {
       draftStore.remove(keyRef.current, me);
       keyRef.current = key;
     }
     draftStore.save({ ...current(), agentId: key }, { source: me, pinnedEnvironmentId: pinned });
-  }, [agent?.id, agentId, text, filledBy, files, problem, lost, secretsDropped, optionsKey]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [agentId, text, filledBy, files, problem, lost, secretsDropped, optionsKey]); // eslint-disable-line react-hooks/exhaustive-deps
 
   /** Put a draft in the box, whole. */
   const show = (draft: Draft) => {
@@ -290,11 +320,21 @@ export function SessionStarter({
     show(theirs ?? blankDraft(id));
   };
 
+  // The agent used last time is archived or gone and nothing is written for
+  // it: open on the default instead, as with nothing kept.
+  useEffect(() => {
+    if ((blocked !== "archived" && blocked !== "gone") || named.current || hasOwnContent || !mostUsed) return;
+    draftStore.remove(keyRef.current, me);
+    draftStore.setRecipient(null);
+    turnTo(mostUsed.id, draftStore.get(mostUsed.id));
+  }, [blocked, hasOwnContent, mostUsed]); // eslint-disable-line react-hooks/exhaustive-deps
+
   /** The person chose an agent in the picker. */
   const pickAgent = (id: string) => {
     chosen.current = true;
+    named.current = true;
     draftStore.setRecipient(id);
-    if (id !== agent?.id) {
+    if (id !== agentId) {
       const mine = current();
       const theirs = draftStore.get(id);
       if (!draftHasContent(mine, pinned)) {
@@ -331,8 +371,9 @@ export function SessionStarter({
   // ── focus, and being asked for an agent while already on the page ─────
   const openFor = (id: string) => {
     chosen.current = true;
+    named.current = true;
     draftStore.setRecipient(id);
-    if (id === (agent?.id ?? agentId)) return;
+    if (id === agentId) return;
     const mine = current();
     const theirs = draftStore.get(id);
     // What is in the box stays with its own agent.
@@ -374,7 +415,7 @@ export function SessionStarter({
     () => buildStarters({ agent, rules: rules.data?.data, sessions }),
     [agent, rules.data, sessions],
   );
-  const startersLoading = agentsLoading || (!!agent && rules.isLoading);
+  const startersLoading = agentsLoading || (!!agentId && !agent && !blocked) || (!!agent && rules.isLoading);
   // Once a person is writing their own words the starters step back.
   const ownWords = text.trim().length > 0 && !filledBy;
 
@@ -603,7 +644,12 @@ export function SessionStarter({
             leading={
               unavailable ? undefined : (
                 <>
-                  <AgentPicker value={agent?.id ?? null} onChange={pickAgent} />
+                  <AgentPicker
+                    value={agent?.id ?? null}
+                    record={agent}
+                    onChange={pickAgent}
+                    placeholder={agentId && !agent && !blocked ? "Loading agent…" : undefined}
+                  />
                   {agent && <SessionOptionsTrigger options={options} disabled={start.loading} />}
                 </>
               )
@@ -637,8 +683,30 @@ export function SessionStarter({
       </Collapsible>
 
       {/* News about this message, set against the box. */}
-      {(problem || refused.length > 0 || lost.length > 0 || offered) && (
+      {(problem || refused.length > 0 || lost.length > 0 || offered || (blocked && !unavailable)) && (
         <div className="mt-3 space-y-2">
+          {blocked && !unavailable && (
+            <ComposerNotice
+              icon={TriangleAlertIcon}
+              title={
+                blocked === "archived"
+                  ? `${asked?.name ?? "This agent"} is archived`
+                  : blocked === "gone"
+                    ? "This agent is not in this workspace"
+                    : "This agent could not be loaded"
+              }
+              actions={
+                blocked === "unread" ? (
+                  <Button size="sm" variant="outline" onClick={() => void single.refetch()} disabled={single.isFetching}>
+                    Try again
+                  </Button>
+                ) : undefined
+              }
+            >
+              {blocked === "unread" ? "Nothing can be sent until it is. You can also choose" : "Choose"} another agent in the box
+              above{hasOwnContent ? " to send what you wrote to it" : ""}.
+            </ComposerNotice>
+          )}
           {offered && draftHasContent(offered) && (
             <ComposerNotice
               icon={PencilLineIcon}

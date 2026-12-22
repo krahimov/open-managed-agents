@@ -1,4 +1,4 @@
-import { and, asc, desc, eq, gt, lt } from "drizzle-orm";
+import { and, asc, desc, eq, gt, lt, or } from "drizzle-orm";
 import {
   asBuilder,
   getAll,
@@ -14,6 +14,7 @@ import type {
   NewFileInput,
 } from "../ports";
 import type { FileRow, FileScope } from "../types";
+import { FileCursorNotFoundError } from "../errors";
 
 
 /**
@@ -69,19 +70,29 @@ export class SqlFileRepo implements FileRepo {
     if (opts.sessionId !== undefined) {
       conds.push(eq(files.session_id, opts.sessionId));
     }
-    if (opts.beforeId) {
-      conds.push(lt(files.id, opts.beforeId));
+    for (const [cursorId, past] of [[opts.beforeId, lt], [opts.afterId, gt]] as const) {
+      if (!cursorId) continue;
+      const cursor = await getOne<{ created_at: number }>(
+        this.db
+          .select({ created_at: files.created_at })
+          .from(files)
+          .where(and(eq(files.id, cursorId), eq(files.tenant_id, tenantId))),
+      );
+      if (!cursor) throw new FileCursorNotFoundError(cursorId);
+      conds.push(
+        or(
+          past(files.created_at, cursor.created_at),
+          and(eq(files.created_at, cursor.created_at), past(files.id, cursorId))!,
+        )!,
+      );
     }
-    if (opts.afterId) {
-      conds.push(gt(files.id, opts.afterId));
-    }
-    const order = opts.order === "asc" ? asc(files.created_at) : desc(files.created_at);
+    const direction = opts.order === "asc" ? asc : desc;
     const rows = await getAll<typeof files.$inferSelect>(
       this.db
         .select()
         .from(files)
         .where(and(...conds))
-        .orderBy(order)
+        .orderBy(direction(files.created_at), direction(files.id))
         .limit(opts.limit),
     );
     return rows.map(toRow);

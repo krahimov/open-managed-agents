@@ -1,3 +1,4 @@
+import { toast } from "sonner";
 import { BookOpenIcon, CommandIcon, LogOutIcon, MonitorIcon, MoonIcon, SunIcon } from "lucide-react";
 
 import {
@@ -10,7 +11,10 @@ import {
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
 
+import { setActiveTenantId } from "../lib/api";
 import { useAuth } from "../lib/auth";
+import { clerkEnabled, signOutOfClerk } from "../lib/clerk-auth";
+import { failureSentence } from "../lib/failure-text";
 import { useTheme } from "../lib/theme";
 import { useApiQuery } from "../lib/useApiQuery";
 import { authClient } from "../lib/auth-client";
@@ -44,7 +48,15 @@ export function UserProfile({ side = "top" }: { /** Where the menu opens: above 
   if (!user) return null;
 
   const handleSignOut = async () => {
-    await authClient.signOut();
+    try {
+      if (clerkEnabled) await signOutOfClerk();
+      else await authClient.signOut();
+    } catch (err) {
+      toast.error(`You are still signed in. ${failureSentence(err)}`);
+      return;
+    }
+    // The workspace belongs to this account, not to whoever signs in next.
+    setActiveTenantId(null);
     window.location.href = "/login";
   };
 

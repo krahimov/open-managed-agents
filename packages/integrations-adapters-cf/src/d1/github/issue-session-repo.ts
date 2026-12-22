@@ -1,4 +1,4 @@
-import { and, eq } from "drizzle-orm";
+import { and, eq, lt, notInArray, or } from "drizzle-orm";
 import {
   asBuilder,
   getOne,
@@ -13,6 +13,10 @@ import type {
   GitHubIssueSessionRepo,
   GitHubIssueSessionStatus,
 } from "@open-managed-agents/github";
+
+/** Claims older than this belong to a process that died; the next event takes
+ *  them over. */
+const PENDING_STALE_AFTER_MS = 60_000;
 
 /**
  * GitHub's per-issue session bookkeeping. One row per (publication, "<owner/
@@ -81,10 +85,34 @@ export class SqlGitHubIssueSessionRepo implements GitHubIssueSessionRepo {
           status: "pending",
           created_at: args.nowMs,
         })
-        .onConflictDoNothing()
+        .onConflictDoUpdate({
+          target: [github_issue_sessions.publication_id, github_issue_sessions.issue_id],
+          set: { session_id: "", status: "pending", created_at: args.nowMs },
+          setWhere: or(
+            notInArray(github_issue_sessions.status, ["active", "pending"]),
+            and(
+              eq(github_issue_sessions.status, "pending"),
+              lt(github_issue_sessions.created_at, args.nowMs - PENDING_STALE_AFTER_MS),
+            ),
+          ),
+        })
         .returning({ publication_id: github_issue_sessions.publication_id }),
     );
     return inserted !== null;
+  }
+
+  async forgetSession(publicationId: string, issueId: string, sessionId: string): Promise<void> {
+    await runOnce(
+      this.db
+        .delete(github_issue_sessions)
+        .where(
+          and(
+            eq(github_issue_sessions.publication_id, publicationId),
+            eq(github_issue_sessions.issue_id, issueId),
+            eq(github_issue_sessions.session_id, sessionId),
+          ),
+        ),
+    );
   }
 
   async fulfillPending(

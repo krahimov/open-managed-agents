@@ -54,14 +54,8 @@ export function buildAuthHeader(auth: CredentialAuth): AuthHeader | null {
       }
       return null;
     case "mcp_oauth": {
-      const t = (auth as { access_token?: string; bearer_token?: string; token?: string })
-        .access_token ??
-        (auth as { bearer_token?: string }).bearer_token ??
-        (auth as { token?: string }).token;
-      if (typeof t === "string" && t.length > 0) {
-        return { name: "authorization", value: `Bearer ${t}` };
-      }
-      return null;
+      const t = bearerTokenOf(auth);
+      return t ? { name: "authorization", value: `Bearer ${t}` } : null;
     }
     case "composio_mcp": {
       const apiKey = (auth as { api_key?: string }).api_key;
@@ -73,6 +67,25 @@ export function buildAuthHeader(auth: CredentialAuth): AuthHeader | null {
     default:
       return null;
   }
+}
+
+/**
+ * The bearer a credential authenticates with, chosen by its type: an
+ * mcp_oauth login uses its access_token even when the row still carries the
+ * `token` of the API key it replaced (rows written before a type change
+ * started replacing the whole auth object).
+ */
+export function bearerTokenOf(auth: {
+  type?: string;
+  access_token?: unknown;
+  bearer_token?: unknown;
+  token?: unknown;
+}): string | null {
+  const candidates =
+    auth.type === "mcp_oauth"
+      ? [auth.access_token, auth.bearer_token, auth.token]
+      : [auth.bearer_token, auth.token, auth.access_token];
+  return candidates.find((t): t is string => typeof t === "string" && t.length > 0) ?? null;
 }
 
 /** Extract refresh metadata from an mcp_oauth credential. Returns null
@@ -155,7 +168,8 @@ export async function refreshMcpOAuth(
   try {
     res = await fetcher(meta.tokenEndpoint, {
       method: "POST",
-      headers: { "Content-Type": "application/x-www-form-urlencoded" },
+      // GitHub answers form-encoded unless asked for JSON.
+      headers: { "Content-Type": "application/x-www-form-urlencoded", Accept: "application/json" },
       body: body.toString(),
     });
   } catch {
@@ -175,6 +189,106 @@ export async function refreshMcpOAuth(
     refresh_token: tokens.refresh_token ?? meta.refreshToken,
     expires_in: tokens.expires_in,
   };
+}
+
+/** The part of CredentialService a renewal needs. */
+export interface RenewableCredentials {
+  getRawForRefresh(ref: CredentialRef): Promise<{
+    row: { auth: CredentialAuth; archived_at?: string | null };
+    authCipher: string;
+  } | null>;
+  refreshAuthCAS(
+    opts: CredentialRef & { expectedAuthCipher: string; auth: Partial<CredentialAuth> },
+  ): Promise<{ auth: CredentialAuth } | null>;
+}
+
+export interface CredentialRef {
+  tenantId: string;
+  vaultId: string;
+  credentialId: string;
+}
+
+export interface RenewedLogin {
+  access_token: string;
+  expires_at?: string;
+}
+
+const renewals = new Map<string, Promise<RenewedLogin | null>>();
+
+/**
+ * Renew a stored OAuth login whose access token no longer works, and return
+ * the login to use now; null when it cannot be renewed.
+ *
+ * Refresh tokens are commonly single-use, so two calls that both find the
+ * same expired token must not both spend it: the second one is refused, and
+ * its caller sees a 401 although a working login was just stored. Callers in
+ * this process share one renewal per credential. Across processes (and
+ * against a reconnect that finishes meanwhile) the stored row decides: a
+ * login newer than `staleAccessToken` is used as it is, and a renewal is
+ * saved only over the exact row it was made from.
+ */
+export async function renewMcpOAuthLogin(
+  credentials: RenewableCredentials,
+  ref: CredentialRef,
+  staleAccessToken: string,
+  fetcher: typeof fetch = fetch,
+): Promise<RenewedLogin | null> {
+  const key = `${ref.tenantId}/${ref.vaultId}/${ref.credentialId}`;
+  for (let running = renewals.get(key); running; running = renewals.get(key)) {
+    const login = await running.catch(() => null);
+    // The same stale token was just refused, or a newer login was stored.
+    if (!login || login.access_token !== staleAccessToken) return login;
+  }
+  const renewal = renewStoredLogin(credentials, ref, staleAccessToken, fetcher).finally(() => {
+    renewals.delete(key);
+  });
+  renewals.set(key, renewal);
+  return renewal;
+}
+
+async function renewStoredLogin(
+  credentials: RenewableCredentials,
+  ref: CredentialRef,
+  staleAccessToken: string,
+  fetcher: typeof fetch,
+): Promise<RenewedLogin | null> {
+  const stored = await credentials.getRawForRefresh(ref);
+  if (!stored || stored.row.archived_at) return null;
+  const newer = newerLogin(stored.row.auth, staleAccessToken);
+  if (newer) return newer;
+  const meta = refreshMetadataOf(stored.row.auth);
+  if (!meta) return null;
+
+  const tokens = await refreshMcpOAuth(meta, fetcher);
+  // Read the winner after losing to another process or to a reconnect.
+  const winner = async () => {
+    const now = await credentials.getRawForRefresh(ref).catch(() => null);
+    return now && !now.row.archived_at ? newerLogin(now.row.auth, staleAccessToken) : null;
+  };
+  if (!tokens) return winner();
+
+  const renewed: RenewedLogin = {
+    access_token: tokens.access_token,
+    expires_at: tokens.expires_in
+      ? new Date(Date.now() + tokens.expires_in * 1000).toISOString()
+      : undefined,
+  };
+  try {
+    const saved = await credentials.refreshAuthCAS({
+      ...ref,
+      expectedAuthCipher: stored.authCipher,
+      auth: { ...renewed, refresh_token: tokens.refresh_token },
+    });
+    if (!saved) return (await winner()) ?? renewed;
+  } catch {
+    // Not stored, but the token itself is good for the call in hand.
+  }
+  return renewed;
+}
+
+function newerLogin(auth: CredentialAuth, staleAccessToken: string): RenewedLogin | null {
+  const token = bearerTokenOf(auth);
+  return token && token !== staleAccessToken ? { access_token: token, expires_at: auth.expires_at } : null;
 }
 
 /**

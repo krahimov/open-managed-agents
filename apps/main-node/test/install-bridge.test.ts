@@ -416,7 +416,7 @@ describe("NodeInstallBridge", () => {
         type: "user.message",
         content: [{ type: "text", text: "x" }],
       }),
-    ).rejects.toThrow(/session_not_found/);
+    ).rejects.toThrow(/archived or deleted: ses_does_not_exist/);
   });
 
   it("startInstallation linear/create-publication returns a publication shell envelope (publication-first)", async () => {

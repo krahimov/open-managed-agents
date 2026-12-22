@@ -22,7 +22,18 @@
 
 import type { SessionEvent } from "@open-managed-agents/shared";
 
+/** SQL condition a write must still satisfy: a complete SELECT plus the
+ *  params for its placeholders. See AppendGuard in ./sql. */
+export interface WriteGuard {
+  clause: string;
+  params: unknown[];
+}
+
 export interface EventLogRepo {
+  /** Set when this log's writes are fenced on a lease. The turn's session
+   *  row update uses the same fence (RuntimeAdapter.beginTurn). */
+  readonly writeGuard?: WriteGuard | null;
+
   /** Append a SessionEvent to the canonical events log. Implementation
    *  MUST stamp seq + processed_at. The adapter doesn't decide where
    *  rows go — queue routing for user.message / user.tool_confirmation /

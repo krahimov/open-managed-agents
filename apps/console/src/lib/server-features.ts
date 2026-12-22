@@ -101,8 +101,23 @@ export interface ServerFeatures {
    * `hostEngines`.
    */
   engineAgents: Readonly<Record<string, ReadonlySet<string>>>;
+  /**
+   * What an environment's limited network and package list amount to here
+   * (`environment_support` in the answer). Left out when the server does not
+   * say: Cloudflare, which applies both.
+   */
+  environmentSupport?: EnvironmentSupport;
   /** Where the answer came from: the server's own list, or the console's probes. */
   source: "server" | "probe";
+}
+
+export interface EnvironmentSupport {
+  /** Who holds a sandbox to a limited network: the sandbox itself, a proxy a
+   *  program can go around, or nobody (only the web_fetch tool reads it).
+   *  "unknown" until the server has answered. */
+  limitedNetworking: "sandbox" | "proxy" | "web_fetch" | "unknown";
+  /** Whether an environment's packages are installed; null until known. */
+  packages: boolean | null;
 }
 
 function isFeature(value: unknown): value is ServerFeature {
@@ -113,7 +128,7 @@ type Api = ReturnType<typeof useApi>["api"];
 
 export async function loadServerFeatures(api: Api, signal?: AbortSignal): Promise<ServerFeatures> {
   try {
-    const body = await api<{ features?: unknown; ambient_trigger_sources?: unknown; engines?: unknown; engine_agents?: unknown }>("/v1/server_features", { signal, silentErrors: true });
+    const body = await api<{ features?: unknown; ambient_trigger_sources?: unknown; engines?: unknown; engine_agents?: unknown; environment_support?: { limited_networking?: unknown; packages?: unknown } }>("/v1/server_features", { signal, silentErrors: true });
     const list = Array.isArray(body?.features) ? body.features.filter(isFeature) : [];
     const sources = Array.isArray(body?.ambient_trigger_sources)
       ? new Set(body.ambient_trigger_sources.filter((s): s is string => typeof s === "string"))
@@ -132,7 +147,23 @@ export async function loadServerFeatures(api: Api, signal?: AbortSignal): Promis
         if (Array.isArray(ids)) engineAgents[harness] = new Set(ids.filter((id): id is string => typeof id === "string"));
       }
     }
-    return { features: new Set(list), ambientTriggerSources: sources, hostEngines: engines, engineAgents, source: "server" };
+    const support = body?.environment_support;
+    const limit = support?.limited_networking;
+    return {
+      features: new Set(list),
+      ambientTriggerSources: sources,
+      hostEngines: engines,
+      engineAgents,
+      ...(support
+        ? {
+            environmentSupport: {
+              limitedNetworking: limit === "proxy" || limit === "web_fetch" ? limit : "sandbox",
+              packages: support.packages !== false,
+            },
+          }
+        : {}),
+      source: "server",
+    };
   } catch (err) {
     if (!isNotOnServer(err)) throw err;
   }
@@ -242,4 +273,15 @@ export function useConfirmEngine(): (harness: string, agentId?: string) => Promi
 export function useAmbientTriggerSources(): ReadonlySet<string> | null {
   const { data } = useServerFeatures();
   return data?.ambientTriggerSources ?? null;
+}
+
+const APPLIES_BOTH: EnvironmentSupport = { limitedNetworking: "sandbox", packages: true };
+const NOT_KNOWN: EnvironmentSupport = { limitedNetworking: "unknown", packages: null };
+
+/** What this server applies of an environment's network and package settings.
+ *  A server that answers without saying applies both. One that has not
+ *  answered, or could not, must not be credited with isolation it may lack. */
+export function useEnvironmentSupport(): EnvironmentSupport {
+  const { data } = useServerFeatures();
+  return data ? (data.environmentSupport ?? APPLIES_BOTH) : NOT_KNOWN;
 }

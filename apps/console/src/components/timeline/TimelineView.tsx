@@ -35,7 +35,7 @@ import { CopyButton } from "../IdChip";
 import { Markdown } from "../Markdown";
 import { ModelBadge } from "../ModelBadge";
 import { Skeleton } from "../Skeleton";
-import { eventText, eventTime, formatElapsed, readToolUse, resultText, type ToolCall } from "../sessions/model";
+import { countModelCalls, eventText, eventTime, formatElapsed, readToolUse, resultText, type ToolCall } from "../sessions/model";
 import { presentTool, ToolBody } from "../sessions/tools";
 import { Tip } from "../Tip";
 import { bucketIntoTurns, deriveSpans } from "./derive";
@@ -237,20 +237,22 @@ const MIX_ORDER: SpanKind[] = ["model", "tool", "mcp", "approval", "schedule"];
 function turnTokens(events: Event[]) {
   let input = 0;
   let output = 0;
-  let calls = 0;
+  /** Did any call report what it used? Without one the totals are unknown, not zero. */
+  let reported = false;
   for (const e of events) {
     if (e.type !== "span.model_request_end") continue;
     const usage =
       (e as { model_usage?: Record<string, number> }).model_usage ??
       (e.data as { model_usage?: Record<string, number> } | undefined)?.model_usage;
-    calls += 1;
     if (usage) {
+      reported = true;
       // input_tokens is already the total input, cache reads and writes included.
       input += usage.input_tokens ?? 0;
       output += usage.output_tokens ?? 0;
     }
   }
-  return { input, output, calls };
+  const { modelCalls: calls, openModelCalls: open } = countModelCalls(events);
+  return { input, output, reported, calls, open };
 }
 
 /** Headline numbers and "where the time went": one proportion bar by kind of work. */
@@ -260,6 +262,8 @@ function Summary({ derived }: { derived: Array<{ turn: Turn; spans: Span[]; tota
     let working = 0;
     let tools = 0;
     let modelCalls = 0;
+    let cutOff = 0;
+    let reported = false;
     let input = 0;
     let output = 0;
     let first: number | null = null;
@@ -273,6 +277,9 @@ function Summary({ derived }: { derived: Array<{ turn: Turn; spans: Span[]; tota
       }
       const t = turnTokens(turn.events);
       modelCalls += t.calls;
+      // In a turn that is still going, an open call is simply under way.
+      if (turn.status !== "running") cutOff += t.open;
+      reported ||= t.reported;
       input += t.input;
       output += t.output;
       for (const e of turn.events) {
@@ -282,7 +289,7 @@ function Summary({ derived }: { derived: Array<{ turn: Turn; spans: Span[]; tota
         if (last == null || at > last) last = at;
       }
     }
-    return { byKind, working, tools, modelCalls, input, output, elapsed: first != null && last != null ? last - first : 0 };
+    return { byKind, working, tools, modelCalls, cutOff, reported, input, output, elapsed: first != null && last != null ? last - first : 0 };
   }, [derived]);
 
   const mix = MIX_ORDER.map((kind) => ({ kind, ms: stats.byKind.get(kind) ?? 0 })).filter((m) => m.ms > 0);
@@ -298,10 +305,20 @@ function Summary({ derived }: { derived: Array<{ turn: Turn; spans: Span[]; tota
           {formatElapsed(stats.working) || "0s"}
         </SummaryStat>
         <SummaryStat label="Turns">{derived.length.toLocaleString()}</SummaryStat>
-        <SummaryStat label="Model calls">{stats.modelCalls.toLocaleString()}</SummaryStat>
+        <SummaryStat label="Model calls">
+          {stats.modelCalls.toLocaleString()}
+          {stats.cutOff > 0 && <span className="text-small font-normal text-fg-subtle"> · {stats.cutOff} cut off</span>}
+        </SummaryStat>
         <SummaryStat label="Tool calls">{stats.tools.toLocaleString()}</SummaryStat>
-        <SummaryStat label="Tokens" hint={`${stats.input.toLocaleString()} in · ${stats.output.toLocaleString()} out`}>
-          {formatCompact(stats.input + stats.output)}
+        <SummaryStat
+          label="Tokens"
+          hint={
+            stats.modelCalls > 0 && !stats.reported
+              ? "The model did not report what it used"
+              : `${stats.input.toLocaleString()} in · ${stats.output.toLocaleString()} out`
+          }
+        >
+          {stats.modelCalls > 0 && !stats.reported ? "Not reported" : formatCompact(stats.input + stats.output)}
         </SummaryStat>
       </dl>
       {mixTotal > 0 && (
@@ -511,7 +528,7 @@ function TurnCard({
           <span className="hidden md:inline">
             {steps} {steps === 1 ? "step" : "steps"}
           </span>
-          {tokens.calls > 0 && (
+          {tokens.reported && (
             <Tip
               label={`${tokens.calls} model ${tokens.calls === 1 ? "call" : "calls"} · ${tokens.input.toLocaleString()} tokens in, ${tokens.output.toLocaleString()} out`}
             >
@@ -523,6 +540,8 @@ function TurnCard({
           <span className="font-medium text-fg">{formatElapsed(turnDurationMs) || "0s"}</span>
           {turn.status === "awaiting_client" ? (
             <StatusBadge status="idle" label="Waiting for the app" className="text-xs" />
+          ) : turn.status === "interrupted" ? (
+            <StatusBadge status="terminated" label="Stopped" className="text-xs" />
           ) : (
             <StatusBadge status={turn.status} className="text-xs" />
           )}

@@ -42,6 +42,7 @@ import {
 import type { SessionRouter, SessionInitParams } from "@open-managed-agents/session-runtime";
 import type { RouteServices, RouteServicesArg } from "../types";
 import { resolveServices } from "../types";
+import { contentDispositionAttachment } from "../files/upload";
 
 interface Vars {
   Variables: { tenant_id: string; user_id?: string };
@@ -203,6 +204,20 @@ function resolveRouter(
   c: Context,
 ): SessionRouter {
   return typeof arg === "function" ? arg(c) : arg;
+}
+
+/** A cancellation frame for a queued input, or null while it may still run. */
+async function cancelledInputFrame(router: SessionRouter, sessionId: string, eventId: string): Promise<string | null> {
+  try {
+    const res = await router.getPending(sessionId, { rawSearch: "?include_cancelled=true" });
+    const rows = (JSON.parse(res.body) as { data?: Array<{ event_id?: string; cancelled_at?: number | null }> }).data ?? [];
+    const row = rows.find((r) => r.event_id === eventId && r.cancelled_at != null);
+    return row
+      ? JSON.stringify({ type: "system.user_message_cancelled", event_id: eventId, cancelled_at: row.cancelled_at })
+      : null;
+  } catch {
+    return null;
+  }
 }
 
 function mapSessionError(c: Context, err: unknown): Response {
@@ -430,6 +445,8 @@ export function buildSessionRoutes(deps: SessionRoutesDeps) {
       environment?: string | { id: string };
       title?: string;
       vault_ids?: string[];
+      /** false = attach only `vault_ids`, not the agent's default vaults. */
+      include_default_vaults?: boolean;
       metadata?: Record<string, unknown>;
       resources?: Array<{
         type: "file" | "memory_store" | "github_repository" | "github_repo" | "env" | "env_secret";
@@ -451,6 +468,8 @@ export function buildSessionRoutes(deps: SessionRoutesDeps) {
     const wrappedEnv =
       typeof body.environment === "string" ? body.environment : body.environment?.id;
     if (!agentId) return c.json({ error: "agent is required" }, 400);
+    const fieldError = invalidCreateField(body);
+    if (fieldError) return c.json({ error: fieldError }, 400);
     const overrideError = invalidSessionModelOverride(body.metadata);
     if (overrideError) return c.json({ error: overrideError }, 400);
 
@@ -472,8 +491,29 @@ export function buildSessionRoutes(deps: SessionRoutesDeps) {
       }
     }
 
-    const agentRow = await services.agents.get({ tenantId: t, agentId });
-    if (!agentRow) return c.json({ error: "Agent not found" }, 404);
+    const currentAgent = await services.agents.get({ tenantId: t, agentId });
+    if (!currentAgent) return c.json({ error: "Agent not found" }, 404);
+
+    // `agent: {id, version}` pins the session to that version (a published
+    // deployment relies on it). Older versions live in the history table;
+    // the current one is the agent row itself.
+    const requestedVersion =
+      typeof body.agent === "object" ? body.agent?.version ?? undefined : undefined;
+    let agentRow = currentAgent;
+    if (requestedVersion !== undefined) {
+      if (!Number.isSafeInteger(requestedVersion) || requestedVersion < 1) {
+        return c.json({ error: "agent.version must be a positive integer" }, 400);
+      }
+      if (requestedVersion !== currentAgent.version) {
+        const pinned = await services.agents.getVersion({
+          tenantId: t,
+          agentId,
+          version: requestedVersion,
+        });
+        if (!pinned) return c.json({ error: "Agent version not found" }, 404);
+        agentRow = { ...pinned.snapshot, tenant_id: t };
+      }
+    }
 
     const agentIsLocalRuntime = !!agentRow.runtime_binding;
 
@@ -522,10 +562,22 @@ export function buildSessionRoutes(deps: SessionRoutesDeps) {
     if (!agentIsLocalRuntime && !envSnap) {
       return c.json({ error: "Environment not found" }, 404);
     }
+    // The agent's default vaults are added to `vault_ids` unless the caller
+    // opts out, which is how the console starts a session with one unchecked.
     const vaultIds = uniqueStrings([
-      ...defaultVaultIdsFromAgent(agentRow),
+      ...(body.include_default_vaults === false ? [] : defaultVaultIdsFromAgent(agentRow)),
       ...(body.vault_ids ?? []),
     ]);
+
+    // Refuse unknown files before anything is created: a session that quietly
+    // starts without its input produces confident, wrong work.
+    if (services.files) {
+      for (const res of body.resources ?? []) {
+        if (res.type !== "file" || !res.file_id) continue;
+        const file = await services.files.get({ tenantId: t, fileId: res.file_id });
+        if (!file) return c.json({ error: `File not found: ${res.file_id}` }, 404);
+      }
+    }
 
     // GitHub fast-path: pre-mint installation tokens for unbound repo refs.
     // Tokens are stored only as per-session resource secrets after the
@@ -696,21 +748,28 @@ export function buildSessionRoutes(deps: SessionRoutesDeps) {
             sessionId,
             sourceFileId: res.file_id,
           });
-          if (cloned) {
-            try {
-              const added = await services.sessions.addResource({
-                tenantId: t,
-                sessionId,
-                resource: {
-                  type: "file",
-                  file_id: cloned.fileId,
-                  mount_path: res.mount_path,
-                } as never,
-              });
-              createdResources.push(added as never);
-            } catch (err) {
-              return mapSessionError(c, err);
-            }
+          if (!cloned) {
+            // The row exists but its bytes are gone. Undo the session rather
+            // than start it without the file.
+            await router.destroy(sessionId).catch(() => undefined);
+            await services.sessions.delete({ tenantId: t, sessionId }).catch(() => undefined);
+            await deps.lifecycle.cascadeDeleteFiles?.({ tenantId: t, sessionId })
+              .catch(() => undefined);
+            return c.json({ error: `File content not found: ${res.file_id}` }, 404);
+          }
+          try {
+            const added = await services.sessions.addResource({
+              tenantId: t,
+              sessionId,
+              resource: {
+                type: "file",
+                file_id: cloned.fileId,
+                mount_path: res.mount_path,
+              } as never,
+            });
+            createdResources.push(added as never);
+          } catch (err) {
+            return mapSessionError(c, err);
           }
         }
       }
@@ -792,16 +851,24 @@ export function buildSessionRoutes(deps: SessionRoutesDeps) {
       if (live.outcome_evaluations) response.outcome_evaluations = live.outcome_evaluations;
       if (live.resources) response.resources = live.resources;
     }
+    if (!live?.resources) {
+      const rows = await services.sessions.listResources({ tenantId: c.var.tenant_id, sessionId: id });
+      response.resources = rows.map((r) => r.resource);
+    }
     return c.json(response);
   });
 
   app.post("/:id/archive", async (c) => {
     const services = resolveServices(deps.services, c);
+    const router = resolveRouter(deps.router, c);
     try {
       const sess = await services.sessions.archive({
         tenantId: c.var.tenant_id,
         sessionId: c.req.param("id"),
       });
+      await router
+        .archived?.(sess.id)
+        .catch((err) => console.warn("[sessions] stopping archived session failed:", err));
       return c.json(toApiSession(sess as never));
     } catch (err) {
       return mapSessionError(c, err);
@@ -854,6 +921,7 @@ export function buildSessionRoutes(deps: SessionRoutesDeps) {
     } catch (err) {
       return mapSessionError(c, err);
     }
+    await router.purge?.(id).catch((err) => console.warn("[sessions] purge failed:", err));
 
     if (deps.lifecycle?.cascadeDeleteFiles) {
       await deps.lifecycle
@@ -873,13 +941,14 @@ export function buildSessionRoutes(deps: SessionRoutesDeps) {
     const sess = await services.sessions.get({ tenantId: t, sessionId: id });
     if (!sess) return c.json({ error: "Session not found" }, 404);
     if ((sess as unknown as { archived_at?: string | null }).archived_at) {
-      return c.json({ error: "Session is archived and cannot receive new events" }, 409);
+      return c.json({ error: new SessionArchivedError().message }, 409);
     }
     const body = await c.req.json<{ events: SessionEvent[] }>();
     if (!Array.isArray(body.events) || body.events.length === 0) {
       return c.json({ error: "events array is required" }, 400);
     }
     for (const ev of body.events) {
+      if (!isPlainObject(ev)) return c.json({ error: "each event must be an object" }, 400);
       if (!ALLOWED_EVENT_TYPES.has(ev.type)) {
         return c.json({ error: `Unsupported event type: ${ev.type}` }, 400);
       }
@@ -928,6 +997,7 @@ export function buildSessionRoutes(deps: SessionRoutesDeps) {
     const t = c.var.tenant_id;
     const sess = await services.sessions.get({ tenantId: t, sessionId: id });
     if (!sess) return c.json({ error: "Session not found" }, 404);
+    if (sess.archived_at) return c.json({ error: new SessionArchivedError().message }, 409);
     const body = await c.req
       .json<{ content: string | ContentBlock[] }>()
       .catch(() => ({ content: "" as string | ContentBlock[] }));
@@ -977,9 +1047,9 @@ export function buildSessionRoutes(deps: SessionRoutesDeps) {
         };
         try {
           for await (const frame of handle) {
-            let parsed: { type?: string; id?: string } | null = null;
+            let parsed: { type?: string; id?: string; event_id?: string } | null = null;
             try {
-              parsed = JSON.parse(frame.data) as { type?: string; id?: string };
+              parsed = JSON.parse(frame.data) as { type?: string; id?: string; event_id?: string };
             } catch {
               /* ignore */
             }
@@ -990,6 +1060,22 @@ export function buildSessionRoutes(deps: SessionRoutesDeps) {
               if (parsed?.type === "user.message" && parsed.id === userMessageId) {
                 inTurn = true;
                 controller.enqueue(enc.encode(`${eventLine}data: ${frame.data}\n\n`));
+                continue;
+              }
+              // Cancelled while queued (interrupt, archive): no turn will
+              // follow, so this is the last thing there is to say.
+              let cancelled = parsed?.type === "system.user_message_cancelled" && parsed.event_id === userMessageId
+                ? frame.data
+                : null;
+              // The cancellation frame is live only. When another replica
+              // handled the interrupt, the idle it caused is the cue to look.
+              if (!cancelled && parsed?.type === "session.status_idle") {
+                cancelled = await cancelledInputFrame(router, id, userMessageId);
+              }
+              if (cancelled) {
+                controller.enqueue(enc.encode(`event: system.user_message_cancelled\ndata: ${cancelled}\n\n`));
+                closeOnce();
+                return;
               }
               continue;
             }
@@ -1493,7 +1579,7 @@ export function buildSessionRoutes(deps: SessionRoutesDeps) {
       headers: {
         "Content-Type": obj.contentType,
         "Content-Length": String(obj.size),
-        "Content-Disposition": `attachment; filename="${filename}"`,
+        "Content-Disposition": contentDispositionAttachment(filename),
       },
     });
   });
@@ -1578,6 +1664,31 @@ async function openSse(
       "x-accel-buffering": "no",
     },
   });
+}
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+/** Shape check for the fields POST /v1/sessions iterates or stores. */
+function invalidCreateField(body: {
+  title?: unknown;
+  vault_ids?: unknown;
+  metadata?: unknown;
+  resources?: unknown;
+}): string | null {
+  if (body.title != null && typeof body.title !== "string") return "title must be a string";
+  if (
+    body.vault_ids != null &&
+    !(Array.isArray(body.vault_ids) && body.vault_ids.every((v) => typeof v === "string"))
+  ) {
+    return "vault_ids must be an array of strings";
+  }
+  if (body.metadata != null && !isPlainObject(body.metadata)) return "metadata must be an object";
+  if (body.resources != null && !(Array.isArray(body.resources) && body.resources.every(isPlainObject))) {
+    return "resources must be an array of objects";
+  }
+  return null;
 }
 
 function isExpectedStreamCloseError(err: unknown): boolean {

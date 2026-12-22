@@ -336,8 +336,11 @@ function mapVersionSnapshotError(
   err: unknown,
   priorSnapshot: AgentVersionSnapshotInput,
 ): unknown {
-  if (!(err instanceof Error)) return err;
-  const msg = err.message;
+  // Drizzle wraps the driver error, so the constraint is named in a cause.
+  let msg = "";
+  for (let e: unknown = err, depth = 0; e instanceof Error && depth < 5; e = e.cause, depth++) {
+    msg += `${e.message}\n`;
+  }
   const isUnique =
     /unique constraint failed/i.test(msg) ||
     /duplicate key value violates unique constraint/i.test(msg);

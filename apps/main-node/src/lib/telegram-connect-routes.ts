@@ -6,6 +6,7 @@ import { buildVaultRoutes, type RouteServices } from "@open-managed-agents/http-
 import type { SessionRouter } from "@open-managed-agents/session-runtime";
 import { TelegramOnboarding } from "./telegram-onboarding.js";
 import { buildNodeOAuthRoutes } from "./node-oauth-routes.js";
+import { attachGrantToAgent } from "./setup-harness.js";
 
 type Vars = { Variables: { tenant_id: string; user_id?: string } };
 interface Deps {
@@ -22,6 +23,8 @@ interface Flow {
   sessionId: string;
   requestId: string;
   vaultId: string;
+  /** The Composio account this flow's sign-in creates. */
+  accountId?: string;
   done?: boolean;
 }
 
@@ -95,9 +98,10 @@ export function buildTelegramConnectRoutes(d: Deps) {
         const response = await dispatch(buildVaultRoutes({ services: d.services, composio: d.composio }), tenantId,
           new URL(`/${encodeURIComponent(vaultId)}/credentials/composio_accounts/link`, d.baseUrl),
           { toolkit: service, callback_url: `${new URL(d.baseUrl).origin}/composio/callback?toolkit=${encodeURIComponent(service)}` });
-        const result = await response.json() as { redirect_url?: string; error?: string };
+        const result = await response.json() as { redirect_url?: string; connected_account_id?: string; error?: string };
         if (!response.ok || !result.redirect_url) return c.json({ error: result.error || "Could not start provider authorization" }, 503);
         url = result.redirect_url;
+        await d.services.kv.put(`telegram_connect:${flowId}`, JSON.stringify({ ...flow, accountId: result.connected_account_id }), { expirationTtl: 900 });
       }
       if (new URL(url).protocol !== "https:") return c.json({ error: "Provider returned an invalid authorization URL" }, 502);
       console.info(JSON.stringify({ op: "telegram.connect_authorization_started", service, session_id: sid }));
@@ -117,10 +121,11 @@ export function buildTelegramConnectRoutes(d: Deps) {
       if (event.mcp_server_url) {
         if (await d.services.kv.get(`telegram_oauth:${flowId}`) !== "complete")
           return c.json({ error: "Provider authorization is not complete yet. Finish consent, then check again." }, 409);
-        const old = Array.isArray(agent.metadata?.default_vault_ids) ? agent.metadata.default_vault_ids as string[] : [];
-        await d.services.agents.update({ tenantId, agentId: agent.id, input: { metadata: { default_vault_ids: [...new Set([...old, flow.vaultId])] } } });
+        // Attach, bind and declare, like the console's connect card: later runs
+        // see neither this session's grant nor a server the agent never listed.
+        await attachGrantToAgent(d.services.agents, tenantId, agent.id, { vaultId: flow.vaultId, mcpServerUrl: event.mcp_server_url, service });
       } else {
-        const response = await dispatch(d.graftRoutes, tenantId, new URL(`/${encodeURIComponent(sid)}/composio/graft`, d.baseUrl), { toolkit: service, vault_id: flow.vaultId });
+        const response = await dispatch(d.graftRoutes, tenantId, new URL(`/${encodeURIComponent(sid)}/composio/graft`, d.baseUrl), { toolkit: service, vault_id: flow.vaultId, connected_account_id: flow.accountId });
         if (!response.ok) return new Response(await response.text(), { status: response.status, headers: { "Content-Type": "application/json", "Cache-Control": "no-store" } });
       }
       const grant = await d.router.appendEvent(sid, { type: "system.access_granted", request_id: requestId, service, vault_id: flow.vaultId, ...(event.mcp_server_url ? { mcp_server_url: event.mcp_server_url } : {}) });

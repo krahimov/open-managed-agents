@@ -133,7 +133,9 @@ interface D1Batch {
   batch(stmts: unknown[]): Promise<unknown>;
 }
 interface PgTransaction {
-  transaction<R>(cb: (tx: unknown) => Promise<R>): Promise<R>;
+  transaction<R>(
+    cb: (tx: { execute(query: unknown): Promise<unknown> }) => Promise<R>,
+  ): Promise<R>;
 }
 
 /**
@@ -180,14 +182,13 @@ export async function atomicWrite<TSchema extends Record<string, unknown> = Reco
     return;
   }
 
-  // PG / postgres-js path — wrap in a transaction, run each query
-  // sequentially. Each query is a Drizzle chain-builder; awaiting it
-  // executes against the current transaction context.
+  // PG / postgres-js path. The builders were made from the outer client, so
+  // awaiting one would run it on another pool connection: outside this
+  // transaction, and a deadlock once every connection is held by one. Hand
+  // the built SQL to the transaction instead.
   if (typeof txDb.transaction === "function") {
-    await txDb.transaction(async () => {
-      for (const q of queries) {
-        await runOnce(q as PromiseLike<unknown> | SqliteRunChain);
-      }
+    await txDb.transaction(async (tx) => {
+      for (const q of queries) await tx.execute(q);
     });
     return;
   }

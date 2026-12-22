@@ -112,12 +112,14 @@ export interface SlackPublicationRepo extends PublicationRepo {
    * After OAuth completes: bind the Slack-side app_id, the just-created
    * installation_id, and flip status='live'. Called once per publication.
    * Idempotent — re-running with the same arguments is a no-op.
+   * Returns false, and writes nothing, when the publication has been
+   * unpublished in the meantime.
    */
   bindInstallation(input: {
     publicationId: string;
     installationId: string;
     slackAppId: string;
-  }): Promise<void>;
+  }): Promise<boolean>;
 
   /**
    * Look up a publication by Slack's app_id (A07…). Used by the webhook

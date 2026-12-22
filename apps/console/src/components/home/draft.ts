@@ -28,6 +28,10 @@ import type { ResourceRow } from "./session-options";
  * A secret typed into Options (a repository token, a variable's value) is
  * never written to either: after a reload its row is there with the secret
  * blank, and the starter says so.
+ *
+ * Whose they are. Drafts belong to one account in one workspace. The store
+ * holds one such pair at a time (`open`), so switching workspace or signing
+ * in as someone else in the same tab never brings back the other's words.
  */
 
 export interface DraftOptions {
@@ -134,6 +138,21 @@ export function withoutSecrets(rows: ResourceRow[]): { rows: ResourceRow[]; drop
   return { rows: out, dropped };
 }
 
+/**
+ * May this retry key be written to storage? The key is the whole request
+ * that created the session, so with a mounted token or variable it holds the
+ * secret `withoutSecrets` just blanked. Such a start is only remembered in
+ * memory: after a reload the secret is gone and a retry is a new session.
+ */
+function keyIsSafe(key: string): boolean {
+  try {
+    const { resources } = JSON.parse(key) as { resources?: Array<Record<string, unknown>> };
+    return !(resources ?? []).some((r) => "authorization_token" in r || "value" in r);
+  } catch {
+    return false;
+  }
+}
+
 interface StoredDraft {
   text: string;
   filledBy: string | null;
@@ -158,7 +177,7 @@ export function serialiseDrafts(drafts: Iterable<Draft>, recipient: string | nul
       filledBy: d.filledBy,
       files: [...d.files.map((f) => f.name), ...d.lostFiles],
       options: { ...d.options, resources: rows },
-      made: d.made ? { key: d.made.key, id: d.made.id } : null,
+      made: d.made && keyIsSafe(d.made.key) ? { key: d.made.key, id: d.made.id } : null,
       // Secrets dropped by an earlier reload and still missing stay counted.
       secretsDropped: dropped + d.secretsDropped,
       touchedAt: d.touchedAt,
@@ -224,7 +243,7 @@ export function restoreDrafts(raw: string | null): {
         resources: readResources(o.resources),
       },
       made:
-        s.made && typeof s.made.key === "string" && typeof s.made.id === "string"
+        s.made && typeof s.made.key === "string" && typeof s.made.id === "string" && keyIsSafe(s.made.key)
           ? { key: s.made.key, id: s.made.id, uploads: new Map() }
           : null,
       problem: null,
@@ -238,6 +257,8 @@ export function restoreDrafts(raw: string | null): {
 
 // ── the store ───────────────────────────────────────────────────────────
 
+/** One entry per scope: `${STATE_KEY}:${account}/${workspace}`. Without a
+ *  scope it is what earlier builds wrote, for the whole tab. */
 const STATE_KEY = "muse:new-session:drafts";
 /** Round 1 kept the words only, under this key. Read once, then removed. */
 const LEGACY_TEXT_KEY = "muse:new-session:draft";
@@ -253,6 +274,8 @@ interface Entry {
   draft: Draft;
   /** Its images are still being read back after a reload. */
   pendingFiles: string[] | null;
+  /** Where those images are, when not under this draft's own key. */
+  imagesAt?: string;
   /** The `files` array last written to IndexedDB (by identity). */
   writtenFiles: File[] | null;
 }
@@ -289,6 +312,10 @@ export function createDraftStore(storage: DraftStorage, now: () => number = Date
   const listeners = new Set<Listener>();
   let recipient: string | null = null;
   let loaded = false;
+  /** `${account}/${workspace}`, or "" before anyone is known. */
+  let scope = "";
+  const stateKey = () => (scope ? `${STATE_KEY}:${scope}` : STATE_KEY);
+  const imageKey = (agentId: string) => (scope ? `${scope}|${agentId}` : agentId);
 
   const emit = (agentId: string, source: unknown) => {
     for (const l of listeners) l(agentId, source);
@@ -297,11 +324,11 @@ export function createDraftStore(storage: DraftStorage, now: () => number = Date
   const persist = () => {
     if (!storage.session) return;
     try {
-      if (entries.size === 0 && !recipient) storage.session.removeItem(STATE_KEY);
+      if (entries.size === 0 && !recipient) storage.session.removeItem(stateKey());
       else {
         // A draft whose images are still being read back keeps their names.
         const drafts = [...entries.values()].map((e) => (e.pendingFiles ? { ...e.draft, lostFiles: e.pendingFiles } : e.draft));
-        storage.session.setItem(STATE_KEY, serialiseDrafts(drafts, recipient));
+        storage.session.setItem(stateKey(), serialiseDrafts(drafts, recipient));
       }
     } catch {
       // Storage is full or unavailable: the draft still lives for the life of the page.
@@ -314,8 +341,15 @@ export function createDraftStore(storage: DraftStorage, now: () => number = Date
     if (!storage.session) return;
     let raw: string | null = null;
     let legacy: string | null = null;
+    /** Drafts an earlier build kept for the whole tab, taken in once. */
+    let unscoped = false;
     try {
-      raw = storage.session.getItem(STATE_KEY);
+      raw = storage.session.getItem(stateKey());
+      if (scope && raw === null) {
+        raw = storage.session.getItem(STATE_KEY);
+        unscoped = raw !== null;
+      }
+      if (scope) storage.session.removeItem(STATE_KEY);
       legacy = storage.session.getItem(LEGACY_TEXT_KEY);
       if (legacy !== null) storage.session.removeItem(LEGACY_TEXT_KEY);
     } catch {
@@ -324,11 +358,19 @@ export function createDraftStore(storage: DraftStorage, now: () => number = Date
     const restored = restoreDrafts(raw);
     recipient = restored.recipient;
     for (const { pendingFiles, ...draft } of restored.drafts) {
-      entries.set(draft.agentId, { draft, pendingFiles: pendingFiles.length ? pendingFiles : null, writtenFiles: null });
+      entries.set(draft.agentId, {
+        draft,
+        pendingFiles: pendingFiles.length ? pendingFiles : null,
+        imagesAt: unscoped ? draft.agentId : undefined,
+        writtenFiles: null,
+      });
     }
     if (legacy && entries.size === 0) {
       entries.set("", { draft: { ...blankDraft(""), text: legacy, touchedAt: now() }, pendingFiles: null, writtenFiles: null });
     }
+    // Written back at once: a retry key an earlier build stored with a
+    // secret in it was refused above, and must not stay in storage either.
+    if (raw !== null) persist();
     // Read the images back. Until they arrive the draft shows none; a
     // starter that has it open is told when they do.
     for (const [agentId, entry] of entries) {
@@ -342,13 +384,21 @@ export function createDraftStore(storage: DraftStorage, now: () => number = Date
         if (files && files.length > 0) {
           cur.draft = { ...cur.draft, files };
           cur.writtenFiles = files;
+          const at = cur.imagesAt;
+          if (at !== undefined && at !== imageKey(agentId)) {
+            // Read from where the draft used to be kept: move them along.
+            cur.writtenFiles = null;
+            writeImages(cur);
+            storage.images?.remove(at).catch(() => undefined);
+          }
+          cur.imagesAt = undefined;
         } else {
           cur.draft = { ...cur.draft, lostFiles: names };
         }
         emit(agentId, storage);
       };
       if (!storage.images) settle(null);
-      else storage.images.get(agentId).then(settle, () => settle(null));
+      else storage.images.get(entry.imagesAt ?? imageKey(agentId)).then(settle, () => settle(null));
     }
   };
 
@@ -356,19 +406,53 @@ export function createDraftStore(storage: DraftStorage, now: () => number = Date
     if (!storage.images || entry.pendingFiles || entry.writtenFiles === entry.draft.files) return;
     const files = entry.draft.files;
     entry.writtenFiles = files;
-    const done = files.length > 0 ? storage.images.put(entry.draft.agentId, files) : storage.images.remove(entry.draft.agentId);
+    const done = files.length > 0 ? storage.images.put(imageKey(entry.draft.agentId), files) : storage.images.remove(imageKey(entry.draft.agentId));
     done.catch(() => undefined);
   };
 
   const remove = (agentId: string, source?: unknown) => {
     load();
     if (!entries.delete(agentId)) return;
-    storage.images?.remove(agentId).catch(() => undefined);
+    storage.images?.remove(imageKey(agentId)).catch(() => undefined);
     persist();
     emit(agentId, source);
   };
 
   return {
+    /**
+     * Whose drafts these are: one account in one workspace. Going to another
+     * pair puts what is here away and shows only the other's. The exception
+     * is a tab whose workspace was not settled yet (""): what was written
+     * meanwhile was written in the workspace it settles on, and comes along.
+     */
+    open(account: string, workspace: string): void {
+      const next = `${account}/${workspace}`;
+      if (next === scope) return;
+      const settling = workspace !== "" && scope === `${account}/`;
+      const carried = settling ? [...entries.entries()].map(([id, e]) => [id, { ...e, imagesAt: e.imagesAt ?? imageKey(id), writtenFiles: null }] as const) : [];
+      const carriedRecipient = settling ? recipient : null;
+      if (settling) {
+        try {
+          storage.session?.removeItem(stateKey());
+        } catch {
+          // Storage is unavailable: there is nothing to put away.
+        }
+      }
+      scope = next;
+      entries.clear();
+      recipient = null;
+      loaded = false;
+      if (!settling) return;
+      load();
+      recipient = carriedRecipient ?? recipient;
+      for (const [id, entry] of carried) {
+        const kept = entries.get(id);
+        if (kept && kept.draft.touchedAt > entry.draft.touchedAt) continue;
+        entries.set(id, entry);
+        writeImages(entry);
+      }
+      if (carried.length > 0 || carriedRecipient) persist();
+    },
     /** The draft kept for this agent, if any. */
     get(agentId: string): Draft | null {
       load();
@@ -402,7 +486,7 @@ export function createDraftStore(storage: DraftStorage, now: () => number = Date
       next.touchedAt = now();
       // Images still being read back stay pending until the person changes them.
       const stillPending = prev?.pendingFiles && next.files === prev.draft.files ? prev.pendingFiles : null;
-      const entry: Entry = { draft: next, pendingFiles: stillPending, writtenFiles: prev?.writtenFiles ?? null };
+      const entry: Entry = { draft: next, pendingFiles: stillPending, imagesAt: stillPending ? prev?.imagesAt : undefined, writtenFiles: prev?.writtenFiles ?? null };
       entries.set(draft.agentId, entry);
       writeImages(entry);
       persist();

@@ -51,8 +51,7 @@ import { useRecentSessions } from "@/lib/directory";
 import { formatCompact, formatCost, plural } from "@/lib/format";
 import { describeModel } from "@/lib/models";
 import { useServerFeatures } from "@/lib/server-features";
-import { usageWindow } from "@/lib/usage-window";
-import { useApiQuery } from "@/lib/useApiQuery";
+import { useUsageReport } from "@/lib/useUsageReport";
 import { cn } from "@/lib/utils";
 
 import {
@@ -68,7 +67,6 @@ import {
   sum,
   type DayCells,
   type Metric,
-  type UsageReport,
 } from "./usage/parts";
 
 type RangeKey = "1" | "7" | "30" | "90";
@@ -82,8 +80,6 @@ const RANGES: ReadonlyArray<{ value: RangeKey; label: string; words: string; par
 ];
 const DEFAULT_RANGE: RangeKey = "30";
 const DEFAULT_METRIC: Metric = "cost";
-
-const DAY = 86_400_000;
 
 /** Harnesses that normally run on a subscription instead of per-token API billing. */
 const SUBSCRIPTION_HARNESSES = new Set(["claude-agent-sdk", "codex-sdk"]);
@@ -114,31 +110,24 @@ export function UsagePage() {
   const setRange = (value: RangeKey) => setView("range", value === DEFAULT_RANGE ? null : (RANGES.find((r) => r.value === value)?.param ?? null));
   const setMetric = (value: Metric) => setView("metric", value === DEFAULT_METRIC ? null : value);
 
-  // The window comes from the helper Home uses too, so "last 30 days" is one
-  // request and one number on both pages, and the period before is the same length.
-  const { since, until, params, previousParams: prevParams } = useMemo(() => usageWindow(Number(range)), [range]);
-
   const features = useServerFeatures();
   const tracked = features.data?.features.has("usage") ?? false;
-  const notTracked = !features.isLoading && !tracked;
-  const { data, isLoading, isFetching, isPlaceholderData, error, refetch } = useApiQuery<UsageReport>(tracked ? "/v1/usage" : null, params, {
-    refetchInterval: 60_000,
-  });
-  // The same report for the period before, to say whether things went up or down.
-  const previous = useApiQuery<UsageReport>(tracked ? "/v1/usage" : null, prevParams, { staleTime: 5 * 60_000 });
+  // Said only when the server answered and left usage out: a failed read is no evidence of it.
+  const notTracked = !!features.data && !tracked;
+  // The same read Home makes, so "last 30 days" is one request and one number
+  // on both pages. With it comes the period before, to say whether things
+  // went up or down.
+  const {
+    current: { data, isLoading, isFetching, isPlaceholderData, error, refetch },
+    previous,
+    dayKeys: days,
+  } = useUsageReport(Number(range), { enabled: tracked, refetchInterval: 60_000 });
   const prev = previous.isPlaceholderData ? undefined : previous.data?.totals;
 
   const words = RANGES.find((r) => r.value === range)?.words ?? `${range} days`;
   const fmt = metric === "cost" ? formatCost : formatCompact;
 
   // The report counts by UTC day; so does every label on this page.
-  const days = useMemo(() => {
-    const out: string[] = [];
-    for (let d = Math.floor(since / DAY); d <= Math.floor((until - 1) / DAY); d++) {
-      out.push(new Date(d * DAY).toISOString().slice(0, 10));
-    }
-    return out;
-  }, [since, until]);
   const today = days[days.length - 1];
 
   const byDay = useMemo(() => {
@@ -192,6 +181,12 @@ export function UsagePage() {
   const uncachedPrice = totals ? totals.cost_usd + totals.cache_savings_usd : 0;
   const savedShare = totals && uncachedPrice > 0 ? totals.cache_savings_usd / uncachedPrice : 0;
 
+  const refresh = () => {
+    // Until the server has said that it keeps usage, that is the question to ask again.
+    if (!tracked) return void features.refetch();
+    void refetch();
+    void previous.refetch();
+  };
   const header = (
     <PageHeader
       width="wide"
@@ -210,7 +205,7 @@ export function UsagePage() {
           />
           <SegmentedControl label="Range" value={range} onChange={setRange} options={RANGES} />
           <Tip label="Refresh">
-            <Button variant="ghost" size="icon" aria-label="Refresh usage" onClick={() => refetch()} disabled={isFetching}>
+            <Button variant="ghost" size="icon" aria-label="Refresh usage" onClick={refresh} disabled={isFetching}>
               <RefreshCwIcon className={cn(isFetching && "animate-spin")} />
             </Button>
           </Tip>
@@ -228,6 +223,14 @@ export function UsagePage() {
           title="Usage is not recorded on this server"
           body="This server does not keep a record of model calls, so there is no spend or token count to show. Each session still shows its own activity."
         />
+      </Page>
+    );
+  }
+
+  if (features.error && !features.data) {
+    return (
+      <Page header={header} width="wide">
+        <ErrorState title="Usage could not be loaded" error={features.error} retry={features.refetch} />
       </Page>
     );
   }

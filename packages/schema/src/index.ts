@@ -162,17 +162,17 @@ export async function applyBetterAuthSchema(opts: {
 
 /**
  * Tenant + membership tables. Always installed regardless of better-auth.
- * Self-host runs these directly against the main SqlClient; CF declares
- * `tenant` + `membership` in apps/main/migrations/0001_schema.sql with the
- * legacy `createdAt`/`updatedAt` casing better-auth dropped on us.
+ * Same columns as the Drizzle and CF migrations: `tenant` has the
+ * `createdAt`/`updatedAt` casing better-auth dropped on us, which
+ * ensureTenant writes to; `membership` does not.
  */
 export async function applyTenantSchema(sql: SqlClient): Promise<void> {
   await sql.exec(`
     CREATE TABLE IF NOT EXISTS "tenant" (
       "id"         TEXT PRIMARY KEY NOT NULL,
       "name"       TEXT NOT NULL,
-      "created_at" BIGINT NOT NULL,
-      "updated_at" BIGINT NOT NULL
+      "createdAt"  BIGINT NOT NULL,
+      "updatedAt"  BIGINT NOT NULL
     );
     CREATE TABLE IF NOT EXISTS "membership" (
       "user_id"    TEXT NOT NULL,

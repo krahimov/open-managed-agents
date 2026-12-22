@@ -93,6 +93,8 @@ export class SessionService {
    * before the batch fires.
    */
   async create(opts: {
+    /** Chosen by the caller when a retry must not create a second session. */
+    sessionId?: string;
     tenantId: string;
     agentId: string;
     environmentId: string;
@@ -113,7 +115,7 @@ export class SessionService {
       throw new SessionMemoryStoreMaxExceededError(MAX_MEMORY_STORE_RESOURCES_PER_SESSION);
     }
 
-    const sessionId = this.ids.sessionId();
+    const sessionId = opts.sessionId ?? this.ids.sessionId();
     const createdAt = this.clock.nowMs();
 
     const resourceInputs: NewSessionResourceInput[] = resources.map((r) => {

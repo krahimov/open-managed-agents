@@ -26,4 +26,21 @@ describe("probeModelCard", () => {
     reply(400, "The model `gpt-nope` does not exist");
     expect(await probeModelCard(card)).toMatchObject({ ok: false });
   });
+
+  it("checks the same URL a turn will call", async () => {
+    const urls: string[] = [];
+    vi.stubGlobal("fetch", vi.fn(async (url: string) => { urls.push(url); return new Response("{}"); }));
+    for (const [provider, baseUrl] of [
+      ["oai-compatible", "https://gw.example/v1"], ["oai-compatible", "https://gw.example/v1/"],
+      ["oai-compatible", "https://gw.example/openai"], ["oai", null],
+      ["ant-compatible", "https://gw.example/v1"], ["ant-compatible", "https://gw.example/"], ["ant", null],
+    ] as const) {
+      await probeModelCard({ ...card, provider, baseUrl });
+    }
+    expect(urls).toEqual([
+      "https://gw.example/v1/chat/completions", "https://gw.example/v1/chat/completions",
+      "https://gw.example/openai/chat/completions", "https://api.openai.com/v1/chat/completions",
+      "https://gw.example/v1/messages", "https://gw.example/v1/messages", "https://api.anthropic.com/v1/messages",
+    ]);
+  });
 });

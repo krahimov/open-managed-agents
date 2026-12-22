@@ -21,6 +21,7 @@
 import { Hono } from "hono";
 import type {
   InstallBridge,
+  InstallFormDetails,
   WebhookOutcome,
   WebhookRequest,
   JwtSigner,
@@ -242,17 +243,47 @@ export function buildIntegrationsGatewayRoutes(deps: IntegrationsGatewayDeps) {
     }
   });
 
+  // GET /github/manifest/start/:formToken posts the App manifest to GitHub,
+  // which comes back to /github/manifest/callback above.
+  if (deps.installBridge.prepareGithubManifest) {
+    app.get("/github/manifest/start/:formToken", async (c) => {
+      try {
+        const prepared = await deps.installBridge.prepareGithubManifest!(c.req.param("formToken"));
+        return c.html(
+          githubManifestPage({
+            manifestJson: JSON.stringify(prepared.manifest),
+            state: prepared.state,
+            personaName: prepared.suggestedAppName,
+          }),
+        );
+      } catch (err) {
+        return c.html(errorPage(err instanceof Error ? err.message : String(err)), 400);
+      }
+    });
+  }
+
   // GET /github-setup/:token
   app.get("/github-setup/:token", async (c) => {
     const token = c.req.param("token");
-    let form: { persona: { name: string }; userId: string; agentId: string; appOmaId: string };
     try {
-      form = await deps.jwt.verify<typeof form>(token);
+      return c.html(githubLandingPage({ token, ...(await setupPageDetails(deps, "github", token)) }));
     } catch (err) {
       return c.html(errorPage(err instanceof Error ? err.message : String(err)), 400);
     }
-    return c.html(githubLandingPage({ token, personaName: form.persona.name }));
   });
+
+  // Where both setup pages submit. The admin filling one in has no account
+  // here, so the form token in the body is the auth.
+  if (deps.installBridge.startInstallation) {
+    for (const provider of ["github", "slack"] as const) {
+      app.post(`/${provider}/publications/credentials`, async (c) => {
+        const body = (await c.req.json().catch(() => null)) as Record<string, unknown> | null;
+        if (!body || typeof body !== "object") return c.json({ error: "invalid json" }, 400);
+        const result = await deps.installBridge.startInstallation!({ provider, mode: "credentials", body });
+        return c.json(result.body, result.status as 200);
+      });
+    }
+  }
 
   // POST /github/internal/refresh-by-vault — App-JWT install token mint.
   // Gated by INTEGRATIONS_INTERNAL_SECRET so it stays internal-only even
@@ -405,13 +436,11 @@ export function buildIntegrationsGatewayRoutes(deps: IntegrationsGatewayDeps) {
   // GET /slack-setup/:token
   app.get("/slack-setup/:token", async (c) => {
     const token = c.req.param("token");
-    let form: { persona: { name: string }; userId: string; agentId: string };
     try {
-      form = await deps.jwt.verify<typeof form>(token);
+      return c.html(slackLandingPage({ token, ...(await setupPageDetails(deps, "slack", token)) }));
     } catch (err) {
       return c.html(errorPage(err instanceof Error ? err.message : String(err)), 400);
     }
-    return c.html(slackLandingPage({ token, personaName: form.persona.name }));
   });
 
   // ─── Webhooks ────────────────────────────────────────────────────────
@@ -428,6 +457,26 @@ export function buildIntegrationsGatewayRoutes(deps: IntegrationsGatewayDeps) {
   });
 
   return app;
+}
+
+interface SetupPageDetails {
+  personaName: string;
+  urls: Omit<InstallFormDetails, "personaName"> | null;
+}
+
+/** Handoff tokens carry ids only, so the name and URLs come from the
+ *  publication. Hosts without the bridge method get the bare form. */
+async function setupPageDetails(
+  deps: IntegrationsGatewayDeps,
+  provider: "github" | "slack",
+  formToken: string,
+): Promise<SetupPageDetails> {
+  if (deps.installBridge.describeInstallForm) {
+    const { personaName, ...urls } = await deps.installBridge.describeInstallForm({ provider, formToken });
+    return { personaName, urls };
+  }
+  const form = await deps.jwt.verify<{ persona?: { name?: string } }>(formToken);
+  return { personaName: form.persona?.name ?? "your agent", urls: null };
 }
 
 // ─── Webhook receivers (same shape as apps/integrations/src/routes/*) ──
@@ -800,9 +849,62 @@ function linearLandingPage(_opts: { token: string; personaName: string }): strin
   );
 }
 
-function githubLandingPage(opts: { token: string; personaName: string }): string {
+function githubManifestPage(opts: {
+  manifestJson: string;
+  state: string;
+  personaName: string;
+}): string {
+  const manifestB64 = btoa(unescape(encodeURIComponent(opts.manifestJson)));
+  const escapedName = escapeHtml(opts.personaName);
+  return `<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Create GitHub App: ${escapedName}</title>
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <style>
+    body { font: 15px/1.5 system-ui, sans-serif; max-width: 560px; margin: 60px auto; padding: 0 20px; color: #111; text-align: center; }
+    h1 { margin: 0 0 8px; font-size: 22px; }
+    p { color: #444; }
+    button { margin-top: 20px; padding: 10px 22px; background: #2da44e; color: #fff; border: 0; border-radius: 6px; font: inherit; font-weight: 500; cursor: pointer; }
+    .small { font-size: 13px; color: #666; margin-top: 12px; }
+  </style>
+</head>
+<body>
+  <h1>Creating "${escapedName}" on GitHub…</h1>
+  <p>Redirecting to GitHub to register your App. You'll be asked to confirm by clicking
+     <strong>Create GitHub App for ${escapedName}</strong>.</p>
+  <form id="f" action="https://github.com/settings/apps/new" method="post" target="_top">
+    <input type="hidden" name="manifest" id="manifest">
+    <input type="hidden" name="state" value="${escapeHtml(opts.state)}">
+    <button type="submit">Continue to GitHub →</button>
+  </form>
+  <p class="small">If you want to install the App on an organization instead of your personal account,
+     replace <code>https://github.com/settings/apps/new</code> with
+     <code>https://github.com/organizations/&lt;org&gt;/settings/apps/new</code> in your URL bar
+     before clicking Continue.</p>
+  <script>
+    // Manifest JSON contains characters that need URL/form-encoding; we
+    // base64'd it server-side so the inline payload is HTML-safe, then
+    // decode + drop into the hidden field at submit time.
+    document.getElementById("manifest").value = decodeURIComponent(escape(atob(${JSON.stringify(manifestB64)})));
+    // Auto-submit after a tick so the user sees the redirect happening.
+    setTimeout(() => document.getElementById("f").submit(), 250);
+  </script>
+</body>
+</html>`;
+}
+
+function githubLandingPage(opts: { token: string } & SetupPageDetails): string {
   const escapedToken = escapeHtml(opts.token);
   const escapedName = escapeHtml(opts.personaName);
+  const oneClick = opts.urls
+    ? `<p><a href="/github/manifest/start/${encodeURIComponent(opts.token)}">Create the App on GitHub in one click</a>, or set it up by hand:</p>`
+    : "";
+  const urlSteps = opts.urls
+    ? `<li>Set the <strong>Setup URL</strong> to <code>${escapeHtml(opts.urls.callbackUrl)}</code>
+      and the <strong>Webhook URL</strong> to <code>${escapeHtml(opts.urls.webhookUrl)}</code>.</li>`
+    : "";
   return `<!DOCTYPE html>
 <html lang="en">
 <head>
@@ -829,8 +931,10 @@ function githubLandingPage(opts: { token: string; personaName: string }): string
   <h1>Install "${escapedName}" GitHub App on your org</h1>
   <p>Someone on your team is publishing OpenMA's <strong>${escapedName}</strong> agent
   to GitHub. GitHub App registration on an org requires an admin — that's where you come in.</p>
+  ${oneClick}
   <ol>
     <li>Open GitHub → Settings → Developer settings → New GitHub App.</li>
+    ${urlSteps}
     <li>After saving, on the App's page download a <strong>private key</strong> (.pem). Note the <strong>App ID</strong> at the top.</li>
     <li>Paste the App ID, the contents of the .pem file, and the webhook secret you chose:</li>
   </ol>
@@ -912,9 +1016,16 @@ function githubAutoRedirectPage(opts: { installUrl: string; returnUrl: string })
 </body></html>`;
 }
 
-function slackLandingPage(opts: { token: string; personaName: string }): string {
+function slackLandingPage(opts: { token: string } & SetupPageDetails): string {
   const escapedToken = escapeHtml(opts.token);
   const escapedName = escapeHtml(opts.personaName);
+  const oneClick = opts.urls?.manifestLaunchUrl
+    ? `<p><a href="${escapeHtml(opts.urls.manifestLaunchUrl)}" target="_blank" rel="noopener">Create the Slack app with everything filled in</a>, or set it up by hand:</p>`
+    : "";
+  const urlSteps = opts.urls
+    ? `<p>In <strong>OAuth &amp; Permissions</strong>, add the Redirect URL <code>${escapeHtml(opts.urls.callbackUrl)}</code>.
+  In <strong>Event Subscriptions</strong>, set the Request URL to <code>${escapeHtml(opts.urls.webhookUrl)}</code>.</p>`
+    : "";
   return `<!DOCTYPE html>
 <html lang="en">
 <head>
@@ -924,8 +1035,10 @@ function slackLandingPage(opts: { token: string; personaName: string }): string 
 </head>
 <body style="font:15px/1.5 system-ui;max-width:560px;margin:40px auto;padding:0 20px;color:#111">
   <h1>Set up "${escapedName}" in your Slack workspace</h1>
+  ${oneClick}
   <p>Open <a href="https://api.slack.com/apps" target="_blank">api.slack.com/apps → Create New App</a>
   and follow the wizard. Then paste the credentials below.</p>
+  ${urlSteps}
   <form id="f" style="margin-top:16px">
     <label>Client ID<input id="cid" required autocomplete="off"></label><br>
     <label>Client Secret<input id="csec" type="password" required autocomplete="off"></label><br>

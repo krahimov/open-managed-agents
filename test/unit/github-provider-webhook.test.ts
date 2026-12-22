@@ -353,6 +353,36 @@ describe("GitHubProvider — webhook dispatch", () => {
     expect(c.sessions.resumed[0].sessionId).toBe(sessionId);
   });
 
+  it("opens a new session when the issue's first one was archived or deleted", async () => {
+    const { appOmaId } = await bootstrapPublication(c, provider, "wh_secret");
+    const comment = async (deliveryId: string) => {
+      queueInstallationTokenRefresh(c, `ghs_${deliveryId}`);
+      const rawBody = JSON.stringify({
+        action: "created",
+        installation: { id: 9988776 },
+        repository: { id: 1, name: "api", full_name: "acme/api" },
+        sender: { id: 99, login: "alice" },
+        issue: { id: 100, number: 142, title: "Auth bug", state: "open", labels: [{ name: "coder" }] },
+        comment: { id: 200, body: "any progress?" },
+      });
+      return provider.handleWebhook({
+        providerId: "github", installationId: appOmaId, deliveryId,
+        headers: { "x-github-event": "issue_comment", "x-hub-signature-256": fakeSig("wh_secret", rawBody) },
+        rawBody,
+      });
+    };
+    const first = await comment("del_a");
+    c.sessions.gone.add(first.sessionId!);
+    const second = await comment("del_b");
+    const third = await comment("del_c");
+
+    expect(second.handled).toBe(true);
+    expect(second.sessionId).not.toBe(first.sessionId);
+    expect(third.sessionId).toBe(second.sessionId);
+    expect(c.sessions.created).toHaveLength(2);
+    expect(c.sessions.resumed).toHaveLength(1);
+  });
+
   it("duplicate delivery id is dropped (idempotency)", async () => {
     const { appOmaId } = await bootstrapPublication(c, provider, "wh_secret");
     queueInstallationTokenRefresh(c);

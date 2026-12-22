@@ -31,6 +31,7 @@ import {
 import {
   AgentNotFoundError,
   AgentVersionMismatchError,
+  AgentVersionSnapshotConflictError,
   AmbientRuleNotFoundError,
 } from "@open-managed-agents/agents-store";
 import type { RouteServicesArg } from "../types";
@@ -237,6 +238,34 @@ function invalidMcpToolLoading(value: unknown): string | null {
   return `mcp_tool_loading must be one of ${MCP_TOOL_LOADING_MODES.join("|")}`;
 }
 
+function isHttpUrl(value: unknown): boolean {
+  if (typeof value !== "string" || !/^https?:\/\//i.test(value)) return false;
+  try {
+    new URL(value);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/** Validate `mcp_servers`: each needs a name, and one that is reached over the
+ *  network (anything but stdio, which is spawned) an absolute http(s) URL.
+ *  A server `existing` already holds passes as it is: clients send the whole
+ *  list back, and an old odd value must not block an unrelated edit. */
+function invalidMcpServers(value: unknown, existing: AgentConfig["mcp_servers"] = []): string | null {
+  if (!Array.isArray(value)) return null;
+  for (const [i, entry] of value.entries()) {
+    const s = (entry ?? {}) as { name?: unknown; type?: unknown; url?: unknown; stdio?: unknown };
+    if (existing?.some((e) => e.name === s.name && e.type === s.type && e.url === s.url)) continue;
+    if (typeof s.name !== "string" || !s.name.trim()) return `mcp_servers[${i}].name is required`;
+    if (s.type === "stdio" || s.stdio) continue;
+    if (!isHttpUrl(s.url)) {
+      return `mcp_servers[${i}].url must be an absolute http(s) URL`;
+    }
+  }
+  return null;
+}
+
 export interface AgentRoutesDeps extends AmbientWebhookDeps {
   services: RouteServicesArg;
   /** Only the primary model may use the harness subscription. Auxiliary
@@ -330,6 +359,9 @@ export function buildAgentRoutes(deps: AgentRoutesDeps) {
     if (mtlError) return c.json({ error: mtlError }, 400);
     const vmsError = invalidVaultMcpServers(raw._oma?.vault_mcp_servers);
     if (vmsError) return c.json({ error: vmsError }, 400);
+
+    const mcpError = invalidMcpServers(raw.mcp_servers);
+    if (mcpError) return c.json({ error: mcpError }, 400);
 
     const body = {
       ...raw,
@@ -767,6 +799,9 @@ export function buildAgentRoutes(deps: AgentRoutesDeps) {
     const vmsError = invalidVaultMcpServers(raw._oma?.vault_mcp_servers);
     if (vmsError) return c.json({ error: vmsError }, 400);
 
+    const mcpError = invalidMcpServers(raw.mcp_servers, existing.mcp_servers);
+    if (mcpError) return c.json({ error: mcpError }, 400);
+
     const body = {
       ...raw,
       callable_agents: callableAgents,
@@ -840,7 +875,7 @@ export function buildAgentRoutes(deps: AgentRoutesDeps) {
       });
       return c.json(toApiAgent(row));
     } catch (err) {
-      if (err instanceof AgentVersionMismatchError) {
+      if (err instanceof AgentVersionMismatchError || err instanceof AgentVersionSnapshotConflictError) {
         return c.json(
           { error: "Version mismatch. Agent has been updated since you last read it." },
           409,

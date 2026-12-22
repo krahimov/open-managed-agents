@@ -15,8 +15,7 @@ import type {
   LinearIssueSessionStatus,
 } from "@open-managed-agents/linear";
 
-/** Pending claims older than this are eligible for reassignIfInactive
- *  takeover. Live claims fulfill in <1s typically (just one sessions.create
+/** Pending claims older than this are eligible for takeover. Live claims fulfill in <1s typically (just one sessions.create
  *  RPC), so 60s is conservatively long enough to never preempt a healthy
  *  winner while still bounding the recovery window for crash-during-create. */
 const PENDING_STALE_AFTER_MS = 60_000;
@@ -165,7 +164,8 @@ export class SqlLinearIssueSessionRepo implements LinearIssueSessionRepo {
     return result !== null;
   }
 
-  /** Two-phase webhook claim — phase 1. INSERT OR IGNORE at status='pending'. */
+  /** Two-phase webhook claim — phase 1. INSERT at status='pending', taking over
+   *  a row whose owner failed or died; one statement, so only one caller wins. */
   async claimPending(args: {
     tenantId: string;
     publicationId: string;
@@ -185,7 +185,17 @@ export class SqlLinearIssueSessionRepo implements LinearIssueSessionRepo {
           status: "pending",
           created_at: args.nowMs,
         })
-        .onConflictDoNothing()
+        .onConflictDoUpdate({
+          target: [linear_issue_sessions.publication_id, linear_issue_sessions.issue_id],
+          set: { session_id: "", status: "pending", created_at: args.nowMs },
+          setWhere: or(
+            notInArray(linear_issue_sessions.status, ["active", "pending"]),
+            and(
+              eq(linear_issue_sessions.status, "pending"),
+              lt(linear_issue_sessions.created_at, args.nowMs - PENDING_STALE_AFTER_MS),
+            ),
+          ),
+        })
         .returning({ publication_id: linear_issue_sessions.publication_id }),
     );
     return inserted !== null;
@@ -225,6 +235,20 @@ export class SqlLinearIssueSessionRepo implements LinearIssueSessionRepo {
             eq(linear_issue_sessions.publication_id, publicationId),
             eq(linear_issue_sessions.issue_id, issueId),
             eq(linear_issue_sessions.status, "pending"),
+          ),
+        ),
+    );
+  }
+
+  async forgetSession(publicationId: string, issueId: string, sessionId: string): Promise<void> {
+    await runOnce(
+      this.db
+        .delete(linear_issue_sessions)
+        .where(
+          and(
+            eq(linear_issue_sessions.publication_id, publicationId),
+            eq(linear_issue_sessions.issue_id, issueId),
+            eq(linear_issue_sessions.session_id, sessionId),
           ),
         ),
     );

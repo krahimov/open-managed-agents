@@ -31,6 +31,7 @@
 // All runtime concerns (HTTP, storage, JWT, sessions) come from the
 // Container.
 
+import { SessionGoneError } from "@open-managed-agents/integrations-core";
 import type {
   Container,
   ContinueInstallInput,
@@ -76,6 +77,8 @@ import type { GitHubIssueSessionRepo, GitHubPublicationRepo } from "./ports";
 // App on GitHub, download the .pem, paste 4-5 fields back. The previous
 // 30-min cap was tight once the manifest tab + install grant were added.
 const OAUTH_STATE_TTL_SECONDS = 60 * 60;
+const UNPUBLISHED_DURING_INSTALL =
+  "this agent was unpublished before the install finished; publish it again to start over";
 const PROVIDER_ID: ProviderId = "github";
 
 /**
@@ -279,7 +282,7 @@ export class GitHubProvider implements IntegrationProvider {
    * GitHub's App registration form.
    */
   private async startPublication(input: StartInstallInput): Promise<InstallStep> {
-    const tenantId = await this.container.tenants.resolveByUserId(input.userId);
+    const tenantId = input.tenantId ?? (await this.container.tenants.resolveByUserId(input.userId));
     const { publication, appOmaId } = await this.container.publications.insertShell({
       tenantId,
       userId: input.userId,
@@ -524,6 +527,7 @@ export class GitHubProvider implements IntegrationProvider {
     if (pub.status === "live" && pub.installationId && pub.installationId !== "") {
       return { kind: "complete", publicationId: pub.id };
     }
+    if (pub.status === "unpublished") throw new Error(UNPUBLISHED_DURING_INSTALL);
 
     const credState = await this.container.publications.getCredentialState(publicationId);
     if (!credState || !credState.appId || !credState.appSlug || !credState.botLogin) {
@@ -558,6 +562,7 @@ export class GitHubProvider implements IntegrationProvider {
     }
     const token = parseInstallationTokenResponse(tokRes.body);
     const installDetail = await this.api.getInstallation(appJwt, installationId);
+    await this.assertNotUnpublished(pub.id);
 
     // Write the github_installations row (still needed for current
     // installations.* read paths). tenantId comes from the publication
@@ -590,6 +595,7 @@ export class GitHubProvider implements IntegrationProvider {
     //      agent runs `gh` / `git`. Token never enters sandbox process env.
     const { vaultId } = await this.container.vaults.createCredentialForUser({
       userId: state.userId,
+      tenantId: pub.tenantId,
       vaultName: `GitHub · ${installDetail.account.login} · ${pub.persona.name}`,
       displayName: `GitHub MCP token (${pub.persona.name})`,
       mcpServerUrl: this.config.mcpServerUrl,
@@ -598,6 +604,7 @@ export class GitHubProvider implements IntegrationProvider {
     });
     await this.container.vaults.addCapCliCredential({
       userId: state.userId,
+      tenantId: pub.tenantId,
       vaultId,
       vaultName: `GitHub · ${installDetail.account.login} · ${pub.persona.name}`,
       displayName: `GitHub CLI token (${pub.persona.name})`,
@@ -610,16 +617,27 @@ export class GitHubProvider implements IntegrationProvider {
     // Bind everything back onto the publication row, flipping status='live'.
     // Done last so an early failure leaves the row resumable (status stays
     // at awaiting_install with credentials still on the row).
-    await this.container.publications.bindInstallation({
+    const bound = await this.container.publications.bindInstallation({
       publicationId: pub.id,
       installationId: installation.id,
       vaultId,
     });
+    if (!bound) {
+      await this.container.installations.markRevoked(installation.id, this.container.clock.nowMs());
+      throw new Error(UNPUBLISHED_DURING_INSTALL);
+    }
 
     // Keep github_apps.publicationId in sync (transitional dual-write).
     await this.container.githubApps.setPublicationId(state.appOmaId, pub.id);
 
     return { kind: "complete", publicationId: pub.id };
+  }
+
+  /** Unpublished is final: a callback that arrives late, or while the person
+   *  is unpublishing, must not bring the bot back. */
+  private async assertNotUnpublished(publicationId: string): Promise<void> {
+    const pub = await this.container.publications.get(publicationId);
+    if (pub?.status === "unpublished") throw new Error(UNPUBLISHED_DURING_INSTALL);
   }
 
   private publicationCallbackUri(publicationId: string): string {
@@ -740,6 +758,7 @@ export class GitHubProvider implements IntegrationProvider {
     if (state.kind !== "github.manifest.state") {
       throw new Error("manifest callback: invalid state kind");
     }
+    await this.assertNotUnpublished(state.publicationId);
 
     // Exchange code for App credentials. GitHub invalidates `code` after
     // first use, so retries on failure must restart the manifest flow.
@@ -1093,12 +1112,22 @@ export class GitHubProvider implements IntegrationProvider {
         return null;
       }
       if (existing && existing.status === "active") {
-        await this.container.sessions.resume(
-          publication.userId,
-          existing.sessionId,
-          sessionEvent,
-        );
-        return existing.sessionId;
+        try {
+          await this.container.sessions.resume(
+            publication.userId,
+            existing.sessionId,
+            sessionEvent,
+          );
+          return existing.sessionId;
+        } catch (err) {
+          if (!(err instanceof SessionGoneError)) throw err;
+          // Archived or deleted: carry on as if the issue never had one.
+          await this.container.githubIssueSessions.forgetSession(
+            publication.id,
+            issueKey,
+            existing.sessionId,
+          );
+        }
       }
       // Unsubscribe path: trigger label was removed — close the session.
       if (event.kind === "issue_unsubscribed" || event.kind === "pr_unsubscribed") {
@@ -1124,6 +1153,7 @@ export class GitHubProvider implements IntegrationProvider {
       try {
         const created = await this.container.sessions.create({
           userId: publication.userId,
+          tenantId: publication.tenantId,
           agentId: publication.agentId,
           environmentId: publication.environmentId,
           vaultIds,
@@ -1158,6 +1188,7 @@ export class GitHubProvider implements IntegrationProvider {
 
     const created = await this.container.sessions.create({
       userId: publication.userId,
+      tenantId: publication.tenantId,
       agentId: publication.agentId,
       environmentId: publication.environmentId,
       vaultIds,
@@ -1227,6 +1258,7 @@ export class GitHubProvider implements IntegrationProvider {
   private async refreshInstallationToken(installation: {
     id: string;
     userId: string;
+    tenantId: string;
     workspaceId: string;
     appId: string | null;
     vaultId: string | null;
@@ -1263,11 +1295,13 @@ export class GitHubProvider implements IntegrationProvider {
 
     await this.container.vaults.rotateBearerToken({
       userId: installation.userId,
+      tenantId: installation.tenantId,
       vaultId: installation.vaultId,
       newBearerToken: fresh.token,
     });
     await this.container.vaults.rotateCapCliToken({
       userId: installation.userId,
+      tenantId: installation.tenantId,
       vaultId: installation.vaultId,
       cliId: "gh",
       newToken: fresh.token,

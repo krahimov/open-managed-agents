@@ -3,12 +3,11 @@
  *
  * Home and the Usage page both say "last 30 days". They only mean the same
  * thing if they ask the server for the same `since` and `until`, so both get
- * them here. Because the two pages then send an identical request, they also
- * share one cache entry: the numbers cannot disagree.
+ * them here, through `useUsageReport` (lib/useUsageReport.ts). They share one
+ * cache entry: the numbers cannot disagree.
  *
- *   const win = usageWindow(30);
- *   useApiQuery("/v1/usage", win.params);            // the window
- *   useApiQuery("/v1/usage", win.previousParams);    // the same length, just before
+ * A window is worked out when it is asked for, never kept: a page left open
+ * would otherwise go on showing the day, or the hour, it was opened in.
  *
  * What a window is:
  *
@@ -47,10 +46,6 @@ export function usageWindow(days: number, now: number = Date.now()): UsageWindow
   const span = days * DAY;
   const until = days >= 2 ? (Math.floor(now / DAY) + 1) * DAY : Math.ceil(now / MINUTE) * MINUTE;
   const since = until - span;
-  const dayKeys: string[] = [];
-  for (let d = Math.floor(since / DAY); d <= Math.floor((until - 1) / DAY); d++) {
-    dayKeys.push(new Date(d * DAY).toISOString().slice(0, 10));
-  }
   return {
     days,
     since,
@@ -58,8 +53,17 @@ export function usageWindow(days: number, now: number = Date.now()): UsageWindow
     previous: { since: since - span, until: since },
     params: { since: String(since), until: String(until) },
     previousParams: { since: String(since - span), until: String(since) },
-    dayKeys,
+    dayKeys: dayKeysBetween(since, until),
   };
+}
+
+/** The UTC days from `since` up to, not including, `until`: oldest first. */
+export function dayKeysBetween(since: number, until: number): string[] {
+  const keys: string[] = [];
+  for (let d = Math.floor(since / DAY); d <= Math.floor((until - 1) / DAY); d++) {
+    keys.push(new Date(d * DAY).toISOString().slice(0, 10));
+  }
+  return keys;
 }
 
 /** The UTC day a timestamp falls on, in the report's own format. */

@@ -5,7 +5,7 @@ import { inlineLink, quietLink } from "@/lib/links";
 import { cn } from "@/lib/utils";
 
 import type { Event } from "../lib/events";
-import { openOAuthPopup, subscribeOAuthMessages } from "../lib/oauth-popup";
+import { isOAuthFlowResult, newOAuthFlowId, openOAuthPopup, subscribeOAuthMessages } from "../lib/oauth-popup";
 import { serverInfo } from "./sessions/tools";
 
 /**
@@ -50,6 +50,8 @@ export function SavedLoginLine({ event, sessionId: sessionIdProp, switched = fal
   const [waiting, setWaiting] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const popupRef = useRef<Window | null>(null);
+  /** The sign-ins started from this line. */
+  const flowsRef = useRef(new Set<string>());
 
   useEffect(() => {
     if (switched) setWaiting(false);
@@ -59,11 +61,15 @@ export function SavedLoginLine({ event, sessionId: sessionIdProp, switched = fal
     if (!waiting) return;
     const handle = (e: MessageEvent) => {
       if (e.origin && e.origin !== window.location.origin) return;
-      const data = e.data as { type?: string; request_id?: string | null; message?: string } | null | undefined;
-      if (data?.type === "oauth_complete") {
-        if (data.request_id && data.request_id !== ev.request_id) return;
+      const data = e.data as
+        | { type?: string; flow_id?: string | null; request_id?: string | null; message?: string }
+        | null
+        | undefined;
+      if (data?.type !== "oauth_complete" && data?.type !== "oauth_error") return;
+      if (!isOAuthFlowResult(data, flowsRef.current, ev.request_id)) return;
+      if (data.type === "oauth_complete") {
         setWaiting(false);
-      } else if (data?.type === "oauth_error") {
+      } else {
         setWaiting(false);
         setError(data.message ?? `${app.label} did not complete the sign-in. Try again.`);
       }
@@ -89,6 +95,9 @@ export function SavedLoginLine({ event, sessionId: sessionIdProp, switched = fal
     });
     if (sessionId) params.set("session_id", sessionId);
     if (ev.request_id) params.set("request_id", ev.request_id);
+    const flow = newOAuthFlowId();
+    params.set("flow", flow);
+    flowsRef.current.add(flow);
     const popup = openOAuthPopup(params, `oauth-${service}`);
     if (!popup) {
       setError("Your browser blocked the sign-in window. Allow pop-ups for this site and try again.");

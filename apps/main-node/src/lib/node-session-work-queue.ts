@@ -48,6 +48,7 @@ import type { AppendGuard } from "@open-managed-agents/event-log/sql";
 import type { TurnAbortReason, TurnInputEvent } from "@open-managed-agents/session-runtime";
 import { isTurnLeaseLost } from "@open-managed-agents/session-runtime";
 import { getLogger } from "@open-managed-agents/observability";
+import type { SessionState } from "./session-state.js";
 
 const log = getLogger("node-session-work-queue");
 
@@ -95,11 +96,32 @@ export interface NodeSessionWorkQueueDeps {
   /** Periodic stale-lease sweep period for start(). Default staleAfterMs / 2. */
   sweepIntervalMs?: number;
   run(item: NodeSessionWorkItem, ctx: NodeSessionRunContext): Promise<void>;
-  onError?(item: NodeSessionWorkItem, err: unknown): Promise<void> | void;
+  /** The run failed. Called while this worker still owns the item, so the
+   *  turn's end is written before any other input can start. Throwing leaves
+   *  the item to be reclaimed. */
+  onError?(
+    item: NodeSessionWorkItem,
+    err: unknown,
+    ctx: Pick<NodeSessionRunContext, "guard">,
+  ): Promise<void> | void;
   /** A row was given up on: dead-lettered after maxAttempts, or its
    *  interrupted owner died before finishing. Emit session.error /
    *  reconcile the session row here. */
   onAbandoned?(item: NodeSessionWorkItem, reason: "dead" | "cancelled"): Promise<void> | void;
+  /** Checked before an item starts: a deleted session's rows are dropped,
+   *  an archived one starts no new input. Unset: every session is active. */
+  sessionState?(sessionId: string): Promise<SessionState>;
+  /** Queued inputs were cancelled because their session was archived. */
+  onCancelled?(sessionId: string, rows: PendingWorkRow[]): void;
+}
+
+/** Holds while no work item of the session is running. */
+export function noRunningItemGuard(sessionId: string): AppendGuard {
+  return {
+    clause: `SELECT 1 WHERE NOT EXISTS (
+      SELECT 1 FROM session_work_items WHERE session_id = ? AND status = 'running')`,
+    params: [sessionId],
+  };
 }
 
 const ITEM_COLUMNS =
@@ -348,31 +370,73 @@ export class NodeSessionWorkQueue {
     runningCount: number;
   }> {
     const now = Date.now();
-    const cancelledRows = await this.deps.sql
+    // One statement for both states: a row a sweep moves running → pending
+    // between two statements would be missed by both.
+    const res = await this.deps.sql
       .prepare(
         `UPDATE session_work_items
-            SET status='cancelled', updated_at=?, processed_at=?
-          WHERE session_id = ? AND status='pending'
-          RETURNING event_id, event_json, pending_seq, created_at`,
+            SET cancel_requested_at=?, updated_at=?,
+                processed_at=CASE WHEN status='pending' THEN ? ELSE processed_at END,
+                status=CASE WHEN status='pending' THEN 'cancelled' ELSE status END
+          WHERE session_id = ? AND status IN ('pending', 'running')
+          RETURNING event_id, event_json, pending_seq, created_at, status`,
       )
-      .bind(now, now, sessionId)
-      .all<{ event_id: string; event_json: string; pending_seq: number | null; created_at: number }>();
-    const flagged = await this.deps.sql
-      .prepare(
-        `UPDATE session_work_items
-            SET cancel_requested_at=?, updated_at=?
-          WHERE session_id = ? AND status='running'`,
-      )
-      .bind(now, now, sessionId)
-      .run();
+      .bind(now, now, now, sessionId)
+      .all<{
+        event_id: string;
+        event_json: string;
+        pending_seq: number | null;
+        created_at: number;
+        status: string;
+      }>();
+    const rows = res.results ?? [];
     const local = this.running.get(sessionId);
     if (local) local.abort({ kind: "user_interrupt" } satisfies TurnAbortReason);
     return {
-      cancelled: (cancelledRows.results ?? []).map((r) =>
-        toPendingRow({ ...r, status: "cancelled", updated_at: now }),
-      ),
-      runningCount: flagged.meta.changes ?? 0,
+      cancelled: rows
+        .filter((r) => r.status === "cancelled")
+        .map((r) => toPendingRow({ ...r, updated_at: now }))
+        .sort((a, b) => a.pending_seq - b.pending_seq || a.enqueued_at - b.enqueued_at),
+      runningCount: rows.filter((r) => r.status === "running").length,
     };
+  }
+
+  /**
+   * The session was archived: cancel inputs that never started. A turn that
+   * is running, or waits to resume after a crash, still finishes.
+   */
+  async cancelQueued(sessionId: string): Promise<void> {
+    const now = Date.now();
+    const res = await this.deps.sql
+      .prepare(
+        `UPDATE session_work_items
+            SET status='cancelled', updated_at=?, processed_at=?
+          WHERE session_id = ? AND status='pending' AND attempts = 0
+          RETURNING event_id, event_json, pending_seq, created_at, status`,
+      )
+      .bind(now, now, sessionId)
+      .all<{
+        event_id: string;
+        event_json: string;
+        pending_seq: number | null;
+        created_at: number;
+        status: string;
+      }>();
+    const rows = (res.results ?? []).map((r) => toPendingRow({ ...r, updated_at: now }));
+    if (rows.length > 0) this.deps.onCancelled?.(sessionId, rows);
+  }
+
+  /**
+   * The session was deleted: stop its turn and drop its rows. The turn's
+   * event writes and heartbeat depend on its row, so an owner on another
+   * replica stops at its next one of either.
+   */
+  async discardSession(sessionId: string): Promise<void> {
+    await this.deps.sql
+      .prepare(`DELETE FROM session_work_items WHERE session_id = ?`)
+      .bind(sessionId)
+      .run();
+    this.running.get(sessionId)?.abort({ kind: "destroyed" } satisfies TurnAbortReason);
   }
 
   /** Rows not yet started (AMA GET /pending), oldest first. */
@@ -437,7 +501,6 @@ export class NodeSessionWorkQueue {
           return;
         }
       } catch (err) {
-        heartbeat.stop();
         if (isTurnLeaseLost(err) || isLeaseAbort(controller.signal)) {
           // Another worker owns the row now (or it will be reclaimed after
           // shutdown) — don't touch it, stop draining this session here.
@@ -451,9 +514,17 @@ export class NodeSessionWorkQueue {
           { err, op: "node_session_work_queue.item_failed", session_id: item.sessionId, work_id: item.id },
           "session work item failed",
         );
-        if (await this.markFailed(item, err)) {
-          await this.deps.onError?.(item, err);
+        try {
+          await this.deps.onError?.(item, err, { guard: this.appendGuardFor(item) });
+        } catch (settleErr) {
+          log.warn(
+            { err: settleErr, op: "node_session_work_queue.on_error_failed", session_id: sessionId, work_id: item.id },
+            "failed turn could not be settled; leaving it to be reclaimed",
+          );
+          return;
         }
+        heartbeat.stop();
+        await this.markFailed(item, err);
       } finally {
         heartbeat.stop();
         if (this.running.get(sessionId) === controller) this.running.delete(sessionId);
@@ -508,6 +579,9 @@ export class NodeSessionWorkQueue {
    *   - interrupted rows whose owner died → cancelled (the user asked to stop)
    *   - rows at the attempt cap → dead
    *   - the rest → pending (re-run by the next claim)
+   * Interrupted rows go last and the others skip them, so an interrupt that
+   * lands between these statements is still honoured. A pending row that
+   * carries the flag was put back by a process without that rule.
    */
   private async reclaimStale(sessionId: string | null): Promise<void> {
     const now = Date.now();
@@ -515,24 +589,13 @@ export class NodeSessionWorkQueue {
     const scope = sessionId ? " AND session_id = ?" : "";
     const scoped = (...params: unknown[]) => (sessionId ? [...params, sessionId] : params);
 
-    const cancelled = await this.deps.sql
-      .prepare(
-        `UPDATE session_work_items
-            SET status='cancelled', locked_by=NULL, locked_at=NULL, updated_at=?, processed_at=?,
-                last_error='owner died after user.interrupt'
-          WHERE status='running' AND locked_at IS NOT NULL AND locked_at < ?
-            AND cancel_requested_at IS NOT NULL${scope}
-          RETURNING ${ITEM_COLUMNS}`,
-      )
-      .bind(...scoped(now, now, staleBefore))
-      .all<WorkItemRow>();
     const dead = await this.deps.sql
       .prepare(
         `UPDATE session_work_items
             SET status='dead', locked_by=NULL, locked_at=NULL, updated_at=?, processed_at=?,
                 last_error=?
           WHERE status='running' AND locked_at IS NOT NULL AND locked_at < ?
-            AND attempts >= ?${scope}
+            AND cancel_requested_at IS NULL AND attempts >= ?${scope}
           RETURNING ${ITEM_COLUMNS}`,
       )
       .bind(
@@ -543,10 +606,23 @@ export class NodeSessionWorkQueue {
       .prepare(
         `UPDATE session_work_items
             SET status='pending', locked_by=NULL, locked_at=NULL, updated_at=?
-          WHERE status='running' AND locked_at IS NOT NULL AND locked_at < ?${scope}`,
+          WHERE status='running' AND locked_at IS NOT NULL AND locked_at < ?
+            AND cancel_requested_at IS NULL${scope}`,
       )
       .bind(...scoped(now, staleBefore))
       .run();
+    const cancelled = await this.deps.sql
+      .prepare(
+        `UPDATE session_work_items
+            SET status='cancelled', locked_by=NULL, locked_at=NULL, updated_at=?, processed_at=?,
+                last_error='owner died after user.interrupt'
+          WHERE cancel_requested_at IS NOT NULL
+            AND (status='pending'
+              OR (status='running' AND locked_at IS NOT NULL AND locked_at < ?))${scope}
+          RETURNING ${ITEM_COLUMNS}`,
+      )
+      .bind(...scoped(now, now, staleBefore))
+      .all<WorkItemRow>();
 
     for (const row of cancelled.results ?? []) await this.abandon(toWorkItem(row), "cancelled");
     for (const row of dead.results ?? []) await this.abandon(toWorkItem(row), "dead");
@@ -558,6 +634,9 @@ export class NodeSessionWorkQueue {
       "session work item abandoned",
     );
     try {
+      if ((await this.deps.sessionState?.(item.sessionId)) === "deleted") {
+        return await this.discardSession(item.sessionId);
+      }
       await this.deps.onAbandoned?.(item, reason);
     } catch (err) {
       log.warn({ err, op: "node_session_work_queue.on_abandoned_failed", work_id: item.id }, "onAbandoned failed");
@@ -587,6 +666,17 @@ export class NodeSessionWorkQueue {
         .first<WorkItemRow>();
       if (!head || head.status !== "pending") return null;
 
+      // Input can be queued while its session is being deleted or archived.
+      const state = (await this.deps.sessionState?.(sessionId)) ?? "active";
+      if (state === "deleted") {
+        await this.discardSession(sessionId);
+        return null;
+      }
+      if (state === "archived" && Number(head.attempts ?? 0) === 0) {
+        await this.cancelQueued(sessionId);
+        continue;
+      }
+
       const now = Date.now();
       if (Number(head.attempts ?? 0) >= this.maxAttempts) {
         const r = await this.deps.sql
@@ -611,8 +701,8 @@ export class NodeSessionWorkQueue {
           .prepare(
             `UPDATE session_work_items
                 SET status='running', attempts=attempts + 1, lease_epoch=lease_epoch + 1,
-                    locked_by=?, locked_at=?, updated_at=?, cancel_requested_at=NULL
-              WHERE id = ? AND status='pending'
+                    locked_by=?, locked_at=?, updated_at=?
+              WHERE id = ? AND status='pending' AND cancel_requested_at IS NULL
                 AND NOT EXISTS (
                   SELECT 1 FROM session_work_items other
                    WHERE other.session_id = ? AND other.status = 'running' AND other.id <> ?
@@ -757,7 +847,7 @@ function isUniqueViolation(err: unknown): boolean {
 function isLeaseAbort(signal: AbortSignal): boolean {
   if (!signal.aborted) return false;
   const kind = (signal.reason as { kind?: string } | undefined)?.kind;
-  return kind === "lease_lost" || kind === "shutdown";
+  return kind === "lease_lost" || kind === "shutdown" || kind === "destroyed";
 }
 
 function eventIdentity(event: SessionEvent | TurnInputEvent): string {

@@ -25,7 +25,7 @@ export function useAgents() {
   const query = useApiQuery<{ data: AgentRecord[] }>(
     "/v1/agents",
     DIRECTORY_AGENT_PARAMS,
-    { staleTime: MINUTE },
+    { staleTime: MINUTE, allPages: true },
   );
   const agents = query.data?.data ?? EMPTY_AGENTS;
   const byId = useMemo(() => new Map(agents.map((a) => [a.id, a])), [agents]);
@@ -174,6 +174,8 @@ export function useEntityName(kind: EntityKind, id: string | null | undefined) {
   const listParams = kind === "agent" ? DIRECTORY_AGENT_PARAMS : LIST_PARAMS;
   const list = useApiQuery<{ data: Named[] }>(meta.list && id ? meta.endpoint : null, listParams, {
     staleTime: 5 * MINUTE,
+    // The agents are the directory `useAgents` reads, whole.
+    allPages: kind === "agent",
   });
   const fromList = id ? list.data?.data.find((row) => row.id === id) : undefined;
   const needSingle = !!id && !fromList && (!meta.list || !list.isLoading);

@@ -11,6 +11,7 @@ import type {
 } from "./ports";
 import { FileService } from "./service";
 import type { FileRow, FileScope } from "./types";
+import { FileCursorNotFoundError } from "./errors";
 
 interface InMemFile {
   id: string;
@@ -58,12 +59,22 @@ export class InMemoryFileRepo implements FileRepo {
     if (opts.sessionId !== undefined) {
       rows = rows.filter((f) => f.session_id === opts.sessionId);
     }
-    if (opts.beforeId) rows = rows.filter((f) => f.id < opts.beforeId!);
-    if (opts.afterId) rows = rows.filter((f) => f.id > opts.afterId!);
-    rows.sort((a, b) => {
-      const cmp = a.created_at - b.created_at;
-      return opts.order === "asc" ? cmp : -cmp;
-    });
+    const byAge = (a: InMemFile, b: InMemFile) =>
+      a.created_at - b.created_at || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
+    const cursor = (id: string) => {
+      const row = this.byId.get(id);
+      if (!row || row.tenant_id !== tenantId) throw new FileCursorNotFoundError(id);
+      return row;
+    };
+    if (opts.beforeId) {
+      const at = cursor(opts.beforeId);
+      rows = rows.filter((f) => byAge(f, at) < 0);
+    }
+    if (opts.afterId) {
+      const at = cursor(opts.afterId);
+      rows = rows.filter((f) => byAge(f, at) > 0);
+    }
+    rows.sort((a, b) => (opts.order === "asc" ? byAge(a, b) : byAge(b, a)));
     return rows.slice(0, opts.limit).map(toRow);
   }
 

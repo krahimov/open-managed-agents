@@ -248,6 +248,9 @@ describe("New agent — sections and leaving", () => {
     expect(view.onClose).toHaveBeenCalledOnce();
     view.close();
     view.open();
+    // Back in the editor it was written in; the form shows it too.
+    expect(((await screen.findByRole("textbox", { name: "Agent config as YAML" })) as HTMLTextAreaElement).value).toContain("name: From YAML");
+    fireEvent.click(screen.getByRole("radio", { name: "Form" }));
     expect(await screen.findByRole("textbox", { name: "Name" })).toHaveValue("From YAML");
   });
 
@@ -448,5 +451,124 @@ describe("New agent — engines this server has", () => {
     fireEvent.click(engines.getByRole("radio", { name: /Managed loop/ }));
     fireEvent.click(screen.getByRole("button", { name: "Create agent" }));
     await waitFor(() => expect(created).toHaveLength(1));
+  });
+});
+
+describe("New agent: a draft left in the code editor", () => {
+  it.each([
+    ["YAML", "name: Extractor\ntools:\n  - type: custom\n    name: extract\nmetadata:\n  team: foo\n"],
+    ["JSON", '{\n  "name": "Half done",\n  "system": "Work in progress"'],
+  ])("comes back in %s word for word, custom tools and unfinished text included", async (mode, text) => {
+    const view = renderCreate();
+    await pickBlank();
+    fireEvent.click(screen.getByRole("radio", { name: mode }));
+    const label = `Agent config as ${mode}`;
+    fireEvent.change(await screen.findByRole("textbox", { name: label }), { target: { value: text } });
+    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    view.close();
+    view.open();
+    expect(await screen.findByRole("textbox", { name: label })).toHaveValue(text);
+    expect(screen.getByText("Picking up where you left off")).toBeInTheDocument();
+    // Leaving again without typing keeps it.
+    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    view.close();
+    view.open();
+    expect(await screen.findByRole("textbox", { name: label })).toHaveValue(text);
+    // Start over is offered here too.
+    fireEvent.click(screen.getByRole("button", { name: "Start over" }));
+    expect(await screen.findByRole("button", { name: /Blank agent/ })).toBeInTheDocument();
+  });
+
+  it("asks before closing when the browser cannot keep the draft", async () => {
+    const { onClose } = renderCreate();
+    await pickBlank();
+    fireEvent.change(screen.getByRole("textbox", { name: "Name" }), { target: { value: "Invoice helper" } });
+    const setItem = vi.spyOn(Storage.prototype, "setItem").mockImplementation(() => {
+      throw new Error("full");
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    setItem.mockRestore();
+    expect(onClose).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole("button", { name: "Discard changes" }));
+    expect(onClose).toHaveBeenCalledOnce();
+  });
+});
+
+describe("New agent: no model key yet", () => {
+  it("creates on the server's default model, the one the code view shows", async () => {
+    renderCreate({ cards: [] });
+    await pickBlank();
+    fireEvent.change(screen.getByRole("textbox", { name: "Name" }), { target: { value: "First agent" } });
+    expect((await currentConfig()).model).toBe("claude-sonnet-4-6");
+    fireEvent.click(screen.getByRole("radio", { name: "Form" }));
+    fireEvent.click(screen.getByRole("tab", { name: /Model and engine/ }));
+    expect(await screen.findByText(/runs on claude-sonnet-4-6 with the server's own key/)).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Create agent" }));
+    await waitFor(() => expect(created).toHaveLength(1));
+    expect(created[0].model).toBe("claude-sonnet-4-6");
+  });
+});
+
+describe("New agent: MCP servers", () => {
+  it("asks for a name and an http(s) address before anything is created", async () => {
+    renderCreate();
+    await pickBlank();
+    fireEvent.change(screen.getByRole("textbox", { name: "Name" }), { target: { value: "First agent" } });
+    fireEvent.click(screen.getByRole("tab", { name: /MCP servers/ }));
+    fireEvent.click(await screen.findByRole("button", { name: "Add server" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Add a server by URL" }));
+    fireEvent.change(await screen.findByRole("textbox", { name: "URL" }), { target: { value: "not-a-url" } });
+    // Nothing is said while it is still being typed.
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole("tab", { name: /Basics/ }));
+
+    fireEvent.click(screen.getByRole("button", { name: "Create agent" }));
+    expect(await screen.findByText("Give the server a name.")).toBeInTheDocument();
+    expect(screen.getByRole("textbox", { name: "URL" })).toHaveAttribute("aria-invalid", "true");
+    expect(created).toHaveLength(0);
+
+    fireEvent.change(screen.getByRole("textbox", { name: "Name" }), { target: { value: "github" } });
+    fireEvent.change(screen.getByRole("textbox", { name: "URL" }), { target: { value: "https://mcp.example.com/mcp" } });
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Create agent" }));
+    await waitFor(() => expect(created).toHaveLength(1));
+    expect(created[0].mcp_servers).toEqual([{ name: "github", type: "url", url: "https://mcp.example.com/mcp" }]);
+  });
+});
+
+describe("New agent: app sign-in", () => {
+  it("is finished by its own window, not by a sign-in from another tab", async () => {
+    const popup = { closed: false, location: { href: "" }, close: vi.fn() };
+    vi.spyOn(window, "open").mockReturnValue(popup as unknown as Window);
+    let callback = "";
+    server.use(
+      http.get("*/v1/composio/status", () => HttpResponse.json({ configured: true })),
+      http.get("*/v1/vaults", () => HttpResponse.json({ data: [{ id: "vlt_1", name: "Connected Apps" }] })),
+      http.post("*/v1/vaults/vlt_1/credentials/composio_accounts/link", async ({ request }) => {
+        callback = ((await request.json()) as { callback_url: string }).callback_url;
+        return HttpResponse.json({ redirect_url: "https://connect.example/x", connected_account_id: "ca_1", auth_config_id: "ac_1" });
+      }),
+    );
+    const finished = (flow_id: string | null) =>
+      act(() => {
+        window.dispatchEvent(
+          new MessageEvent("message", {
+            origin: window.location.origin,
+            data: { type: "composio_auth_complete", toolkit: new URL(callback).searchParams.get("toolkit"), flow_id },
+          }),
+        );
+      });
+    renderCreate();
+    await pickBlank();
+    fireEvent.click(screen.getByRole("tab", { name: /Apps/ }));
+    await waitFor(() => expect(screen.getAllByRole("button", { name: "Connect account" })[0]).toBeEnabled());
+    fireEvent.click(screen.getAllByRole("button", { name: "Connect account" })[0]);
+    expect(await screen.findByRole("button", { name: "Finish sign-in" })).toBeInTheDocument();
+
+    finished("another-tab");
+    expect(screen.queryByRole("button", { name: "Connected" })).not.toBeInTheDocument();
+    finished(new URL(callback).searchParams.get("flow"));
+    expect(screen.getByRole("button", { name: "Connected" })).toBeInTheDocument();
+    vi.restoreAllMocks();
   });
 });

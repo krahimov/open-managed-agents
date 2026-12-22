@@ -68,6 +68,28 @@ describe("Workspace operations", () => {
     expect(screen.queryByRole("tablist")).not.toBeInTheDocument();
   });
 
+  it("does not call Operations missing when the server could not be asked", async () => {
+    let up = false;
+    respond(async (path: string) => {
+      if (path === "/v1/workspace/access") return { authorization: { role: "operator", kind: "session" } };
+      if (path === "/v1/operations") return report;
+      return { data: [] };
+    });
+    const answers = () => (up ? HttpResponse.json({ features: SERVER_FEATURE_KEYS }) : new HttpResponse("down", { status: 503 }));
+    server.use(http.get("*/v1/server_features", answers));
+    const rest = api.getMockImplementation()!;
+    api.mockImplementation(async (path: string, init?: RequestInit) => {
+      if (path === "/v1/server_features" && !up) throw new ApiError({ status: 503, code: "unavailable", message: "down" });
+      return rest(path, init);
+    });
+    show(<Operations />);
+    expect(await screen.findByRole("alert", undefined, { timeout: 4_000 })).toHaveTextContent("Activity could not be loaded");
+    expect(screen.queryByText("Operations is not available on this server")).not.toBeInTheDocument();
+    up = true;
+    await userEvent.click(screen.getByRole("button", { name: "Try again" }));
+    expect(await screen.findByRole("tablist", undefined, { timeout: 4_000 })).toBeInTheDocument();
+  }, 15_000);
+
   it("on a server without the report, says so and never asks for it", async () => {
     respond(async (path: string) => {
       if (path === "/v1/workspace/access") return { authorization: { role: "owner", kind: "session" }, budgets_supported: false };
@@ -161,6 +183,23 @@ describe("Workspace operations", () => {
     await waitFor(() => expect(sends).toBe(2));
     expect(api.mock.calls.filter(([path, init]) => path === "/v1/sessions" && init?.method === "POST")).toHaveLength(1);
     expect(api).toHaveBeenCalledWith("/v1/sessions/session_sample/events", expect.objectContaining({ body: JSON.stringify({ events: [{ type: "user.message", content: [{ type: "text", text: SAMPLE_TASK }] }] }) }));
+  });
+
+  it("offers environments that report no build status, which never need one, and no unfinished ones", async () => {
+    respond(async (path: string, init?: RequestInit) => {
+      if (path.startsWith("/v1/agents")) return { data: [{ id: "agent_1", name: "Researcher", model: "test" }] };
+      if (path.startsWith("/v1/environments")) return { data: [{ id: "env_1", name: "Default" }, { id: "env_2", name: "Half built", status: "building" }] };
+      if (path === "/v1/sessions" && init?.method === "POST") return { id: "session_sample" };
+      return { data: [] };
+    });
+    show(<FirstRunGuide />);
+    await screen.findByRole("option", { name: "Researcher" });
+    await userEvent.selectOptions(screen.getByRole("combobox", { name: "Agent for sample task" }), "agent_1");
+    await screen.findByRole("option", { name: "Default" });
+    expect(screen.queryByRole("option", { name: "Half built" })).toBeNull();
+    await userEvent.selectOptions(screen.getByRole("combobox", { name: "Environment" }), "env_1");
+    await userEvent.click(screen.getByRole("button", { name: "Run sample task" }));
+    await waitFor(() => expect(api).toHaveBeenCalledWith("/v1/sessions", expect.objectContaining({ body: expect.stringContaining('"environment_id":"env_1"') })));
   });
 
   it("requires deliberate policy saving and preserves the new-session scope", async () => {

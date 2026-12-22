@@ -1,5 +1,6 @@
 import { describe, it, expect } from "vitest";
 import {
+  bearerTokenOf,
   buildAuthHeader,
   refreshMetadataOf,
   pickCredentialByHost,
@@ -25,6 +26,13 @@ describe("@open-managed-agents/vault-forward", () => {
       mcp_server_url: "https://x.example/mcp",
     } as unknown as CredentialAuth);
     expect(h).toEqual({ name: "authorization", value: "Bearer tok" });
+  });
+
+  it("an OAuth login wins over the API key it replaced", () => {
+    const auth = { type: "mcp_oauth", access_token: "login", token: "old-key" } as CredentialAuth;
+    expect(bearerTokenOf(auth)).toBe("login");
+    expect(bearerTokenOf({ ...auth, type: "static_bearer" })).toBe("old-key");
+    expect(bearerTokenOf({ type: "mcp_oauth" })).toBeNull();
   });
 
   it("buildAuthHeader handles composio_mcp using x-api-key", () => {

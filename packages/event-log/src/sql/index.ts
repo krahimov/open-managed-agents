@@ -11,7 +11,7 @@
 
 import type { SessionEvent } from "@open-managed-agents/shared";
 import type { SqlClient } from "@open-managed-agents/sql-client";
-import type { EventLogRepo, StreamRepo, StreamRow } from "../ports";
+import type { EventLogRepo, StreamRepo, StreamRow, WriteGuard } from "../ports";
 
 export type SqlDialect = "sqlite" | "postgres";
 
@@ -50,6 +50,12 @@ function isUniqueViolation(err: unknown): boolean {
   );
 }
 
+/** Remove a deleted session's events and stream buffers. */
+export async function deleteSessionEvents(sql: SqlClient, sessionId: string): Promise<void> {
+  await sql.prepare(`DELETE FROM session_events WHERE session_id = ?`).bind(sessionId).run();
+  await sql.prepare(`DELETE FROM session_streams WHERE session_id = ?`).bind(sessionId).run();
+}
+
 /**
  * Optional write guard for {@link SqlEventLog}. When set, every INSERT is
  * conditional on `EXISTS (<clause>)` evaluated in the same statement, and
@@ -61,10 +67,7 @@ function isUniqueViolation(err: unknown): boolean {
  * `clause` is a complete SELECT (e.g. `SELECT 1 FROM t WHERE id = ? AND
  * epoch = ?`); `params` binds its placeholders in order.
  */
-export interface AppendGuard {
-  clause: string;
-  params: unknown[];
-}
+export type AppendGuard = WriteGuard;
 
 /**
  * Thrown by a guarded append whose guard no longer holds (the writer lost
@@ -133,6 +136,10 @@ export class SqlEventLog implements EventLogRepo {
     private stamp: (e: SessionEvent) => void,
     private guard: AppendGuard | null = null,
   ) {}
+
+  get writeGuard(): AppendGuard | null {
+    return this.guard;
+  }
 
   /** Same log, with every write fenced behind `guard` (see AppendGuard). */
   withGuard(guard: AppendGuard | null): SqlEventLog {
@@ -289,6 +296,15 @@ export class SqlEventLog implements EventLogRepo {
       if (s !== undefined && s > max && e.type === _type) max = s;
     }
     return max;
+  }
+
+  /** Highest seq of any type, 0 when the session has no events. */
+  async getLastSeqAsync(): Promise<number> {
+    const r = await this.sql
+      .prepare(`SELECT MAX(seq) AS seq FROM session_events WHERE session_id = ?`)
+      .bind(this.sessionId)
+      .first<{ seq: number | null }>();
+    return Number(r?.seq ?? 0);
   }
 
   async getLastEventSeqAsync(type: string): Promise<number> {

@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { waitFor } from "@testing-library/react";
+import { setActiveTenantId } from "./api";
 import {
   createOAuthMessageDeduper,
   createOAuthMessageHub,
@@ -34,9 +35,23 @@ it("opens the popup synchronously, then points it at /authorize with a fetch-min
   expect(path).toBe("/v1/oauth/start-token");
   expect(init.method).toBe("POST");
   expect((init.headers as Record<string, string>)["content-type"]).toBe("application/json");
-  // The popup's navigation can't carry x-active-tenant, so neither does the mint.
-  expect(init.headers).not.toHaveProperty("x-active-tenant");
   expect(JSON.parse(String(init.body))).toEqual({ query: params().toString() });
+});
+
+it("mints the token in the selected workspace, which the popup's navigation cannot name", async () => {
+  setActiveTenantId("tenant-b");
+  try {
+    const popup = { closed: false, location: { href: "" } };
+    vi.spyOn(window, "open").mockReturnValue(popup as any);
+    const fetchMock = vi.fn(async () => Response.json({ token: "tok" }));
+    vi.stubGlobal("fetch", fetchMock);
+    openOAuthPopup(params(), "oauth");
+    await waitFor(() => expect(popup.location.href).not.toBe(""));
+    const [, init] = fetchMock.mock.calls[0] as unknown as [string, RequestInit];
+    expect(init.headers).toMatchObject({ "x-active-tenant": "tenant-b" });
+  } finally {
+    setActiveTenantId(null);
+  }
 });
 
 it("falls back to /authorize without a token (the confirm page) when minting fails", async () => {

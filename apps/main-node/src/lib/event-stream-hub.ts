@@ -24,8 +24,12 @@ export interface EventWriter {
 }
 
 export interface EventStreamHub {
-  /** Subscribe a writer to events for one session. Returns an unsubscribe. */
-  attach(sessionId: string, writer: EventWriter): () => void;
+  /** Subscribe a writer to events for one session. Returns an unsubscribe.
+   *  `sinceSeq`: what lastSeq() returned just before, when the hub has it. */
+  attach(sessionId: string, writer: EventWriter, sinceSeq?: number): () => void;
+  /** Hubs that carry events between replicas need to know where a stream
+   *  starts, to tell a missed event from an old one. */
+  lastSeq?(sessionId: string): Promise<number | undefined>;
   /** Broadcast an event to every writer subscribed to `sessionId`. */
   publish(sessionId: string, event: SessionEvent & { seq?: number }): void;
   /** Drop every writer for a session — use on session destroy. */

@@ -298,6 +298,8 @@ describe("FileService — list", () => {
 
     const after = await service.list({ tenantId: TENANT, afterId: "file-c", order: "asc" });
     expect(after.map((f) => f.id)).toEqual(["file-d", "file-e"]);
+    await expect(service.list({ tenantId: TENANT, beforeId: "file-nope" }))
+      .rejects.toMatchObject({ code: "file_cursor_not_found" });
   });
 });
 

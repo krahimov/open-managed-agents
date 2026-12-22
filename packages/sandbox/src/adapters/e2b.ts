@@ -17,7 +17,7 @@
 // Auth: pass apiKey at construction. If unset, the SDK reads E2B_API_KEY
 // from process.env.
 
-import type { ProcessHandle, SandboxExecutor, SandboxFactory } from "../ports";
+import type { ProcessHandle, SandboxExecResult, SandboxExecutor, SandboxFactory } from "../ports";
 import { readS3MemoryBucket } from "../ports";
 import { withSessionProxyContext } from "./outbound-proxy";
 import { secretsForCommand } from "./command-secrets";
@@ -133,16 +133,21 @@ export class E2BSandboxExecutor implements SandboxExecutor {
   }
 
   async exec(command: string, timeout?: number): Promise<string> {
-    const wrapped = this.applyEnv(command);
-    const result = (await this.sandbox.commands.run(wrapped, {
-      timeoutMs: timeout ?? this.defaultTimeoutMs,
-    })) as E2BCommandResult;
     // Match @cloudflare/sandbox's behaviour: combined stdout+stderr,
     // newline-trimmed, plus an exit-code suffix.
-    const combined =
-      (result.stdout + (result.stderr ? `\n${result.stderr}` : "")).replace(/\s+$/, "") +
-      (result.exitCode !== 0 ? `\n[exit ${result.exitCode}]` : "");
-    return combined;
+    const { exitCode, output } = await this.execWithStatus(command, timeout);
+    return exitCode === 0 ? output : `${output}\n[exit ${exitCode}]`;
+  }
+
+  async execWithStatus(command: string, timeout?: number): Promise<SandboxExecResult> {
+    const wrapped = this.applyEnv(command);
+    const result = await (this.sandbox.commands.run(wrapped, {
+      timeoutMs: timeout ?? this.defaultTimeoutMs,
+    }) as Promise<E2BCommandResult>).catch(nonzeroExitResult);
+    return {
+      exitCode: result.exitCode,
+      output: (result.stdout + (result.stderr ? `\n${result.stderr}` : "")).replace(/\s+$/, ""),
+    };
   }
 
   async startProcess(command: string): Promise<ProcessHandle | null> {
@@ -383,22 +388,37 @@ export class E2BSandboxExecutor implements SandboxExecutor {
   }
 }
 
+/** The SDK rejects with a CommandExitError when a command exits nonzero.
+ *  That is a result; anything else is rethrown. */
+function nonzeroExitResult(err: unknown): E2BCommandResult {
+  const e = err as Partial<E2BCommandResult> | null;
+  if (typeof e?.exitCode !== "number") throw err;
+  return { exitCode: e.exitCode, stdout: e.stdout ?? "", stderr: e.stderr ?? "" };
+}
+
 class E2BProcessHandle implements ProcessHandle {
   pid: number;
+  /** Set once the command ended; read by the bash tool's poll loop. */
+  exitCode?: number;
   private stdout = "";
   private stderr = "";
-  private waitPromise: Promise<E2BCommandResult> | null = null;
-  private finalResult: E2BCommandResult | null = null;
+  private ended = false;
 
   constructor(public id: string, private handle: E2BCommandHandle) {
     this.pid = handle.pid;
     if (handle.wait) {
-      this.waitPromise = handle.wait().then((r) => {
-        this.finalResult = r;
-        this.stdout = r.stdout;
-        this.stderr = r.stderr;
-        return r;
-      });
+      // Nobody awaits this, so every rejection has to end up in the handle.
+      void handle.wait().catch(nonzeroExitResult).then(
+        (r) => {
+          this.exitCode = r.exitCode;
+          this.stdout = r.stdout;
+          this.stderr = r.stderr;
+        },
+        (err: unknown) => {
+          // Lost connection or the SDK's own time limit: the output so far is gone.
+          this.stderr = `the connection to the command was lost: ${err instanceof Error ? err.message : String(err)}`;
+        },
+      ).finally(() => { this.ended = true; });
     }
   }
 
@@ -413,9 +433,8 @@ class E2BProcessHandle implements ProcessHandle {
   }
 
   async getStatus(): Promise<string> {
-    if (this.finalResult === null) return "running";
-    if (this.finalResult.exitCode === 0) return "completed";
-    return "error";
+    if (!this.ended) return "running";
+    return this.exitCode === 0 ? "completed" : "error";
   }
 }
 

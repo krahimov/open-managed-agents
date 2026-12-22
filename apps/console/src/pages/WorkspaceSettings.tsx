@@ -144,7 +144,10 @@ export function WorkspaceSettings() {
         />
       }
     >
-      {accessOn && access.error ? (
+      {features.error && !features.data ? (
+        // Not known, which is not the same as "no roles here".
+        <ErrorState title="Your access could not be loaded" error={features.error} retry={features.refetch} />
+      ) : accessOn && access.error ? (
         <ErrorState title="Your access could not be loaded" error={access.error} retry={access.refetch} />
       ) : loading ? (
         <LoadingStack />

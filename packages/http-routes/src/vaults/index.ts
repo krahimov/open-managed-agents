@@ -15,7 +15,7 @@ import { VaultNotFoundError } from "@open-managed-agents/vaults-store";
 import {
   buildAuthHeader,
   refreshMetadataOf,
-  refreshMcpOAuth,
+  renewMcpOAuthLogin,
 } from "@open-managed-agents/vault-forward";
 import type {
   CredentialAuth,
@@ -1188,37 +1188,26 @@ export function buildVaultRoutes(deps: VaultRoutesDeps) {
       .catch(() => null);
     if (!cred) return c.json({ error: "Credential not found" }, 404);
     const auth = (cred as unknown as CredentialConfig).auth;
-    const meta = refreshMetadataOf(auth);
-    if (!meta) {
+    if (!refreshMetadataOf(auth)) {
       return c.json(
         { error: "Credential is not mcp_oauth or has no refresh_token / token_endpoint" },
         400,
       );
     }
-    const refreshed = await refreshMcpOAuth(meta);
-    if (!refreshed) {
+    const login = await renewMcpOAuthLogin(
+      services.credentials,
+      { tenantId: t, vaultId: c.req.param("id"), credentialId: c.req.param("cred_id") },
+      auth.access_token ?? "",
+    ).catch(() => null);
+    if (!login) {
       return c.json({ error: "token_endpoint unreachable or refresh refused" }, 502);
-    }
-    try {
-      await services.credentials.refreshAuth({
-        tenantId: t,
-        vaultId: c.req.param("id"),
-        credentialId: c.req.param("cred_id"),
-        auth: {
-          access_token: refreshed.access_token,
-          refresh_token: refreshed.refresh_token,
-          expires_at: refreshed.expires_in
-            ? new Date(Date.now() + refreshed.expires_in * 1000).toISOString()
-            : undefined,
-        },
-      });
-    } catch {
-      // Best-effort persist; the validation call itself was a success.
     }
     return c.json({
       type: "mcp_oauth_validation",
       validated: true,
-      expires_in: refreshed.expires_in ?? null,
+      expires_in: login.expires_at
+        ? Math.max(0, Math.round((Date.parse(login.expires_at) - Date.now()) / 1000))
+        : null,
     });
   });
 

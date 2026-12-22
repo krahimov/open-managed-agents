@@ -106,6 +106,24 @@ export class SqlKvStore implements KvStore {
     );
   }
 
+  async replace(key: string, expected: string, value: string): Promise<boolean> {
+    const rows = await getAll<{ key: string }>(
+      this.db
+        .update(kv_entries)
+        .set({ value })
+        .where(
+          and(
+            eq(kv_entries.tenant_id, this.opts.tenantId),
+            eq(kv_entries.key, key),
+            eq(kv_entries.value, expected),
+            or(isNull(kv_entries.expires_at), gt(kv_entries.expires_at, Date.now())),
+          ),
+        )
+        .returning({ key: kv_entries.key }),
+    );
+    return rows.length > 0;
+  }
+
   async delete(key: string): Promise<void> {
     await runOnce(
       this.db

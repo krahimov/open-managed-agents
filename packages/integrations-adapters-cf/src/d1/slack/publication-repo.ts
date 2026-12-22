@@ -1,4 +1,4 @@
-import { and, desc, eq, inArray } from "drizzle-orm";
+import { and, desc, eq, inArray, ne } from "drizzle-orm";
 import {
   asBuilder,
   getAll,
@@ -230,8 +230,10 @@ export class SqlSlackPublicationRepo implements SlackPublicationRepo {
     publicationId: string;
     installationId: string;
     slackAppId: string;
-  }): Promise<void> {
-    await runOnce(
+  }): Promise<boolean> {
+    // Unpublished is final. The person may unpublish while the provider's
+    // callback is still running, so the check belongs in the write itself.
+    const bound = await getOne<{ id: string }>(
       this.db
         .update(slack_publications)
         .set({
@@ -239,8 +241,10 @@ export class SqlSlackPublicationRepo implements SlackPublicationRepo {
           slack_app_id: input.slackAppId,
           status: "live",
         })
-        .where(eq(slack_publications.id, input.publicationId)),
+        .where(and(eq(slack_publications.id, input.publicationId), ne(slack_publications.status, "unpublished")))
+        .returning({ id: slack_publications.id }),
     );
+    return bound !== null;
   }
 
   async findBySlackAppId(slackAppId: string): Promise<Publication | null> {
@@ -259,7 +263,7 @@ export class SqlSlackPublicationRepo implements SlackPublicationRepo {
       this.db
         .update(slack_publications)
         .set({ status })
-        .where(eq(slack_publications.id, id)),
+        .where(and(eq(slack_publications.id, id), ne(slack_publications.status, "unpublished"))),
     );
   }
 

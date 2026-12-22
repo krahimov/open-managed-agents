@@ -68,10 +68,16 @@ export async function processMemoryEvent(
   const memoryRepo = await deps.resolveRepo(storeId);
   const nowMs = Date.now();
 
-  if (event.action === "DeleteObject" || event.action === "LifecycleDeletion") {
+  const isDelete = event.action === "DeleteObject" || event.action === "LifecycleDeletion";
+  // Before the object check below: only rows that predate it may be removed.
+  const observed = isDelete ? await memoryRepo.findAllByPath(storeId, memoryPath) : [];
+  // A delete notice can arrive after the note was written again. The object
+  // decides: if there is one, index it as for a write.
+  if (isDelete && !(await deps.blobs.getText(key))) {
     const result = await memoryRepo.deleteFromEvent({
       storeId,
       path: memoryPath,
+      observed,
       actor: deriveActor(),
       nowMs,
       versionId: generateMemoryVersionId(),
@@ -84,6 +90,7 @@ export async function processMemoryEvent(
   }
 
   if (
+    isDelete ||
     event.action === "PutObject" ||
     event.action === "CopyObject" ||
     event.action === "CompleteMultipartUpload"

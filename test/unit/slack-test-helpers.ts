@@ -169,13 +169,14 @@ export class FakeSlackPublicationRepo
     publicationId: string;
     installationId: string;
     slackAppId: string;
-  }): Promise<void> {
+  }): Promise<boolean> {
     const pub = await this.get(input.publicationId);
     if (!pub) throw new Error(`FakeSlackPublicationRepo.bindInstallation: unknown publication ${input.publicationId}`);
+    if (pub.status === "unpublished") return false;
     // Idempotency: re-running with the same args is a no-op.
     if (pub.status === "live" && pub.installationId === input.installationId) {
       const c = this.creds.get(input.publicationId);
-      if (c?.slackAppId === input.slackAppId) return;
+      if (c?.slackAppId === input.slackAppId) return true;
     }
     // The base InMemoryPublicationRepo holds rows in a private Map, so we
     // can't directly mutate installationId — instead we (a) flip status to
@@ -190,6 +191,7 @@ export class FakeSlackPublicationRepo
       signingSecretCipher: existing?.signingSecretCipher ?? "",
       slackAppId: input.slackAppId,
     });
+    return true;
   }
 
   // Override get to inject the bound installationId we tracked in
@@ -263,6 +265,11 @@ export class FakeSlackSessionScopeRepo implements SlackSessionScopeRepo {
     const k = this.key(publicationId, scopeKey);
     const row = this.rows.get(k);
     if (row) this.rows.set(k, { ...row, status });
+  }
+
+  async forgetSession(publicationId: string, scopeKey: string, sessionId: string): Promise<void> {
+    const k = this.key(publicationId, scopeKey);
+    if (this.rows.get(k)?.sessionId === sessionId) this.rows.delete(k);
   }
 
   async reassignIfInactive(

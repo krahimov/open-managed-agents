@@ -215,6 +215,33 @@ describe("CredentialService — update", () => {
   });
 });
 
+describe("CredentialService — changing the kind of login", () => {
+  it("drops the API key when an OAuth login replaces it, and the login when a key replaces it", async () => {
+    const { service } = createInMemoryCredentialService();
+    const at = { tenantId: "t", vaultId: "v" };
+    const url = "https://mcp.example.com/mcp";
+    const { id } = await service.create({
+      ...at,
+      displayName: "x",
+      auth: { type: "static_bearer", mcp_server_url: url, token: "old-key" },
+    });
+    const oauth = await service.update({
+      ...at,
+      credentialId: id,
+      auth: { type: "mcp_oauth", access_token: "login", refresh_token: "r", token_endpoint: "https://x/token" },
+    });
+    expect(oauth.auth).toEqual({
+      type: "mcp_oauth",
+      mcp_server_url: url,
+      access_token: "login",
+      refresh_token: "r",
+      token_endpoint: "https://x/token",
+    });
+    const key = await service.update({ ...at, credentialId: id, auth: { type: "static_bearer", token: "new-key" } });
+    expect(key.auth).toEqual({ type: "static_bearer", mcp_server_url: url, token: "new-key" });
+  });
+});
+
 describe("CredentialService — archive + delete", () => {
   it("archive sets archived_at without removing the row", async () => {
     const clock = new ManualClock(5000);

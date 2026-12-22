@@ -170,6 +170,22 @@ export class NodeUsageTracker {
     `);
   }
 
+  /** Tokens recorded for one session, or null when none were. Input counts
+   *  cache reads and writes, like `model_usage` on the span events. */
+  async sessionTotals(sessionId: string): Promise<{ input_tokens: number; output_tokens: number } | null> {
+    const row = await this.deps.sql
+      .prepare(
+        `SELECT COUNT(*) AS n,
+                SUM(input_tokens + cached_input_tokens + cache_write_input_tokens) AS input,
+                SUM(output_tokens) AS output
+           FROM usage_turns WHERE session_id = ?`,
+      )
+      .bind(sessionId)
+      .first<{ n: number | string; input: number | string | null; output: number | string | null }>();
+    if (!row || Number(row.n) === 0) return null;
+    return { input_tokens: Number(row.input ?? 0), output_tokens: Number(row.output ?? 0) };
+  }
+
   /** Best-effort — callers must not let a failed insert fail the turn. */
   async record(rec: UsageRecordInput): Promise<void> {
     const u = rec.usage;

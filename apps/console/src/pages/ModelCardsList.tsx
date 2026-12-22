@@ -104,6 +104,12 @@ const INITIAL_FORM = {
   custom_headers: [{ key: "", value: "" }] as Array<{ key: string; value: string }>,
 };
 
+/** A card's custom headers as editor rows, with an empty one when it has none. */
+function headerRows(card: ModelCard): Array<{ key: string; value: string }> {
+  const rows = Object.entries(card.custom_headers ?? {}).map(([key, value]) => ({ key, value }));
+  return rows.length > 0 ? rows : [{ key: "", value: "" }];
+}
+
 interface UsageReport {
   range?: { since: number; until: number };
   models?: Array<{ model: string; provider: string; cost_usd: number; tokens: number }>;
@@ -195,10 +201,6 @@ export function ModelCardsList() {
   };
 
   const startEdit = (card: ModelCard) => {
-    const hdrs = card.custom_headers
-      ? Object.entries(card.custom_headers).map(([key, value]) => ({ key, value }))
-      : [];
-    if (hdrs.length === 0) hdrs.push({ key: "", value: "" });
     setForm({
       // Older rows may carry a provider outside the current enum; the
       // choice cards then show none selected.
@@ -208,7 +210,7 @@ export function ModelCardsList() {
       api_key: "",
       base_url: card.base_url || "",
       is_default: card.is_default || false,
-      custom_headers: hdrs,
+      custom_headers: headerRows(card),
     });
     setAvailableModels([]);
     setEditing(card);
@@ -223,6 +225,13 @@ export function ModelCardsList() {
   };
 
   const official = OFFICIAL_PROVIDERS.has(form.provider);
+  /** A direct provider needs no endpoint. One that a card still carries is
+   *  shown all the same: requests go there, and only here can it be cleared. */
+  const showEndpoint =
+    !official ||
+    (!!editing &&
+      editing.provider === form.provider &&
+      (!!editing.base_url || Object.keys(editing.custom_headers ?? {}).length > 0));
   const canSave = !!form.model_id.trim() && (!!editing || !!form.api_key);
 
   // Re-entrancy guarded: a double click on Add used to send two POSTs, and
@@ -244,13 +253,19 @@ export function ModelCardsList() {
         api_key: form.api_key,
         is_default: form.is_default,
       };
-      if (form.base_url) payload.base_url = form.base_url;
       const hdrs: Record<string, string> = {};
       for (const h of form.custom_headers) {
         if (h.key && h.value) hdrs[h.key] = h.value;
       }
-      if (Object.keys(hdrs).length > 0) payload.custom_headers = hdrs;
+      const baseUrl = showEndpoint ? form.base_url : "";
+      const headers = showEndpoint && Object.keys(hdrs).length > 0 ? hdrs : null;
+      if (baseUrl) payload.base_url = baseUrl;
+      if (headers) payload.custom_headers = headers;
       if (editing) {
+        // A field left out keeps its stored value, so what was cleared (or
+        // belongs to the provider just left) is sent as null.
+        payload.base_url = baseUrl || null;
+        payload.custom_headers = headers;
         if (!form.api_key) delete payload.api_key;
         await api(`/v1/model_cards/${editing.id}`, {
           method: "POST",
@@ -269,10 +284,12 @@ export function ModelCardsList() {
         if (probe?.ok === true) {
           toast.success(`Model added. The ${providerName(form.provider)} key was verified.`);
         } else if (probe?.ok === false) {
+          // Only a refused sign-in is about the key; a 404 or 500 is not.
+          const problem = /HTTP 40[13]\b/.test(probe.message ?? "") ? "the key did not work" : "it could not be verified";
           toast.warning(
             probe.message
-              ? `Model saved, but the key did not work: ${probe.message}`
-              : "Model saved, but the key did not work. Check the API key, base URL and model id.",
+              ? `Model saved, but ${problem}: ${probe.message}`
+              : `Model saved, but ${problem}. Check the API key, base URL and model id.`,
           );
         } else {
           toast.success("Model added");
@@ -527,7 +544,20 @@ export function ModelCardsList() {
               label="API format"
               value={PROVIDERS.some((p) => p.value === form.provider) ? form.provider : null}
               onChange={(p) => {
-                setForm({ ...form, provider: p, model: "", base_url: "" });
+                if (p === form.provider) return;
+                // Back to the provider the card is on: its own values again.
+                const own = editing?.provider === p ? editing : null;
+                setForm({
+                  ...form,
+                  provider: p,
+                  model: own?.model ?? "",
+                  base_url: own?.base_url ?? "",
+                  custom_headers: own
+                    ? headerRows(own)
+                    : OFFICIAL_PROVIDERS.has(p)
+                      ? [{ key: "", value: "" }]
+                      : form.custom_headers,
+                });
                 setAvailableModels([]);
               }}
               options={PROVIDERS.map((p) => ({ value: p.value, label: p.label, description: p.desc }))}
@@ -614,8 +644,15 @@ export function ModelCardsList() {
             </p>
           </div>
 
-          {!official && (
-            <Field label="Base URL" hint="The endpoint that speaks this API format.">
+          {showEndpoint && (
+            <Field
+              label="Base URL"
+              hint={
+                official
+                  ? `Requests go to this address instead of ${providerName(form.provider)}. Clear it to connect directly.`
+                  : "The endpoint that speaks this API format."
+              }
+            >
               <Input
                 value={form.base_url}
                 onChange={(e) => setForm({ ...form, base_url: e.target.value })}
@@ -626,7 +663,7 @@ export function ModelCardsList() {
             </Field>
           )}
 
-          {!official && (
+          {showEndpoint && (
             <div>
               <p className="mb-1.5 text-small leading-5 font-medium text-fg">
                 Custom headers <span className="font-normal text-fg-subtle">(optional)</span>

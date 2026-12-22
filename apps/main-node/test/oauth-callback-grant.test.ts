@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { Hono } from "hono";
-import { buildNodeOAuthRoutes, type GrantNotification } from "../src/lib/node-oauth-routes";
+import { buildNodeOAuthRoutes, probeMcpAuthKind, type GrantNotification } from "../src/lib/node-oauth-routes";
 
 // The vault MCP OAuth callback must record the grant SERVER-SIDE when the
 // connect card handed it a session_id/request_id — the browser popup → card
@@ -114,6 +114,44 @@ describe("oauth authorize for Switch account", () => {
     const res = await authorize("vault_id=vlt-1");
     expect(res.status).toBe(302);
     expect(new URL(res.headers.get("location")!).searchParams.has("prompt")).toBe(false);
+  });
+
+  it("starts in the workspace the console had selected, and only for a member", async () => {
+    const query = "mcp_server_url=https%3A%2F%2Fmcp.sentry.dev%2Fmcp&vault_id=vlt-b&flow=f1";
+    const start = async (member: boolean) => {
+      stubDiscovery();
+      const f = fakeServices(baseState);
+      const inTenant: string[] = [];
+      const services = {
+        ...f.services,
+        vaults: {
+          get: async ({ tenantId }: { tenantId: string }) => {
+            inTenant.push(tenantId);
+            return tenantId === "tenant-b" ? { id: "vlt-b" } : null;
+          },
+        },
+      };
+      const routes = buildNodeOAuthRoutes({ services: services as never, hasMembership: async (u, t) => member && u === "u1" && t === "tenant-b" });
+      const as = (tenant_id: string) => mount(routes, { tenant_id, user_id: "u1", auth_type: "session" });
+      const minted = await as("tenant-b").request("https://api.example/v1/oauth/start-token", {
+        method: "POST",
+        headers: { "content-type": "application/json", "sec-fetch-site": "same-origin" },
+        body: JSON.stringify({ query }),
+      });
+      const { token } = (await minted.json()) as { token: string };
+      // The popup's own navigation resolves the user's first workspace.
+      const res = await as("t1").request(`https://api.example/v1/oauth/authorize?${query}&oauth_confirm=${token}`);
+      return { res, inTenant, kv: f.kv };
+    };
+    const { res, inTenant, kv } = await start(true);
+    expect(res.status).toBe(302);
+    expect(inTenant).toEqual(["tenant-b"]);
+    const state = new URL(res.headers.get("location")!).searchParams.get("state");
+    expect(JSON.parse(kv.get(`oauth_state:${state}`)!)).toMatchObject({ tenant_id: "tenant-b", flow_id: "f1" });
+
+    const refused = await start(false);
+    expect(refused.res.status).toBe(403);
+    expect(refused.inTenant).toEqual([]);
   });
 
   it("still requires somewhere to save the login", async () => {
@@ -288,6 +326,50 @@ describe("oauth callback grant recording", () => {
     expect(res.status).toBe(200);
     expect(f.created).toHaveLength(1);
     expect(await res.text()).toContain('"grant_recorded":false');
+  });
+});
+
+describe("what the popup reports", () => {
+  it("names the window's flow on success, on refusal and on a failed exchange", async () => {
+    const flow = { ...baseState, flow_id: "flow-1", request_id: "acreq-1" };
+    const at = async (query: string) => {
+      const f = fakeServices(flow);
+      return (await mount(buildNodeOAuthRoutes({ services: f.services as never })).request(`https://api.example/v1/oauth/callback?${query}`)).text();
+    };
+    stubUpstreams();
+    expect(await at("code=abc&state=st1")).toContain('"flow_id":"flow-1"');
+    const refused = await at("error=access_denied&state=st1");
+    expect(refused).toContain('"type":"oauth_error"');
+    expect(refused).toContain('"flow_id":"flow-1"');
+    vi.stubGlobal("fetch", vi.fn(async () => new Response("invalid_grant", { status: 400 })));
+    expect(await at("code=abc&state=st1")).toContain('"flow_id":"flow-1"');
+  });
+
+  it("tells the console about an expired sign-in instead of showing raw JSON", async () => {
+    const f = fakeServices(baseState);
+    const res = await mount(buildNodeOAuthRoutes({ services: f.services as never })).request("https://api.example/v1/oauth/callback?code=abc&state=gone");
+    expect(res.status).toBe(400);
+    expect(await res.text()).toContain('"type":"oauth_error"');
+  });
+});
+
+describe("how a server authenticates", () => {
+  const server = (metadataAt: string | null) =>
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: string) =>
+        input === metadataAt
+          ? Response.json({ resource: "https://api.example/mcp", authorization_servers: ["https://login.example"] })
+          : new Response("", { status: input.includes(".well-known") ? 404 : 405 }),
+      ),
+    );
+  it("finds metadata published for the path only, as the sign-in does", async () => {
+    server("https://api.example/.well-known/oauth-protected-resource/mcp");
+    expect(await probeMcpAuthKind("https://api.example/mcp")).toBe("mcp_oauth");
+    server("https://api.example/.well-known/oauth-protected-resource");
+    expect(await probeMcpAuthKind("https://api.example/mcp")).toBe("mcp_oauth");
+    server(null);
+    expect(await probeMcpAuthKind("https://api.example/mcp")).toBe("mcp_api_key");
   });
 });
 

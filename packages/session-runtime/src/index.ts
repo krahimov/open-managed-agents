@@ -52,7 +52,7 @@ export {
   type UnresolvedToolUse,
   type TurnStopReason,
 } from "./tool-actions";
-export { activeOutcomeFromEvents, type DerivedOutcome } from "./outcome";
+export { activeOutcomeFromEvents, outcomeVerdictsFromEvents, type DerivedOutcome } from "./outcome";
 
 export type {
   SessionRouter,

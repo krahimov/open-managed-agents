@@ -1,3 +1,4 @@
+import { getActiveTenantId } from "./api";
 import { getClerkBearerToken } from "./clerk-auth";
 
 /**
@@ -39,20 +40,46 @@ export function openOAuthPopup(
  *  /v1/oauth/authorize and /v1/oauth/callback (clerkSessionTokenFrom). */
 async function mintStartToken(query: string): Promise<string | null> {
   const clerkToken = await getClerkBearerToken();
+  const activeTenant = getActiveTenantId();
   const res = await fetch("/v1/oauth/start-token", {
     method: "POST",
     credentials: "include",
-    // No x-active-tenant on purpose: the popup's navigation can't send it,
-    // so the token must be minted under the tenant that navigation resolves.
+    // The popup's navigation can't send x-active-tenant, so the token carries
+    // the selected workspace: the server starts the flow where it was minted.
     headers: {
       "content-type": "application/json",
       ...(clerkToken ? { authorization: `Bearer ${clerkToken}` } : {}),
+      ...(activeTenant ? { "x-active-tenant": activeTenant } : {}),
     },
     body: JSON.stringify({ query }),
   });
   if (!res.ok) return null;
   const body = (await res.json().catch(() => null)) as { token?: unknown } | null;
   return typeof body?.token === "string" ? body.token : null;
+}
+
+/** An id for one sign-in window. Sent as `flow` when it opens; the callback
+ *  page repeats it as `flow_id` in what it posts. */
+export function newOAuthFlowId(): string {
+  const bytes = crypto.getRandomValues(new Uint8Array(16));
+  return Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+/**
+ * Whether a callback message is the result of one of `flows`. Every console
+ * tab hears every result on the shared channel, so a control must ignore the
+ * ones it did not start: an unrelated sign-in used to mark a waiting access
+ * card as connected. A message without a flow id comes from a sign-in that
+ * was not started by a console control, or from a page served before flow
+ * ids existed; it counts only when it names the same access request.
+ */
+export function isOAuthFlowResult(
+  data: { flow_id?: string | null; request_id?: string | null },
+  flows: ReadonlySet<string>,
+  requestId?: string,
+): boolean {
+  if (data.flow_id) return flows.has(data.flow_id);
+  return !!requestId && data.request_id === requestId;
 }
 
 /** Same-origin channel the OAuth / Composio callback pages broadcast on. */
@@ -66,9 +93,8 @@ export type OAuthTransport = "window" | "broadcast";
 /**
  * The callback pages post each result twice: `window.opener.postMessage`
  * (lost when the provider's COOP severs the opener) and
- * BroadcastChannel("openma-oauth") (survives COOP). The payloads carry no
- * per-flow nonce (the vault flow sends `request_id: null`, the CF callback
- * none at all), so a message is keyed by its origin + content and the copy
+ * BroadcastChannel("openma-oauth") (survives COOP). A message is keyed by
+ * its origin + content and the copy
  * arriving on the OTHER transport within the window is dropped. A repeat on
  * the SAME transport is always a new result and is delivered.
  */

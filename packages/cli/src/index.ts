@@ -1523,9 +1523,9 @@ const commands: Cmd[] = [
     usage: "oma sessions list", desc: "List sessions",
     http: "GET    /v1/sessions?agent_id=X&limit=N",
     async run(config) {
-      const { data } = await apiFetch<{ data: Array<{ id: string; title: string; agent_id: string; status: string; created_at: string }> }>(config, "/v1/sessions?limit=20");
+      const { data } = await apiFetch<{ data: Array<{ id: string; title: string | null; agent?: { id?: string; name?: string }; status: string; created_at: string }> }>(config, "/v1/sessions?limit=20");
       if (!data.length) { console.log("No sessions."); return; }
-      table([["TITLE", "ID", "STATUS", "AGENT", "CREATED"], ...data.map(s => [s.title || "Untitled", s.id, s.status || "idle", s.agent_id, new Date(s.created_at).toLocaleDateString()])]);
+      table([["TITLE", "ID", "STATUS", "AGENT", "CREATED"], ...data.map(s => [s.title || "Untitled", s.id, s.status || "idle", s.agent?.name || s.agent?.id || "", new Date(s.created_at).toLocaleDateString()])]);
     },
   },
   {

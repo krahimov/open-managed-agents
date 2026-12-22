@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 import { ChevronsUpDownIcon, PlusIcon, CheckIcon } from "lucide-react";
 
-import { useApi, getActiveTenantId, setActiveTenantId } from "../lib/api";
+import { openTenant, setActiveTenantId, useActiveTenantId, useApi } from "../lib/api";
 import { useApiQuery } from "../lib/useApiQuery";
 import { Modal } from "./Modal";
 import { Field } from "./Field";
@@ -20,9 +20,9 @@ import { Tip } from "./Tip";
 import { failureSentence } from "../lib/failure-text";
 
 // Slot beneath the logo in the sidebar. Opens a dropdown with all
-// memberships + "Create workspace" button. Switching writes
-// localStorage and reloads the page so every already-mounted query
-// refetches under the new tenant.
+// memberships + "Create workspace" button. Switching pins this tab
+// (other open tabs stay where they are) and reloads the page so every
+// already-mounted query refetches under the new tenant.
 //
 // Built on shadcn DropdownMenu (Radix → Floating UI under the hood):
 // the popover auto-flips between top/bottom and shifts on the cross
@@ -59,42 +59,35 @@ export function workspaceMonogram(name: string): string {
   return words.length === 1 ? words[0][0] : name;
 }
 
+/**
+ * The workspaces this person is in and the one this tab operates as. A tab
+ * that opened with none chosen (or one that is no longer a membership) is
+ * pinned to the workspace the server resolved for it, so the pin never
+ * moves the page away from the data it already shows.
+ *
+ * The shell mounts it too: on a phone the sidebar, and the switcher in it,
+ * only exists while its sheet is open.
+ */
+export function useActiveWorkspace(): { tenants: Tenant[]; active: string | null } {
+  // A 401 on first paint (pre-auth) is silenced by useApi's auth-error list.
+  const { data: tenantsRes } = useApiQuery<{ data: Tenant[] }>("/v1/me/tenants");
+  const me = useApiQuery<{ tenant?: { id: string } | null }>("/v1/me", undefined, { staleTime: 5 * 60_000 });
+  const tenants = tenantsRes?.data ?? NO_TENANTS;
+  const active = useActiveTenantId();
+  const resolved = me.data?.tenant?.id;
+  useEffect(() => {
+    if (tenants.length === 0 || me.isLoading) return;
+    if (active && tenants.some((t) => t.id === active)) return;
+    setActiveTenantId((tenants.find((t) => t.id === resolved) ?? tenants[0]).id);
+  }, [tenants, active, resolved, me.isLoading]);
+  return { tenants, active };
+}
+const NO_TENANTS: Tenant[] = [];
+
 /** `compact` is the rail form: the workspace's avatar alone, named by a tooltip, with the menu beside it. */
 export function TenantSwitcher({ compact = false }: { compact?: boolean }) {
-  const [active, setActive] = useState<string>("");
   const [createOpen, setCreateOpen] = useState(false);
-
-  // TQ replaces the previous mount-once useEffect that hand-rolled a fetch
-  // + setState. Dedup means a re-mount (sidebar collapse/expand) reuses the
-  // cached membership list rather than re-hitting /v1/me/tenants. A 401 on
-  // first paint (pre-auth) is silenced by useApi's auth-error list.
-  const { data: tenantsRes } = useApiQuery<{ data: Tenant[] }>(
-    "/v1/me/tenants",
-  );
-  const tenants = tenantsRes?.data ?? [];
-
-  // Sync the active-tenant pin once the membership list lands. The
-  // localStorage pin is the source of truth across page loads; on first
-  // visit (or when the stored id is no longer a valid membership) we
-  // fall back to whichever tenant the backend resolved (its own fallback
-  // chain ends at user.tenantId).
-  useEffect(() => {
-    if (tenants.length === 0) return;
-    const stored = getActiveTenantId();
-    if (stored && tenants.some((t) => t.id === stored)) {
-      setActive(stored);
-    } else {
-      setActive(tenants[0].id);
-      setActiveTenantId(tenants[0].id);
-    }
-  }, [tenants]);
-
-  const switchTo = (id: string) => {
-    setActiveTenantId(id);
-    // Full reload — cheaper than threading active-tenant context through
-    // every page's query state. Acceptable cost: sub-second on modern HW.
-    window.location.reload();
-  };
+  const { tenants, active } = useActiveWorkspace();
 
   // Always render the row — even before `/v1/me/tenants` resolves —
   // so the sidebar layout doesn't change height between empty and
@@ -104,8 +97,8 @@ export function TenantSwitcher({ compact = false }: { compact?: boolean }) {
   // downward in a visible "jump together with the avatar" twitch.
   const current = tenants.find((t) => t.id === active);
 
-  // `current` resolves on the second pass (after the useEffect picks
-  // the active tenant from the loaded list). Until then the row holds
+  // `current` resolves once the list has loaded and the tab is pinned to
+  // one of its workspaces. Until then the row holds
   // its 44 px footprint with a brand-tinted skeleton avatar so the
   // only visual change when data lands is the initial letter + name
   // appearing on top of the existing block.
@@ -166,7 +159,7 @@ export function TenantSwitcher({ compact = false }: { compact?: boolean }) {
         >
           <DropdownMenuLabel>Workspaces</DropdownMenuLabel>
           {tenants.map((t) => (
-            <DropdownMenuItem key={t.id} onSelect={() => switchTo(t.id)} className="gap-2.5 py-2">
+            <DropdownMenuItem key={t.id} onSelect={() => openTenant(t.id)} className="gap-2.5 py-2">
               <Avatar name={workspaceMonogram(displayName(t))} size="sm" squared />
               <div className="min-w-0 flex-1 leading-tight">
                 <div className="truncate text-small-size font-medium">{displayName(t)}</div>
@@ -186,12 +179,7 @@ export function TenantSwitcher({ compact = false }: { compact?: boolean }) {
       <CreateTenantModal
         open={createOpen}
         onClose={() => setCreateOpen(false)}
-        onCreated={(t) => {
-          // Optimistic: append to list and switch immediately. The reload
-          // ensures every page refetches with the new tenant header.
-          setActiveTenantId(t.id);
-          window.location.reload();
-        }}
+        onCreated={(t) => openTenant(t.id)}
       />
     </>
   );

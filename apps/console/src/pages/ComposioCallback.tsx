@@ -20,6 +20,10 @@ function appName(slug: string | undefined): string | null {
  * that opened it (postMessage, with BroadcastChannel as a fallback for
  * providers that sever the opener) and then closes itself, unless
  * `keep_open=1` asks it to stay.
+ *
+ * It only knows what the address says, so it reports the sign-in as finished,
+ * not the app as connected: the page that opened it checks that. An address
+ * without any result says nothing happened that can be reported.
  */
 export function ComposioCallback() {
   const params = useMemo(() => new URLSearchParams(window.location.search), []);
@@ -34,11 +38,15 @@ export function ComposioCallback() {
     params.get("authConfigId") ||
     undefined;
   const error = params.get("error") || undefined;
+  const flowId = params.get("flow") || undefined;
+  // Composio returns the account (and a status); our own MCP sign-in returns `oauth=success`.
+  const finished = !!connectedAccountId || params.get("status") === "success" || params.get("oauth") === "success";
   const keepOpen = params.get("keep_open") === "1";
 
   useEffect(() => {
     const payload = {
       type: "composio_auth_complete",
+      flow_id: flowId,
       toolkit,
       connected_account_id: connectedAccountId,
       auth_config_id: authConfigId,
@@ -58,7 +66,7 @@ export function ComposioCallback() {
     }
     const timer = keepOpen ? 0 : window.setTimeout(() => window.close(), 900);
     return () => window.clearTimeout(timer);
-  }, [authConfigId, connectedAccountId, error, keepOpen, toolkit]);
+  }, [authConfigId, connectedAccountId, error, flowId, keepOpen, toolkit]);
 
   const closeButton = (
     <Button variant="outline" size="lg" className="h-11 w-full" onClick={() => window.close()}>
@@ -79,9 +87,20 @@ export function ComposioCallback() {
     );
   }
 
+  if (!finished) {
+    return (
+      <AuthShell
+        title="No sign-in result"
+        subtitle={`This link does not say whether ${app ?? "the app"} was connected. Go back to where you started and check there.`}
+      >
+        {closeButton}
+      </AuthShell>
+    );
+  }
+
   return (
     <AuthShell
-      title={app ? `${app} is connected` : "Connection complete"}
+      title={app ? `${app} sign-in finished` : "Sign-in finished"}
       subtitle={keepOpen ? "You can continue in this window." : "This window closes by itself."}
       bare
     >

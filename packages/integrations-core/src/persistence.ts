@@ -202,11 +202,13 @@ export interface LinearPublicationRepo extends PublicationRepo {
    * Bind the freshly-minted installation + vault onto the publication and
    * flip status to 'live'. Idempotent on retry: callers that re-enter the
    * callback (e.g. user double-clicked Install) get the same final state.
+   * Returns false, and writes nothing, when the publication has been
+   * unpublished in the meantime.
    */
   bindInstallation(
     id: string,
     args: { installationId: string; vaultId: string | null },
-  ): Promise<void>;
+  ): Promise<boolean>;
 }
 
 export interface NewAppCredentials {
@@ -391,6 +393,9 @@ export interface SessionScopeRepo {
     scopeKey: string,
     status: SessionScopeStatus,
   ): Promise<void>;
+  /** Drop the link to a session that is archived or deleted, so the next event
+   *  starts a new one. A link to any other session is left alone. */
+  forgetSession(publicationId: string, scopeKey: string, sessionId: string): Promise<void>;
   /**
    * Atomic "re-bind a non-active scope to a fresh session" — used when the
    * dispatcher creates a new session for a scope whose old row exists but

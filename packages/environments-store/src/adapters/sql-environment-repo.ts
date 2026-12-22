@@ -1,6 +1,7 @@
-import { and, asc, desc, eq, gte, isNotNull, isNull, like, lt, or, sql } from "drizzle-orm";
+import { and, asc, desc, eq, gte, isNotNull, isNull, lt, or, sql } from "drizzle-orm";
 import {
   asBuilder,
+  containsText,
   getAll,
   getOne,
   type OmaDb,
@@ -9,7 +10,7 @@ import {
 } from "@open-managed-agents/db-schema";
 import { environments } from "@open-managed-agents/db-schema/cf-auth";
 import type { EnvironmentConfig, PageCursor } from "@open-managed-agents/shared";
-import { escapeLikePattern, fetchN, trimPage } from "@open-managed-agents/shared";
+import { fetchN, trimPage } from "@open-managed-agents/shared";
 import { EnvironmentNotFoundError } from "../errors";
 import type {
   EnvironmentRepo,
@@ -119,7 +120,7 @@ export class SqlEnvironmentRepo implements EnvironmentRepo {
     if (opts.createdBefore !== undefined)
       conds.push(lt(environments.created_at, opts.createdBefore));
     if (opts.q) {
-      conds.push(like(environments.name, `%${escapeLikePattern(opts.q)}%`));
+      conds.push(containsText(environments.name, opts.q));
     }
     if (opts.after) {
       // Cursor: rows older than (created_at, id) DESC.

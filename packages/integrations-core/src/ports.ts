@@ -100,6 +100,10 @@ export interface HttpClient {
  */
 export interface CreateSessionInput {
   userId: UserId;
+  /** Workspace the publication belongs to. Hosts whose users can be in more
+   *  than one workspace need it; without it they fall back to the user's
+   *  first one. */
+  tenantId?: string;
   agentId: AgentId;
   /** OMA environment the session runs in. Required by the main worker. */
   environmentId: string;
@@ -140,9 +144,21 @@ export interface CreateSessionInput {
 }
 
 export interface SessionEventInput {
+  /** Set when the same event may be dispatched twice: a session keeps only
+   *  one event per id. */
+  id?: string;
   type: string;
   content: ReadonlyArray<{ type: string; text?: string; [k: string]: unknown }>;
   metadata?: Record<string, unknown>;
+}
+
+/** The session was deleted or archived, so it will never take an event again.
+ *  Providers drop their link to it and treat the thread or issue as new. */
+export class SessionGoneError extends Error {
+  constructor(readonly sessionId: SessionId) {
+    super(`session is archived or deleted: ${sessionId}`);
+    this.name = "SessionGoneError";
+  }
 }
 
 export interface SessionCreator {
@@ -151,6 +167,7 @@ export interface SessionCreator {
    * Append an event to an existing session (per_issue granularity). userId
    * is required so the host can resolve the session's tenant in O(1) without
    * scanning. Pass the same userId that owned the original `create` call.
+   * Throws SessionGoneError when the session can no longer take events.
    */
   resume(userId: UserId, sessionId: SessionId, event: SessionEventInput): Promise<void>;
 }
@@ -163,6 +180,8 @@ export interface SessionCreator {
  */
 export interface CreateCredentialInput {
   userId: UserId;
+  /** See CreateSessionInput.tenantId. */
+  tenantId?: string;
   /** Human-readable vault name shown in OMA Console. */
   vaultName: string;
   /** Display label for the credential row. */
@@ -182,6 +201,8 @@ export interface CreateCredentialInput {
 
 export interface CreateCapCliInput {
   userId: UserId;
+  /** See CreateSessionInput.tenantId. */
+  tenantId?: string;
   /** Existing vault id to attach the credential to. Pass null to create a fresh vault. */
   vaultId: string | null;
   vaultName: string;
@@ -246,6 +267,7 @@ export interface VaultManager {
    */
   rotateBearerToken(input: {
     userId: UserId;
+    tenantId?: string;
     vaultId: string;
     newBearerToken: string;
   }): Promise<boolean>;
@@ -257,6 +279,7 @@ export interface VaultManager {
    */
   rotateCapCliToken(input: {
     userId: UserId;
+    tenantId?: string;
     vaultId: string;
     cliId: string;
     newToken: string;

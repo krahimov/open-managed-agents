@@ -4,8 +4,9 @@
 // /v1/sessions/* paths the CF worker mounts, sharing one source of
 // route handlers across runtimes.
 
+import { constants as osConstants } from "node:os";
 import type { SqlClient } from "@open-managed-agents/sql-client";
-import { SqlEventLog } from "@open-managed-agents/event-log/sql";
+import { SqlEventLog, deleteSessionEvents } from "@open-managed-agents/event-log/sql";
 import type {
   SessionEvent,
   StoredEvent,
@@ -18,7 +19,9 @@ import {
   type SessionRecord,
   type EnvironmentConfig,
 } from "@open-managed-agents/shared";
+import { outcomeVerdictsFromEvents } from "@open-managed-agents/session-runtime";
 import { isSpecEvent } from "@open-managed-agents/api-types";
+import { SessionArchivedError } from "@open-managed-agents/sessions-store";
 import { getLogger } from "@open-managed-agents/observability";
 
 const moduleLog = getLogger("node-session-router");
@@ -36,7 +39,8 @@ import type {
 } from "@open-managed-agents/session-runtime";
 import type { SessionRegistry } from "../registry.js";
 import type { EventStreamHub } from "./event-stream-hub.js";
-import type { NodeSessionWorkQueue } from "./node-session-work-queue.js";
+import type { NodeSessionWorkQueue, PendingWorkRow } from "./node-session-work-queue.js";
+import type { NodeSessionWakeups } from "./node-session-wakeups.js";
 
 interface NodeSessionRouterDeps {
   sql: SqlClient;
@@ -44,6 +48,22 @@ interface NodeSessionRouterDeps {
   registry: SessionRegistry;
   newEventLog: (sessionId: string) => SqlEventLog;
   workQueue?: NodeSessionWorkQueue;
+  /** Tokens the usage ledger holds for a session, null when it has none. */
+  recordedUsage?: (sessionId: string) => Promise<{ input_tokens: number; output_tokens: number } | null>;
+  wakeups?: Pick<NodeSessionWakeups, "cancelAll" | "deleteAll">;
+}
+
+/** Tell live clients that queued inputs will never run. */
+export function publishCancelledInputs(hub: EventStreamHub, sessionId: string, rows: PendingWorkRow[]): void {
+  for (const row of rows) {
+    hub.publish(sessionId, {
+      type: "system.user_message_cancelled",
+      event_id: row.event_id,
+      pending_seq: row.pending_seq,
+      session_thread_id: row.session_thread_id,
+      cancelled_at: row.cancelled_at ?? Date.now(),
+    } as unknown as SessionEvent);
+  }
 }
 
 /** Events that queue a turn instead of landing in the log on arrival. */
@@ -73,11 +93,25 @@ export class NodeSessionRouter implements SessionRouter {
   }
 
   async destroy(sessionId: string): Promise<void> {
+    // First, so nothing uses the sandbox while it goes away.
+    await this.deps.workQueue?.discardSession(sessionId);
     // Best-effort sandbox teardown via registry. On Node this is a no-op
     // when the entry isn't realized yet.
     await this.deps.registry.destroy(sessionId);
     // Hub disposal — drop SSE writers.
     this.deps.hub.closeSession?.(sessionId);
+  }
+
+  async archived(sessionId: string): Promise<void> {
+    await this.deps.wakeups?.cancelAll(sessionId);
+    await this.deps.workQueue?.cancelQueued(sessionId);
+  }
+
+  async purge(sessionId: string): Promise<void> {
+    // Again: input may have been accepted between destroy and the row delete.
+    await this.deps.workQueue?.discardSession(sessionId);
+    await this.deps.wakeups?.deleteAll(sessionId);
+    await deleteSessionEvents(this.deps.sql, sessionId);
   }
 
   async refreshResources(sessionId: string): Promise<void> {
@@ -128,10 +162,14 @@ export class NodeSessionRouter implements SessionRouter {
     // Look up the agent_id off the sessions row; SessionRegistry expects
     // (sid, tenantId, agentId, event).
     const row = await this.deps.sql
-      .prepare(`SELECT tenant_id, agent_id FROM sessions WHERE id = ?`)
+      .prepare(`SELECT tenant_id, agent_id, archived_at FROM sessions WHERE id = ?`)
       .bind(sessionId)
-      .first<{ tenant_id: string; agent_id: string | null }>();
-    if (!row?.agent_id) {
+      .first<{ tenant_id: string; agent_id: string | null; archived_at: number | string | null }>();
+    if (!row) return { status: 404, body: JSON.stringify({ error: "Session not found" }) };
+    if (row.archived_at != null) {
+      return { status: 409, body: JSON.stringify({ error: new SessionArchivedError().message }) };
+    }
+    if (!row.agent_id) {
       // Nothing will ever run a turn for this session; keep the record.
       await this.appendAndPublish(sessionId, input);
       return { status: 202, body: JSON.stringify({ accepted: true }) };
@@ -192,15 +230,7 @@ export class NodeSessionRouter implements SessionRouter {
       ? await this.deps.workQueue.requestCancel(sessionId)
       : { cancelled: [], runningCount: 0 };
     const hadLocalTurn = await this.deps.registry.interrupt(sessionId);
-    for (const row of cancelled) {
-      this.deps.hub.publish(sessionId, {
-        type: "system.user_message_cancelled",
-        event_id: row.event_id,
-        pending_seq: row.pending_seq,
-        session_thread_id: row.session_thread_id,
-        cancelled_at: row.cancelled_at ?? Date.now(),
-      } as unknown as SessionEvent);
-    }
+    publishCancelledInputs(this.deps.hub, sessionId, cancelled);
     if (!hadLocalTurn && runningCount === 0 && cancelled.length > 0) {
       await this.appendAndPublish(sessionId, {
         type: "session.status_idle",
@@ -363,7 +393,8 @@ export class NodeSessionRouter implements SessionRouter {
     // Subscribe BEFORE awaiting the SQL snapshot. Events committed after
     // that snapshot are buffered, then delivered after history, so neither
     // side of the replay/live handoff can lose them.
-    const detach = this.deps.hub.attach(sessionId, writer);
+    const sinceSeq = this.deps.hub.lastSeq ? await this.deps.hub.lastSeq(sessionId) : undefined;
+    const detach = this.deps.hub.attach(sessionId, writer, sinceSeq);
     try {
       if (needsReplay && includeChunks && this.deps.workQueue) {
         // Outbox replay (CF parity): a reconnecting chunks-enabled client
@@ -433,9 +464,6 @@ export class NodeSessionRouter implements SessionRouter {
     sessionId: string,
     body: { command: string; timeout_ms?: number },
   ): Promise<SessionExecResult> {
-    // Reach into the registry for the active sandbox. Adapters historically
-    // returned either "exit=N\n<output>" or "<output>\n[exit N]"; normalize
-    // both shapes for the HTTP exec route.
     const row = await this.deps.sql
       .prepare(`SELECT tenant_id FROM sessions WHERE id = ?`)
       .bind(sessionId)
@@ -444,28 +472,36 @@ export class NodeSessionRouter implements SessionRouter {
       return { exit_code: 1, output: "session not found", truncated: false };
     }
     const entry = await this.deps.registry.getOrCreate(sessionId, row.tenant_id);
-    const out = await entry.sandbox.exec(body.command, body.timeout_ms ?? 60_000);
-    const prefix = /^exit=(-?\d+)\n([\s\S]*)$/.exec(out);
+    const timeoutMs = body.timeout_ms ?? 60_000;
+    if (entry.sandbox.execWithStatus) {
+      const r = await entry.sandbox.execWithStatus(body.command, timeoutMs);
+      return { exit_code: r.exitCode, output: r.output, truncated: false };
+    }
+    // A sandbox that only has the text form: "exit=N\n<output>" or
+    // "<output>\n[exit N]", and "[error: ...]" when it could not run it.
+    const out = await entry.sandbox.exec(body.command, timeoutMs);
+    const prefix = /^exit=(-?\d+|\?)\n([\s\S]*)$/.exec(out);
     if (prefix) {
       return {
-        exit_code: parseInt(prefix[1], 10),
+        exit_code: prefix[1] === "?" ? 1 : parseInt(prefix[1], 10),
         output: prefix[2],
         truncated: false,
       };
     }
-    const suffix = /(?:^|\n)\[exit (?:exit=)?(-?\d+)\]\s*$/.exec(out);
+    if (/^\[error: [\s\S]*\]$/.test(out)) return { exit_code: 1, output: out, truncated: false };
+    const suffix = /(?:^|\n)\[exit (?:(?:exit=)?(-?\d+)|signal=(\w+))\]\s*$/.exec(out);
     if (!suffix) return { exit_code: 0, output: out, truncated: false };
+    const signal = suffix[2] as keyof typeof osConstants.signals | undefined;
     return {
-      exit_code: parseInt(suffix[1], 10),
+      exit_code: signal ? 128 + (osConstants.signals[signal] ?? 0) : parseInt(suffix[1], 10),
       output: out.slice(0, suffix.index).replace(/\s+$/, ""),
       truncated: false,
     };
   }
 
   async getFullStatus(sessionId: string): Promise<SessionFullStatus | null> {
-    // Aggregate from session_events: usage from agent.message_stream_end,
-    // status from sessions.status. Cheap fallback — Node has no DO-side
-    // live state to consult.
+    // Node has no DO-side live state: status comes from the row, usage and
+    // verdicts from the event log.
     const sess = await this.deps.sql
       .prepare(`SELECT status FROM sessions WHERE id = ?`)
       .bind(sessionId)
@@ -475,17 +511,24 @@ export class NodeSessionRouter implements SessionRouter {
     const events = await log.getEventsAsync();
     let input = 0;
     let output = 0;
+    let spans = 0;
     for (const ev of events) {
-      const u = (ev as { usage?: { input_tokens?: number; output_tokens?: number } })
-        .usage;
-      if (u) {
-        input += u.input_tokens ?? 0;
-        output += u.output_tokens ?? 0;
-      }
+      if (ev.type !== "span.model_request_end" && ev.type !== "span.compaction_summarize_end") continue;
+      const u = (ev as { model_usage?: { input_tokens?: number; output_tokens?: number } }).model_usage;
+      if (!u) continue;
+      spans++;
+      input += u.input_tokens ?? 0;
+      output += u.output_tokens ?? 0;
     }
+    // The SDK harnesses emit no model spans; their tokens are only in the
+    // usage ledger.
+    const usage = spans > 0
+      ? { input_tokens: input, output_tokens: output }
+      : (await this.deps.recordedUsage?.(sessionId)) ?? { input_tokens: 0, output_tokens: 0 };
     return {
       status: sess.status,
-      usage: { input_tokens: input, output_tokens: output },
+      usage,
+      outcome_evaluations: outcomeVerdictsFromEvents(events) as SessionFullStatus["outcome_evaluations"],
     };
   }
 

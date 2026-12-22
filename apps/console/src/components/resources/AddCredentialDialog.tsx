@@ -1,9 +1,9 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { toast } from "sonner";
 import { ExternalLinkIcon, KeyRoundIcon, LayoutGridIcon, LogInIcon, SquareTerminalIcon } from "lucide-react";
 
 import { useApi } from "@/lib/api";
-import { openOAuthPopup, subscribeOAuthMessages } from "@/lib/oauth-popup";
+import { isOAuthFlowResult, newOAuthFlowId, openOAuthPopup, subscribeOAuthMessages } from "@/lib/oauth-popup";
 import { useServerFeature } from "@/lib/server-features";
 import {
   composioEntriesFromCatalog,
@@ -150,6 +150,8 @@ export function AddCredentialDialog({
   /** The provider needs a one-time OAuth app (the popup said so). */
   const [appReq, setAppReq] = useState<OAuthAppRequirement | null>(null);
   const [savingApp, setSavingApp] = useState(false);
+  /** The sign-ins started from this dialog. */
+  const flowsRef = useRef(new Set<string>());
 
   const composioToolkits = useMemo(() => parseToolkits(form.composioToolkits), [form.composioToolkits]);
   const composioApiKey = composioConfigured ? "" : form.composioApiKey.trim();
@@ -218,9 +220,13 @@ export function AddCredentialDialog({
             message?: string;
             code?: string;
             provider?: OAuthAppRequirement;
+            flow_id?: string | null;
           };
         }
       ).data;
+      const signIn =
+        data?.type === "oauth_error" || data?.type === "oauth_complete" || data?.type === "composio_auth_complete";
+      if (data && signIn && !isOAuthFlowResult(data, flowsRef.current)) return;
       if (data?.type === "oauth_error") {
         setConnecting(null);
         if (data.code === "oauth_app_required" && data.provider) {
@@ -295,6 +301,9 @@ export function AddCredentialDialog({
     });
     if (opts?.clientId) params.set("client_id", opts.clientId);
     if (opts?.clientSecret) params.set("client_secret", opts.clientSecret);
+    const flow = newOAuthFlowId();
+    params.set("flow", flow);
+    flowsRef.current.add(flow);
     if (!openOAuthPopup(params, "oauth")) {
       setConnecting(null);
       setError("Your browser blocked the sign-in window. Allow pop-ups for this site and try again.");
@@ -402,7 +411,9 @@ export function AddCredentialDialog({
     setConnecting(entry.name);
     try {
       addToolkit(slug);
-      const callbackUrl = `${window.location.origin}/composio/callback?toolkit=${encodeURIComponent(slug)}`;
+      const flow = newOAuthFlowId();
+      flowsRef.current.add(flow);
+      const callbackUrl = `${window.location.origin}/composio/callback?toolkit=${encodeURIComponent(slug)}&flow=${flow}`;
       const link = await api<{ redirect_url: string; connected_account_id: string; auth_config_id: string }>(
         `/v1/vaults/${vault.id}/credentials/composio_accounts/link`,
         {

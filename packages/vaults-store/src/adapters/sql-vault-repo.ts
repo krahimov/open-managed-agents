@@ -2,6 +2,7 @@ import { and, asc, desc, eq, gte, isNotNull, isNull, lt, or, sql } from "drizzle
 import { vaults } from "@open-managed-agents/db-schema/cf-auth";
 import {
   asBuilder,
+  containsText,
   getAll,
   getOne,
   type OmaDb,
@@ -9,7 +10,6 @@ import {
   runOnce,
 } from "@open-managed-agents/db-schema";
 import {
-  escapeLikePattern,
   fetchN,
   trimPage,
   type PageCursor,
@@ -115,12 +115,7 @@ export class SqlVaultRepo implements VaultRepo {
     if (opts.createdBefore !== undefined)
       conditions.push(lt(vaults.created_at, opts.createdBefore));
     if (opts.q) {
-      // Substring filter for the Combobox typeahead. SQLite's LIKE is
-      // ASCII-case-insensitive by default and PG honours ESCAPE the same
-      // way, so this query stays dialect-agnostic at the cost of one
-      // raw-sql snippet.
-      const pattern = `%${escapeLikePattern(opts.q)}%`;
-      conditions.push(sql`${vaults.name} LIKE ${pattern} ESCAPE '\\'`);
+      conditions.push(containsText(vaults.name, opts.q));
     }
     if (opts.after) {
       // Cursor-as-WHERE: (created_at, id) DESC ordering means rows whose

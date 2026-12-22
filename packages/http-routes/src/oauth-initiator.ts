@@ -130,7 +130,9 @@ export const OAUTH_START_CONFIRM_PARAM = "oauth_confirm";
 const START_CONFIRM_TTL_SECONDS = 300;
 
 export type OAuthStartGate =
-  | { kind: "ok" }
+  /** Start the flow in `tenantId`: the workspace the console minted the
+   *  token in, which a popup's navigation cannot name itself. */
+  | { kind: "ok"; tenantId: string }
   | { kind: "refuse"; reason: string }
   /** Render `html` (with `headers`) instead of starting the flow. */
   | { kind: "confirm"; html: string; headers: Record<string, string> };
@@ -222,7 +224,9 @@ export async function mintOAuthStartToken(
  *   - a query that names any parameter twice (literally or percent-encoded)
  *     → refused, so the page, the token and the handler read one value.
  *   - a valid one-time `oauth_confirm` token (console fetch-minted, or from
- *     the confirm page) bound to this user and this exact request → starts.
+ *     the confirm page) bound to this user and this exact request → starts,
+ *     in the workspace it was minted in (the mint's x-active-tenant was
+ *     checked by the auth middleware; membership is checked again here).
  *   - anything else — same-origin included, since any link on our origin
  *     (an agent-written one in chat) is same-origin; "none" (typed URLs,
  *     links opened from Slack, email or desktop apps, `oma connect`); no
@@ -231,9 +235,17 @@ export async function mintOAuthStartToken(
  */
 export async function gateOAuthStart(
   c: Context,
-  input: { authType?: string; tenantId: string; userId?: string; kv: OAuthStartKv; target: string },
+  input: {
+    authType?: string;
+    tenantId: string;
+    userId?: string;
+    kv: OAuthStartKv;
+    target: string;
+    /** Is the user (still) a member of the workspace the token names? */
+    hasMembership?: (userId: string, tenantId: string) => Promise<boolean>;
+  },
 ): Promise<OAuthStartGate> {
-  if (normalizeAuth(input.authType) !== "session") return { kind: "ok" };
+  if (normalizeAuth(input.authType) !== "session") return { kind: "ok", tenantId: input.tenantId };
   const site = c.req.header("sec-fetch-site");
   if (site && site !== "same-origin" && site !== "none") {
     return { kind: "refuse", reason: "This connection was started from another site. Start it again from the console." };
@@ -266,7 +278,7 @@ export async function gateOAuthStart(
     }
     if (
       !rec ||
-      rec.tenant_id !== input.tenantId ||
+      typeof rec.tenant_id !== "string" ||
       rec.user_id !== input.userId ||
       rec.request !== requestKey ||
       typeof rec.expires_at !== "number" ||
@@ -274,7 +286,13 @@ export async function gateOAuthStart(
     ) {
       return { kind: "refuse", reason: "This confirmation is no longer valid. Start the connection again from the console." };
     }
-    return { kind: "ok" };
+    if (
+      rec.tenant_id !== input.tenantId &&
+      !(input.userId && (await input.hasMembership?.(input.userId, rec.tenant_id)))
+    ) {
+      return { kind: "refuse", reason: "You are not a member of the workspace this connection was started in." };
+    }
+    return { kind: "ok", tenantId: rec.tenant_id };
   }
 
   const fresh = await putStartToken(input.kv, {

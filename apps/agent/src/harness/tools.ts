@@ -110,7 +110,7 @@ If the page is an error/404/login wall/empty result, output exactly one line sta
 
 
 /**
- * Poll a started process. SIGTERM on timeout, return partial output.
+ * Poll a started process. Kill it on timeout, return partial output.
  *
  * Auto-background-on-timeout was REMOVED 2026-05-13 — see commit msg.
  * The bash tool no longer surfaces a `run_in_background` flag either.
@@ -129,42 +129,46 @@ async function pollWithStrategies(
   signal?: AbortSignal,
 ): Promise<string> {
   return new Promise<string>((resolve, reject) => {
+    // Every way out goes through settle(), and nothing counts as settled
+    // before then: a provider call that throws or never returns while the
+    // output is collected must not leave the call pending.
+    let phase: "running" | "exited" | "timed_out" | "aborted" = "running";
     let settled = false;
+    const settle = (finish: () => void) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      signal?.removeEventListener("abort", onAbort);
+      finish();
+    };
 
     // Turn aborted (user.interrupt / lease loss): kill the process now —
     // a Stop must not let the command run on and produce side effects —
     // and settle as interrupted.
     const onAbort = () => {
       if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      void killProcessOnAbort(proc).finally(() => reject(bashInterruptedError(command)));
+      phase = "aborted";
+      void killProcessOnAbort(proc).finally(() => settle(() => reject(bashInterruptedError(command))));
     };
     signal?.addEventListener("abort", onAbort, { once: true });
-    const done = (value: string) => {
-      signal?.removeEventListener("abort", onAbort);
-      resolve(value);
+
+    const onTimeout = async () => {
+      if (phase !== "running") return;
+      phase = "timed_out";
+      const stopped = await killProcessOnTimeout(proc);
+      const partial = await readProcessOutput(proc);
+      if ((phase as string) === "aborted") return;
+      settle(() => resolve(truncateResult(
+        `exit=143\nCommand timed out after ${Math.round(timeoutMs / 1000)}s` +
+          (stopped ? "" : ". It could not be confirmed that it stopped, so it may still be running") +
+          `\n${partial}`.trimEnd(),
+      )));
     };
-
-    const timer = setTimeout(async () => {
-      if (settled) return;
-      settled = true;
-
-      let partial = "";
-      try {
-        const logs = await proc.getLogs();
-        partial = (logs.stdout || "") + (logs.stderr ? "\nstderr: " + logs.stderr : "");
-      } catch {}
-
-      try { await proc.kill("SIGTERM"); } catch {}
-      done(truncateResult(
-        `exit=143\nCommand timed out after ${Math.round(timeoutMs / 1000)}s\n${partial}`.trim()
-      ));
-    }, timeoutMs);
+    const timer = setTimeout(() => void onTimeout(), timeoutMs);
 
     // Poll for normal completion
     const poll = async () => {
-      while (!settled) {
+      while (phase === "running") {
         try {
           const status = await proc.getStatus();
           // SDK ProcessStatus union (sandbox-Bb3n0SeC.d.ts:655):
@@ -186,33 +190,77 @@ async function pollWithStrategies(
             || status === "killed"
             || status === "error"
           ) {
-            if (settled) return;
-            settled = true;
-            clearTimeout(timer);
-            const logs = await proc.getLogs();
-            let out = logs.stdout || "";
-            if (logs.stderr) out += (out ? "\n" : "") + "stderr: " + logs.stderr;
+            if (phase !== "running") return;
+            phase = "exited";
+            const out = await readProcessOutput(proc);
+            if ((phase as string) === "aborted") return;
             // Prefer SDK-reported exitCode (carries the real signal — 1
             // for npm error, 128 for git, etc.). Fall back to status-based
             // shorthand only when the SDK didn't surface a code.
-            const sdkExit = (proc as { exitCode?: number }).exitCode;
+            const sdkExit = (proc as { exitCode?: number | null }).exitCode;
             const exitCode =
               typeof sdkExit === "number"
                 ? sdkExit
                 : status === "killed" ? 137
                 : (status === "error" || status === "failed") ? 1
                 : 0;
-            done(truncateResult(`exit=${exitCode}\n${out}`));
+            settle(() => resolve(truncateResult(`exit=${exitCode}\n${out}`)));
             return;
           }
         } catch {}
         await new Promise(r => setTimeout(r, 500));
       }
     };
-    poll().catch(() => {
-      if (!settled) { settled = true; clearTimeout(timer); done("exit=1\nProcess polling failed"); }
-    });
+    void poll();
   });
+}
+
+/** Longest wait for one provider call that reads output or status, or kills.
+ *  A Daytona kill includes its own 5 s grace. */
+const PROCESS_READ_DEADLINE_MS = 10_000;
+const PROCESS_KILL_DEADLINE_MS = 15_000;
+/** How long after SIGKILL to wait for the process to be reported gone. */
+const KILL_CONFIRM_MS = 2_000;
+
+/** `p`, or a rejection once `ms` have passed without an answer. */
+function withDeadline<T>(p: Promise<T>, ms: number): Promise<T> {
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error(`no answer within ${ms / 1000}s`)), ms);
+    p.then(resolve, reject).finally(() => clearTimeout(timer));
+  });
+}
+
+/** stdout + stderr of a process; a note in their place when unreadable. */
+async function readProcessOutput(proc: ProcessHandle): Promise<string> {
+  try {
+    const logs = await withDeadline(proc.getLogs(), PROCESS_READ_DEADLINE_MS);
+    const out = logs.stdout || "";
+    return logs.stderr ? `${out}${out ? "\n" : ""}stderr: ${logs.stderr}` : out;
+  } catch (err) {
+    return `(the command's output could not be read: ${err instanceof Error ? err.message : String(err)})`;
+  }
+}
+
+/**
+ * Stop a process that ran out of time: SIGTERM, then after the grace SIGKILL
+ * for whatever is left of its group. Unlike an abort this waits for the end
+ * of it, because the result tells the model that the command stopped.
+ * Resolves whether the process was seen to end.
+ */
+async function killProcessOnTimeout(proc: ProcessHandle): Promise<boolean> {
+  const graceEnds = Date.now() + ABORT_KILL_GRACE_MS;
+  try { await withDeadline(proc.kill("SIGTERM"), PROCESS_KILL_DEADLINE_MS); } catch { /* already gone */ }
+  await new Promise((r) => setTimeout(r, Math.max(0, graceEnds - Date.now())));
+  try { await withDeadline(proc.kill("SIGKILL"), PROCESS_KILL_DEADLINE_MS); } catch { /* already gone */ }
+  const deadline = Date.now() + KILL_CONFIRM_MS;
+  do {
+    try {
+      const status = await withDeadline(proc.getStatus(), KILL_CONFIRM_MS);
+      if (status !== "running" && status !== "starting") return true;
+    } catch { /* ask again */ }
+    await new Promise((r) => setTimeout(r, 50));
+  } while (Date.now() < deadline);
+  return false;
 }
 
 /** Grace between SIGTERM and SIGKILL when a turn abort kills a process. */
@@ -231,7 +279,7 @@ const ABORT_KILL_GRACE_MS = 1_000;
  * outlive the abort and perform its side effect later.
  */
 async function killProcessOnAbort(proc: ProcessHandle): Promise<void> {
-  try { await proc.kill("SIGTERM"); } catch { /* already gone */ }
+  try { await withDeadline(proc.kill("SIGTERM"), PROCESS_KILL_DEADLINE_MS); } catch { /* already gone */ }
   const escalate = setTimeout(() => {
     proc.kill("SIGKILL").catch(() => { /* group already gone */ });
   }, ABORT_KILL_GRACE_MS);
@@ -239,7 +287,7 @@ async function killProcessOnAbort(proc: ProcessHandle): Promise<void> {
   const deadline = Date.now() + ABORT_KILL_GRACE_MS;
   while (Date.now() < deadline) {
     let status = "";
-    try { status = await proc.getStatus(); } catch { return; }
+    try { status = await withDeadline(proc.getStatus(), ABORT_KILL_GRACE_MS); } catch { return; }
     if (status !== "running" && status !== "starting") return;
     await new Promise((r) => setTimeout(r, 50));
   }
@@ -361,9 +409,30 @@ async function stampMcpIdempotencyKey(req: Request, pendingKeys: Map<string, str
   });
 }
 
+/** Run a command and get its exit code apart from its output. Adapters differ
+ *  in how `exec` writes the code into the text; `execWithStatus` does not. */
+async function execForStatus(sandbox: SandboxExecutor, command: string): Promise<{ code: number; out: string }> {
+  if (sandbox.execWithStatus) {
+    const { exitCode, output } = await sandbox.execWithStatus(command);
+    return { code: exitCode, out: output.trimEnd() };
+  }
+  const raw = await sandbox.exec(command);
+  const m = raw.match(/^exit=(-?\d+)\n([\s\S]*)$/);
+  return m ? { code: parseInt(m[1], 10), out: m[2].trimEnd() } : { code: 0, out: raw.trimEnd() };
+}
+
 /** Shell-quote an argument safely (POSIX single-quote escaping). */
 function shellQuote(s: string): string {
   return `'${s.replace(/'/g, "'\\''")}'`;
+}
+
+function bytesToBase64(bytes: Uint8Array): string {
+  let bin = "";
+  const CHUNK = 0x8000;
+  for (let i = 0; i < bytes.length; i += CHUNK) {
+    bin += String.fromCharCode(...bytes.subarray(i, i + CHUNK));
+  }
+  return btoa(bin);
 }
 
 /** File extensions that Read returns as IMAGE content blocks (Claude/GPT-4o/Grok native). */
@@ -534,7 +603,8 @@ function configuredTools(tools: AgentConfig["tools"]): Set<string> {
       return enabled;
     }
 
-    return defaultSet;
+    // Without per-tool configs the toolset's default decides alone.
+    return ts.default_config?.enabled === false ? new Set() : defaultSet;
   }
 
   return defaultSet;
@@ -888,17 +958,24 @@ export async function buildTools(
         const docMedia = DOCUMENT_EXTENSIONS[ext];
 
         if (imageMedia || docMedia) {
-          // Binary file (image or PDF): base64-encode via shell, return as
-          // Anthropic-shape ContentBlock (image or document). toModelOutput below
-          // converts to AI SDK content shape for the model.
-          const raw = await sandbox.exec(
-            `(base64 -w0 ${shellQuote(file_path)} 2>/dev/null || base64 ${shellQuote(file_path)} | tr -d '\\n')`,
-          );
-          const m = raw.match(/^exit=(-?\d+)\n([\s\S]*)$/);
-          if (!m) return raw;
-          const code = parseInt(m[1], 10);
-          if (code !== 0) return `Error reading file (exit=${code}): ${m[2].slice(0, 200)}`;
-          const data = m[2].trimEnd();
+          // Binary file (image or PDF): return as Anthropic-shape
+          // ContentBlock (image or document). toModelOutput below converts to
+          // AI SDK content shape for the model.
+          let data: string;
+          if (sandbox.readFileBytes) {
+            data = bytesToBase64(await sandbox.readFileBytes(file_path));
+          } else {
+            const raw = await sandbox.exec(
+              `(base64 -w0 ${shellQuote(file_path)} 2>/dev/null || base64 ${shellQuote(file_path)} | tr -d '\\n')`,
+            );
+            // Adapters answer "exit=N\n<out>" or the bare output, with a
+            // bracketed suffix on failure that is never valid base64.
+            const m = raw.match(/^exit=(-?\d+)\n([\s\S]*)$/);
+            const code = m ? parseInt(m[1], 10) : 0;
+            data = (m ? m[2] : raw).trim();
+            if (code !== 0) return `Error reading file (exit=${code}): ${data.slice(0, 200)}`;
+            if (!/^[A-Za-z0-9+/=]*$/.test(data)) return `Error reading file: ${data.slice(0, 200)}`;
+          }
           if (!data) return "Error: file is empty or unreadable";
 
           if (imageMedia) {
@@ -987,7 +1064,8 @@ export async function buildTools(
         }
         const updated = replace_all
           ? content.split(old_string).join(new_string)
-          : content.replace(old_string, new_string);
+          // A callback, because a replacement string expands $&, $1, $$ ...
+          : content.replace(old_string, () => new_string);
         return sandbox.writeFile(file_path, updated);
       }),
     });
@@ -1011,11 +1089,7 @@ export async function buildTools(
         const cmd =
           `cd ${shellQuote(dir)} 2>/dev/null && ` +
           `bash -O globstar -O nullglob -c ${shellQuote(`for f in ${pattern}; do printf '%s\\t%s\\n' "$(stat -c %Y "$f" 2>/dev/null || stat -f %m "$f" 2>/dev/null || echo 0)" "$f"; done | sort -rn | head -n 250 | cut -f2-`)}`;
-        const raw = await sandbox.exec(cmd);
-        const m = raw.match(/^exit=(-?\d+)\n([\s\S]*)$/);
-        if (!m) return raw;
-        const code = parseInt(m[1], 10);
-        const out = m[2].trimEnd();
+        const { code, out } = await execForStatus(sandbox, cmd);
         if (code !== 0) return truncateResult(`Error: glob exited with code ${code}\n${out}`);
         if (!out) return "No files matched the pattern";
         const files = out.split("\n").filter(Boolean);
@@ -1087,17 +1161,15 @@ export async function buildTools(
           flags.push("-r"); // grep needs explicit recursive
         }
 
+        // Probed in a subshell: some versions of dash end the whole command on
+        // an option they do not know.
+        const pipefail = "(set -o pipefail) 2>/dev/null && set -o pipefail; ";
         const limitPipe = headLimit > 0 ? ` | head -n ${headLimit}` : "";
         const cmd = useRg
-          ? `set -o pipefail; rg ${flags.join(" ")} ${shellQuote(pattern)} ${shellQuote(dir)}${limitPipe}`
-          : `set -o pipefail; grep ${flags.join(" ")} ${shellQuote(pattern)} ${shellQuote(dir)}${limitPipe}`;
+          ? `${pipefail}rg ${flags.join(" ")} ${shellQuote(pattern)} ${shellQuote(dir)}${limitPipe}`
+          : `${pipefail}grep ${flags.join(" ")} ${shellQuote(pattern)} ${shellQuote(dir)}${limitPipe}`;
 
-        const raw = await sandbox.exec(cmd);
-        // raw format: "exit=N\n<stdout>"
-        const m = raw.match(/^exit=(-?\d+)\n([\s\S]*)$/);
-        if (!m) return raw;
-        const code = parseInt(m[1], 10);
-        const out = m[2].trimEnd();
+        const { code, out } = await execForStatus(sandbox, cmd);
 
         // Semantic translation aligned with Agent SDK Grep:
         //   exit 0  → matches found (rg/grep convention)
@@ -1106,8 +1178,8 @@ export async function buildTools(
         // SIGPIPE from `head` cutting off rg/grep early shows up as 141 — treat as success.
         if (code === 0 || code === 141) {
           if (!out) {
-            // exit 0 with empty body is rare but possible (binary files, --quiet etc.)
-            return mode === "count" ? "0\n" : "(matches found, but result body is empty)";
+            // Without pipefail the exit code is head's, so only the output tells.
+            return mode === "count" ? "0\n" : "No matches found";
           }
           if (mode === "files_with_matches") {
             const files = out.split("\n").filter(Boolean);
@@ -1126,7 +1198,8 @@ export async function buildTools(
           // content mode
           return truncateResult(out);
         }
-        if (code === 1) {
+        // Code 1 with "[error: ...]" is the sandbox saying it could not run it.
+        if (code === 1 && !out.startsWith("[error: ")) {
           return "No matches found";
         }
         // Real error

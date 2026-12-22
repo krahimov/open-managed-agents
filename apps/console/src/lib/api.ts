@@ -1,6 +1,6 @@
 const BASE = "";
 
-import { useCallback, useMemo } from "react";
+import { useCallback, useMemo, useSyncExternalStore } from "react";
 import { toast } from "sonner";
 import { FatalSseError, streamSse } from "./sse";
 import { getClerkBearerToken } from "./clerk-auth";
@@ -123,27 +123,63 @@ function looksLikeHtml(res: Response, text: string): boolean {
   return /^\s*</.test(text);
 }
 
-/** localStorage key for the active tenant the Console wants to operate as.
- *  Sent on every /v1/* request as `x-active-tenant`; the backend validates
- *  membership before honoring. Single-tenant users never write this. */
+/** localStorage key for the tenant chosen last in this browser: what a new
+ *  tab opens in. Sent on every /v1/* request as `x-active-tenant`; the
+ *  backend validates membership before honoring. */
 export const ACTIVE_TENANT_KEY = "oma_active_tenant_id";
+/** sessionStorage key for the tenant THIS tab operates as. localStorage is
+ *  shared by every tab, so reading it per request let a switch in one tab
+ *  redirect the writes of another that still showed the old workspace.
+ *  "" means the tab opened with nothing chosen (the server's default). */
+const TAB_TENANT_KEY = "oma_tab_tenant_id";
+
+const tenantListeners = new Set<() => void>();
 
 export function getActiveTenantId(): string | null {
+  let chosenLast: string | null = null;
   try {
-    return localStorage.getItem(ACTIVE_TENANT_KEY);
+    const own = sessionStorage.getItem(TAB_TENANT_KEY);
+    if (own !== null) return own || null;
+    chosenLast = localStorage.getItem(ACTIVE_TENANT_KEY);
+    sessionStorage.setItem(TAB_TENANT_KEY, chosenLast ?? "");
   } catch {
-    return null;
+    // Storage is unavailable or full: use what could be read.
   }
+  return chosenLast;
+}
+
+/** Work in another workspace from the next page load on. What is on screen
+ *  still belongs to the old one, so nothing here is told about the change:
+ *  a list that does not have a just-created workspace yet would undo it. */
+export function openTenant(id: string): void {
+  storeActiveTenantId(id);
+  window.location.reload();
 }
 
 export function setActiveTenantId(id: string | null): void {
-  try {
-    if (id) localStorage.setItem(ACTIVE_TENANT_KEY, id);
-    else localStorage.removeItem(ACTIVE_TENANT_KEY);
-  } catch {
-    // localStorage may be disabled (private mode, embedded webview);
-    // the user just won't get the multi-tenant switcher.
+  storeActiveTenantId(id);
+  for (const listener of tenantListeners) listener();
+}
+
+function storeActiveTenantId(id: string | null): void {
+  for (const [area, key] of [["sessionStorage", TAB_TENANT_KEY], ["localStorage", ACTIVE_TENANT_KEY]] as const) {
+    try {
+      if (id) window[area].setItem(key, id);
+      else window[area].removeItem(key);
+    } catch {
+      // Storage may be disabled (private mode, embedded webview);
+      // the user just won't get the multi-tenant switcher.
+    }
   }
+}
+
+/** The tenant this tab operates as, followed as it is settled. */
+export function useActiveTenantId(): string | null {
+  return useSyncExternalStore(subscribeTenant, getActiveTenantId);
+}
+function subscribeTenant(listener: () => void): () => void {
+  tenantListeners.add(listener);
+  return () => tenantListeners.delete(listener);
 }
 
 /** Endpoints whose 401/403 are part of normal app flow and should NOT
@@ -232,7 +268,7 @@ export function useApi() {
         // (clears localStorage on every successful auth transition). This still
         // catches edge cases the login fix can't:
         //   - User opens 2 tabs, signs out + signs in as a different user in
-        //     tab A; tab B still has the old user's tenant pin in localStorage
+        //     tab A; tab B still has the old user's tenant pin
         //   - A tenant the user belonged to gets revoked while they're already
         //     logged in
         //   - Cross-domain edge cases where localStorage carries over via

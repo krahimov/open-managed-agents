@@ -24,18 +24,17 @@ import { useApi } from "@/lib/api";
 import {
   composioEntriesFromCatalog,
   composioLogoUrl,
-  filterComposioEntries,
   type ComposioIntegrationEntry,
-  type ComposioToolkitCatalogResponse,
 } from "@/lib/composio-integrations";
 import { MCP_REGISTRY, type McpRegistryEntry } from "@/lib/mcp-registry";
-import { useApiQuery } from "@/lib/useApiQuery";
+import { useComposioCatalog } from "@/lib/useComposioCatalog";
 import { cn } from "@/lib/utils";
 import { inlineLink } from "@/lib/links";
 
 import { AppIcon, CheckRow, FormSection, GroupLabel, OptionCard, PickSelect, RowBox } from "../../../components/agents/controls";
 import {
   AgentAvatar,
+  Callout,
   Chip,
   Combobox,
   EmptyState,
@@ -76,6 +75,10 @@ export function ToolsSection({ form, setForm }: { form: FormState; setForm: Form
     { value: "always_ask", label: "Ask first" },
     { value: "disabled", label: "Off" },
   ];
+  const inherited: (typeof overrideOptions)[number] = {
+    value: "enabled",
+    label: `On · ${form.toolDefaultPermission === "always_ask" ? "Ask first" : "Allow"}`,
+  };
   const setOverride = (name: string, v: ToolOverride) => {
     const next = { ...form.toolOverrides };
     if (v === "default") delete next[name];
@@ -141,7 +144,7 @@ export function ToolsSection({ form, setForm }: { form: FormState; setForm: Form
                     aria-label={`Permission for ${bt.name}`}
                     value={current}
                     onValueChange={(v) => setOverride(bt.name, v)}
-                    options={overrideOptions}
+                    options={current === "enabled" ? [inherited, ...overrideOptions] : overrideOptions}
                     size="sm"
                     // Tools on the default stay quiet; an exception keeps the
                     // control's edge, so overrides stand out when scanning.
@@ -292,15 +295,18 @@ export function AppsSection({
       setSavingComposioKey(false);
     }
   };
-  const { data: catalogRes, isLoading: catalogLoading } = useApiQuery<ComposioToolkitCatalogResponse>(
-    "/v1/composio/toolkits?limit=500",
-    undefined,
-    { enabled: composioConfigured },
-  );
-  const catalogEntries = useMemo(() => composioEntriesFromCatalog(catalogRes), [catalogRes]);
-  const filtered = useMemo(() => filterComposioEntries(catalogEntries, search), [catalogEntries, search]);
-  const loading = composioStatusLoading || (composioConfigured && catalogLoading);
+  const catalog = useComposioCatalog({ enabled: composioConfigured, search });
+  const searching = !!search.trim();
+  // An app picked from a later page or a search stays listed, so it can be taken off again.
+  const filtered = useMemo(() => {
+    if (searching) return catalog.entries;
+    const listed = new Set(catalog.entries.map((e) => e.slug));
+    const picked = form.composioToolkits.filter((slug) => !listed.has(slug)).map((slug) => ({ slug }));
+    return [...composioEntriesFromCatalog({ items: picked }, []), ...catalog.entries];
+  }, [catalog.entries, form.composioToolkits, searching]);
+  const loading = composioStatusLoading || catalog.isLoading;
   const selectedCount = form.composioToolkits.length;
+  const shown = catalog.entries.length.toLocaleString();
 
   return (
     <FormSection
@@ -378,9 +384,22 @@ export function AppsSection({
       {composioConfigured && !loading && (
         <>
           <p className="text-xs text-fg-subtle" aria-live="polite">
-            {selectedCount} selected · {catalogEntries.length} available
-            {search.trim() ? ` · ${filtered.length} match "${search.trim()}"` : ""}
+            {selectedCount} selected · {catalog.hasMore ? `${shown} of ${catalog.total.toLocaleString()}` : shown}{" "}
+            {searching ? `match "${search.trim()}"` : "available"}
           </p>
+          {catalog.error != null && (
+            <Callout
+              tone="warning"
+              title="The full catalog could not be loaded"
+              action={
+                <Button type="button" variant="outline" size="sm" onClick={catalog.retry}>
+                  Try again
+                </Button>
+              }
+            >
+              {searching ? "Only the apps loaded so far were searched." : "Showing the apps loaded so far."}
+            </Callout>
+          )}
           {filtered.length === 0 ? (
             <EmptyState
               variant="plain"
@@ -465,6 +484,11 @@ export function AppsSection({
               })}
             </div>
           )}
+          {catalog.hasMore && (
+            <Button type="button" variant="outline" size="sm" className="self-center" onClick={catalog.loadMore} loading={catalog.isLoadingMore}>
+              Load more
+            </Button>
+          )}
         </>
       )}
     </FormSection>
@@ -494,12 +518,19 @@ export function McpSection({
   addMcpFromRegistry,
   updateMcp,
   removeMcp,
+  problems,
+  checks,
 }: {
   form: FormState;
   addMcp: () => void;
   addMcpFromRegistry: (entry: McpRegistryEntry) => void;
   updateMcp: (i: number, field: keyof McpEntry, val: string) => void;
   removeMcp: (i: number) => void;
+  /** Per server, what keeps it from being saved. */
+  problems: Array<{ name?: string; url?: string } | null>;
+  /** How often saving was stopped by one. Nothing is marked before that, so
+   *  a server is not called wrong while it is still being typed. */
+  checks: number;
 }) {
   const [pickerOpen, setPickerOpen] = useState(false);
   // One server is open for editing at a time. A server added by URL has
@@ -511,6 +542,13 @@ export function McpSection({
     if (n > count.current && !form.mcpServers[n - 1]?.url) setOpen(n - 1);
     count.current = n;
   }, [form.mcpServers]);
+  const shown = checks > 0 ? problems : [];
+  // Saving was stopped: open the first server that needs something.
+  useEffect(() => {
+    const first = checks > 0 ? problems.findIndex(Boolean) : -1;
+    if (first >= 0) setOpen(first);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [checks]);
   const addButtons = (size: "sm" | "default") => (
     <>
       <Popover open={pickerOpen} onOpenChange={setPickerOpen}>
@@ -613,7 +651,7 @@ export function McpSection({
                 {isOpen && (
                   <div className="animate-fade-in space-y-4 border-t border-border bg-bg-inset/60 px-3.5 pt-3.5 pb-4">
                     <div className="grid grid-cols-[minmax(0,1fr)_8rem] gap-3">
-                      <Field label="Name" hint="How the agent refers to it. Lowercase, no spaces.">
+                      <Field label="Name" hint="How the agent refers to it. Lowercase, no spaces." error={shown[i]?.name}>
                         <Input
                           id={`mcp-name-${i}`}
                           value={mcp.name}
@@ -627,7 +665,7 @@ export function McpSection({
                         <PickSelect value={mcp.type} onValueChange={(v) => updateMcp(i, "type", v)} options={TRANSPORT_OPTIONS} />
                       </Field>
                     </div>
-                    <Field label="URL">
+                    <Field label="URL" error={shown[i]?.url}>
                       <Input
                         id={`mcp-url-${i}`}
                         value={mcp.url}

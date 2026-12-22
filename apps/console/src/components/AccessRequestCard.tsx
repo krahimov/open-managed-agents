@@ -7,7 +7,7 @@ import { Button } from "@/components/ui/button";
 
 import { useApi } from "../lib/api";
 import type { Event } from "../lib/events";
-import { openOAuthPopup, subscribeOAuthMessages } from "../lib/oauth-popup";
+import { isOAuthFlowResult, newOAuthFlowId, openOAuthPopup, subscribeOAuthMessages } from "../lib/oauth-popup";
 import { useQuietQuery } from "../lib/useApiQuery";
 import type { SessionRecord } from "../types/session";
 import { EventCard } from "./EventCard";
@@ -140,6 +140,17 @@ export function AccessRequestCard({
   /** Vault the Composio account landed in — needed post-OAuth to graft the
    *  connection onto the session's agent (tool-router server + vault link). */
   const vaultIdRef = useRef<string | null>(null);
+  /** The Composio account this card's sign-in creates: only that one counts
+   *  as connected, not an older account of the same app. */
+  const accountIdRef = useRef<string | null>(null);
+  /** The sign-ins started from this card (a retry does not disown the
+   *  window opened before it). */
+  const flowsRef = useRef(new Set<string>());
+  const popupRef = useRef<Window | null>(null);
+  /** The sign-in window is gone, or a provider cut our link to it (COOP
+   *  makes an open window read as closed). Either way the card offers the
+   *  button again and still listens for the result. */
+  const [windowGone, setWindowGone] = useState(false);
 
   // Durable state wins over local popup bookkeeping: once the server has
   // written system.access_granted for this request, the card reads as
@@ -153,9 +164,20 @@ export function AccessRequestCard({
 
   useEffect(() => {
     if (status !== "connecting") return;
+    const check = window.setInterval(() => {
+      if (popupRef.current?.closed) setWindowGone(true);
+    }, 500);
+    return () => window.clearInterval(check);
+  }, [status]);
+
+  useEffect(() => {
+    if (status !== "connecting") return;
     const complete = async (opts: { grantRecorded?: boolean } = {}) => {
       if (notifiedRef.current) return;
       notifiedRef.current = true;
+      // From here on the window closing is expected.
+      popupRef.current = null;
+      setWindowGone(false);
       // Graft the connection onto the session's AGENT (tool-router
       // mcp_server + vault link + toolkit list). Without this, an agent
       // created with no Composio wiring never sees the toolkit's tools —
@@ -169,7 +191,11 @@ export function AccessRequestCard({
             `/v1/sessions/${sessionId}/composio/graft`,
             {
               method: "POST",
-              body: JSON.stringify({ toolkit: service, vault_id: vaultIdRef.current }),
+              body: JSON.stringify({
+                toolkit: service,
+                vault_id: vaultIdRef.current,
+                connected_account_id: accountIdRef.current ?? undefined,
+              }),
               silentErrors: true,
             },
           );
@@ -226,6 +252,7 @@ export function AccessRequestCard({
             type?: string;
             toolkit?: string;
             error?: string;
+            flow_id?: string | null;
             request_id?: string | null;
             grant_recorded?: boolean;
             message?: string;
@@ -234,21 +261,17 @@ export function AccessRequestCard({
           }
         | null
         | undefined;
-      if (data?.type === "composio_auth_complete") {
-        if (data.toolkit && data.toolkit.toLowerCase() !== service) return;
+      if (!data || !isOAuthFlowResult(data, flowsRef.current, ev.request_id)) return;
+      if (data.type === "composio_auth_complete") {
         if (data.error) {
           setStatus("error");
           setError(withReason(`${serviceLabel} did not complete the sign-in`, new Error(data.error)));
           return;
         }
         void complete();
-      } else if (data?.type === "oauth_complete") {
-        // Only THIS request's completion. Older callback pages carry no
-        // request_id; those are accepted to stay compatible. Without the
-        // check every connecting card completed on ANY popup finishing.
-        if (data.request_id && ev.request_id && data.request_id !== ev.request_id) return;
+      } else if (data.type === "oauth_complete") {
         void complete({ grantRecorded: data.grant_recorded === true });
-      } else if (data?.type === "oauth_error") {
+      } else if (data.type === "oauth_error") {
         if (data.code === "oauth_app_required" && data.provider) {
           // Not a failure to retry: the provider needs its one-time app.
           setAppReq(data.provider);
@@ -306,7 +329,7 @@ export function AccessRequestCard({
       // Best effort; the key is saved either way.
       await api(`/v1/sessions/${sessionId}/access/attach`, {
         method: "POST",
-        body: JSON.stringify({ service, vault_id: vault.id, mcp_server_url: ev.mcp_server_url }),
+        body: JSON.stringify({ service, vault_id: vault.id, mcp_server_url: ev.mcp_server_url, request_id: ev.request_id }),
         silentErrors: true,
       }).catch(() => {});
       notifiedRef.current = true;
@@ -338,6 +361,9 @@ export function AccessRequestCard({
 
   const connect = async () => {
     setError(null);
+    setWindowGone(false);
+    const flow = newOAuthFlowId();
+    flowsRef.current.add(flow);
     if (isMcpOauth) {
       // Open the window inside the click (popup blockers); openOAuthPopup
       // finds it by name and points it at the provider once the vault and
@@ -349,6 +375,7 @@ export function AccessRequestCard({
         setError(POPUP_BLOCKED);
         return;
       }
+      popupRef.current = held;
       setStatus("connecting");
       try {
         // Direct MCP server the agent already carries in its harness — run
@@ -359,12 +386,15 @@ export function AccessRequestCard({
           vault_id: vault.id,
           redirect_uri: window.location.href,
           service,
+          flow,
         });
         // The callback then records the grant on the session itself (and
         // grafts the vault onto the agent); the browser handoff is cosmetic.
         if (sessionId) params.set("session_id", sessionId);
         if (ev.request_id) params.set("request_id", ev.request_id);
-        if (!openOAuthPopup(params, name, MCP_POPUP)) throw new Error(POPUP_BLOCKED);
+        const popup = openOAuthPopup(params, name, MCP_POPUP);
+        if (!popup) throw new Error(POPUP_BLOCKED);
+        popupRef.current = popup;
       } catch (err) {
         held.close();
         setStatus("error");
@@ -376,19 +406,21 @@ export function AccessRequestCard({
     // point it at the provider once the link endpoint answers.
     setStatus("connecting");
     const popup = window.open("", `composio-${service}`, COMPOSIO_POPUP);
+    popupRef.current = popup;
     try {
       const vault = await ensureVault();
       vaultIdRef.current = vault.id;
-      const callbackUrl = `${window.location.origin}/composio/callback?toolkit=${encodeURIComponent(service)}`;
-      const link = await api<{ redirect_url: string }>(
+      const callbackUrl = `${window.location.origin}/composio/callback?toolkit=${encodeURIComponent(service)}&flow=${flow}`;
+      const link = await api<{ redirect_url: string; connected_account_id?: string }>(
         `/v1/vaults/${vault.id}/credentials/composio_accounts/link`,
         {
           method: "POST",
           body: JSON.stringify({ toolkit: service, callback_url: callbackUrl }),
         },
       );
+      accountIdRef.current = link.connected_account_id ?? null;
       if (popup) popup.location.href = link.redirect_url;
-      else window.open(link.redirect_url, `composio-${service}`, COMPOSIO_POPUP);
+      else popupRef.current = window.open(link.redirect_url, `composio-${service}`, COMPOSIO_POPUP);
     } catch (err) {
       popup?.close();
       setStatus("error");
@@ -494,7 +526,7 @@ export function AccessRequestCard({
               <Link to="/integrations/apps">Connect Composio first</Link>
             </Button>
           ) : (
-            <Button size="sm" onClick={() => void connect()} loading={connecting} loadingLabel={`Waiting for ${app.label}…`}>
+            <Button size="sm" onClick={() => void connect()} loading={connecting && !windowGone} loadingLabel={`Waiting for ${app.label}…`}>
               Connect {app.label}
             </Button>
           )
@@ -523,6 +555,11 @@ export function AccessRequestCard({
         )}
         {needsAppSetup && appReq && (
           <OAuthAppSetupPanel requirement={appReq} saving={savingApp} onSave={saveOAuthApp} />
+        )}
+        {connecting && windowGone && (
+          <p role="status" className="text-small text-fg-muted">
+            The sign-in window looks closed. If it is still open, finish there. Otherwise, connect again.
+          </p>
         )}
         {error && (
           <p role="alert" className="text-small text-danger">

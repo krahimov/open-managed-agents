@@ -701,7 +701,9 @@ export function buildConversation(events: Event[], opts: { running?: boolean } =
               ? confirmation.result === "deny"
                 ? "denied"
                 : "allowed"
-              : asks && result
+              : // Its answer is not in this log, but it ran. An error may be the
+                // runtime refusing the call without asking anyone.
+                asks && result && !isError
                 ? "allowed"
                 : undefined,
           denyMessage: confirmation?.message,
@@ -873,7 +875,10 @@ export interface SessionUsage {
   outputTokens: number;
   cacheReadTokens: number;
   cacheWriteTokens: number;
+  /** Every call the model was asked for, whether or not it reported an end. */
   modelCalls: number;
+  /** Of those, the ones with no end in the log: cut off, or still going. */
+  openModelCalls: number;
   toolCalls: number;
   toolErrors: number;
   turns: number;
@@ -883,6 +888,25 @@ export interface SessionUsage {
   lastEventAt: number | null;
 }
 
+/**
+ * Model calls in a log. A call is a start and an end; one cut off by a crash
+ * or a lost sandbox leaves only the start, and was still made.
+ */
+export function countModelCalls(events: Event[]): { modelCalls: number; openModelCalls: number } {
+  const starts = events.filter((e) => e.type === "span.model_request_start");
+  const ends = events.filter((e) => e.type === "span.model_request_end");
+  const startIds = new Set(starts.map((e) => e.id ?? (e.data as { id?: string } | undefined)?.id));
+  const closed = ends.filter((e) => {
+    const id =
+      (e as { model_request_start_id?: string }).model_request_start_id ??
+      (e.data as { model_request_start_id?: string } | undefined)?.model_request_start_id;
+    // Older ends name no start: each one closes one.
+    return !id || startIds.has(id);
+  }).length;
+  const openModelCalls = Math.max(0, starts.length - closed);
+  return { modelCalls: ends.length + openModelCalls, openModelCalls };
+}
+
 /** Totals read straight off the event log (model usage rides on span ends). */
 export function summarizeUsage(events: Event[]): SessionUsage {
   const u: SessionUsage = {
@@ -890,7 +914,7 @@ export function summarizeUsage(events: Event[]): SessionUsage {
     outputTokens: 0,
     cacheReadTokens: 0,
     cacheWriteTokens: 0,
-    modelCalls: 0,
+    ...countModelCalls(events),
     toolCalls: 0,
     toolErrors: 0,
     turns: 0,
@@ -908,7 +932,6 @@ export function summarizeUsage(events: Event[]): SessionUsage {
       const usage =
         (e as { model_usage?: Record<string, number> }).model_usage ??
         (e.data as { model_usage?: Record<string, number> } | undefined)?.model_usage;
-      u.modelCalls += 1;
       if (usage) {
         const cacheRead = usage.cache_read_input_tokens ?? 0;
         const cacheWrite = usage.cache_creation_input_tokens ?? 0;

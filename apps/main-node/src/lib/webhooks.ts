@@ -20,9 +20,9 @@
  */
 
 import { createHmac, randomBytes, timingSafeEqual } from "node:crypto";
-import { isIP } from "node:net";
 import { lookup } from "node:dns/promises";
 import { nanoid } from "nanoid";
+import { isPrivateOrReservedIp } from "@open-managed-agents/shared";
 import type { SqlClient } from "@open-managed-agents/sql-client";
 import type { SessionEvent } from "@open-managed-agents/api-types";
 import type { WebCryptoAesGcm } from "@open-managed-agents/integrations-adapters-node";
@@ -273,26 +273,15 @@ export function verifyWebhook(
 
 // ─── SSRF guard ───────────────────────────────────────────────────────────
 
-function isPrivateIp(ip: string): boolean {
-  if (ip === "::1") return true;
-  const v4 = ip.replace(/^::ffff:/, "");
-  if (isIP(v4) === 4) {
-    const [a, b] = v4.split(".").map(Number);
-    return (
-      a === 127 || a === 10 || a === 0 ||
-      (a === 172 && b >= 16 && b <= 31) ||
-      (a === 192 && b === 168) ||
-      (a === 169 && b === 254)
-    );
-  }
-  return /^f[cd]/i.test(ip) || /^fe80/i.test(ip);
-}
-
 /** Shared SSRF gate: https-only public hosts (every resolved address must be
  *  non-private). Also used by the skills import path — user-supplied URLs
  *  must never read internal services. WEBHOOKS_ALLOW_PRIVATE=1 is the local-
  *  dev escape hatch for both consumers. */
-export async function publicUrlAllowed(raw: string): Promise<boolean> {
+export async function publicUrlAllowed(
+  raw: string,
+  /** Test seam. */
+  resolve: (hostname: string) => Promise<Array<{ address: string }>> = (hostname) => lookup(hostname, { all: true }),
+): Promise<boolean> {
   let u: URL;
   try {
     u = new URL(raw);
@@ -303,8 +292,8 @@ export async function publicUrlAllowed(raw: string): Promise<boolean> {
   if (process.env.WEBHOOKS_ALLOW_PRIVATE === "1") return true;
   if (u.protocol !== "https:") return false;
   try {
-    const addrs = await lookup(u.hostname, { all: true });
-    return addrs.length > 0 && addrs.every((a) => !isPrivateIp(a.address));
+    const addrs = await resolve(u.hostname);
+    return addrs.length > 0 && addrs.every((a) => !isPrivateOrReservedIp(a.address));
   } catch {
     return false;
   }

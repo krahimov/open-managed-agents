@@ -26,11 +26,9 @@ import { PROVIDERS, ProviderMark, type ProviderId } from "../integrations/compon
 import { useApi } from "../lib/api";
 import { plural } from "../lib/format";
 import { useApiQuery } from "../lib/useApiQuery";
+import { useComposioCatalog } from "../lib/useComposioCatalog";
 import {
-  composioEntriesFromCatalog,
   composioLogoUrl,
-  filterComposioEntries,
-  type ComposioToolkitCatalogResponse,
   type ComposioIntegrationEntry,
   type ComposioStatusResponse,
 } from "../lib/composio-integrations";
@@ -100,37 +98,29 @@ export function IntegrationsApps() {
     }
   };
 
-  const {
-    data: catalogRes,
-    isLoading: catalogLoading,
-    error: catalogError,
-    refetch: refetchCatalog,
-  } = useApiQuery<ComposioToolkitCatalogResponse>("/v1/composio/toolkits?limit=500", undefined, {
-    enabled: composioConfigured,
-  });
   const [connecting, setConnecting] = useState<string | null>(null);
   const [search, setSearch] = useState("");
   const [category, setCategory] = useState("all");
-  const composioLoading = composioStatusLoading || (composioConfigured && catalogLoading);
+  const catalog = useComposioCatalog({ enabled: composioConfigured, search, category: category === "all" ? "" : category });
+  const composioLoading = composioStatusLoading || catalog.isLoading;
 
   const activeVaults = useMemo(() => (vaultsRes?.data ?? []).filter((v) => !v.archived_at), [vaultsRes]);
-  const catalogEntries = useMemo(() => composioEntriesFromCatalog(catalogRes), [catalogRes]);
 
   const categories = useMemo(() => {
-    const seen = [...new Set(catalogEntries.map((e) => e.category))];
     const rank = (c: string) => (CATEGORY_ORDER.includes(c) ? CATEGORY_ORDER.indexOf(c) : CATEGORY_ORDER.length);
-    return seen.sort((a, b) => rank(a) - rank(b) || a.localeCompare(b));
-  }, [catalogEntries]);
-
-  const filtered = useMemo(() => {
-    const bySearch = filterComposioEntries(catalogEntries, search);
-    return category === "all" ? bySearch : bySearch.filter((e) => e.category === category);
-  }, [catalogEntries, search, category]);
+    return [...catalog.categories].sort((a, b) => rank(a) - rank(b) || a.localeCompare(b));
+  }, [catalog.categories]);
+  const filtered = catalog.entries;
 
   const grouped = useMemo(() => {
     const map = new Map<string, ComposioIntegrationEntry[]>();
     for (const c of categories) map.set(c, []);
-    for (const e of filtered) map.get(e.category)?.push(e);
+    for (const e of filtered) {
+      const list = map.get(e.category);
+      // A search can find an app whose category no loaded page has named yet.
+      if (list) list.push(e);
+      else map.set(e.category, [e]);
+    }
     return [...map.entries()].filter(([, list]) => list.length > 0);
   }, [categories, filtered]);
 
@@ -164,7 +154,7 @@ export function IntegrationsApps() {
   };
 
   const showForm = !composioStatusLoading && (!composioConfigured || showKeyForm);
-  const filtering = !!search || category !== "all";
+  const counted = catalog.hasMore ? `${filtered.length.toLocaleString()} of ${plural(catalog.total, "app")}` : plural(filtered.length, "app");
 
   return (
     <Page
@@ -287,20 +277,20 @@ export function IntegrationsApps() {
                   </PopoverContent>
                 </FilterChip>
               }
-              summary={composioLoading ? undefined : filtering ? `${filtered.length} of ${plural(catalogEntries.length, "app")}` : plural(catalogEntries.length, "app")}
+              summary={composioLoading ? undefined : counted}
             />
 
-            {catalogError != null && (
+            {catalog.error != null && (
               <Callout
                 tone="warning"
                 title="The full catalog could not be loaded"
                 action={
-                  <Button variant="outline" size="sm" onClick={() => void refetchCatalog()}>
+                  <Button variant="outline" size="sm" onClick={() => catalog.retry()}>
                     Try again
                   </Button>
                 }
               >
-                Showing the most used apps for now.
+                {search.trim() || category !== "all" ? "Only the apps loaded so far were searched." : "Showing the apps loaded so far."}
               </Callout>
             )}
 
@@ -368,6 +358,14 @@ export function IntegrationsApps() {
                     </ul>
                   </section>
                 ))}
+                {catalog.hasMore && (
+                  <div className="flex flex-wrap items-center justify-center gap-3">
+                    <span className="text-small text-fg-muted">{counted}</span>
+                    <Button variant="outline" onClick={catalog.loadMore} loading={catalog.isLoadingMore}>
+                      Load more
+                    </Button>
+                  </div>
+                )}
               </div>
             )}
           </div>

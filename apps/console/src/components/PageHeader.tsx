@@ -84,16 +84,17 @@ function PageHeaderPortal({
           <div
             className={cn(
               column.inner,
-              "flex items-center gap-4 pb-3",
+              // Actions that do not fit beside the title take the next line, whole.
+              "flex flex-wrap items-center gap-x-4 gap-y-3 pb-3",
               // No breadcrumb bar above (top-level page): the title needs air.
               "pt-7 group-data-[topbar=true]/panel:pt-1.5",
             )}
           >
-            <div className="min-w-0 flex-1">
+            <div className="min-w-0 flex-1 basis-56">
               {title && <h1 className="truncate text-h1 text-fg">{title}</h1>}
               {subtitle && <p className="mt-1 max-w-[72ch] text-sm text-fg-muted">{subtitle}</p>}
             </div>
-            {actions && <div className="flex shrink-0 items-center gap-2">{actions}</div>}
+            {actions && <div className="flex min-w-0 flex-wrap items-center gap-2">{actions}</div>}
           </div>
         </div>
       )}

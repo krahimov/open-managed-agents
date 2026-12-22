@@ -12,7 +12,8 @@ import { formatCompact, formatCost } from "../lib/format";
 import { useServerFeature } from "../lib/server-features";
 import { HARNESS_AGENT_BUILDER_PROMPT, HARNESS_AGENT_BUILDER_SKILL } from "../lib/harness-agent-builder-skill";
 import type { ComposeIntent } from "../lib/shell-events";
-import { usageWindow, utcDayKey } from "../lib/usage-window";
+import { utcDayKey } from "../lib/usage-window";
+import { useUsageReport } from "../lib/useUsageReport";
 import { useApiQuery } from "../lib/useApiQuery";
 
 import { buildOperationsView } from "../components/operations/model";
@@ -187,9 +188,7 @@ export function Dashboard() {
   // ── the last 30 days: the window and the numbers the Usage page shows ──
   // Only where the server keeps usage; elsewhere the section is left out.
   const usageOn = useServerFeature("usage");
-  const win = useMemo(() => usageWindow(WINDOW_DAYS), []);
-  const usage = useApiQuery<UsageReport>(usageOn ? "/v1/usage" : null, win.params, { staleTime: 60_000 });
-  const before = useApiQuery<UsageReport>(usageOn ? "/v1/usage" : null, win.previousParams, { staleTime: 5 * 60_000 });
+  const { current: usage, previous: before, dayKeys } = useUsageReport(WINDOW_DAYS, { enabled: usageOn, staleTime: 60_000 });
   const totals = usage.data?.totals;
   const prev = before.data?.totals;
   const series = useMemo(() => {
@@ -208,11 +207,11 @@ export function Dashboard() {
     // A trend needs something in it: a flat line under "$0.00" says nothing.
     const spark = (values: number[]) => (values.some((v) => v > 0) ? values : undefined);
     return {
-      cost: spark(win.dayKeys.map((d) => cost.get(d) ?? 0)),
-      tokens: spark(win.dayKeys.map((d) => tokens.get(d) ?? 0)),
-      sessions: spark(win.dayKeys.map((d) => started.get(d) ?? 0)),
+      cost: spark(dayKeys.map((d) => cost.get(d) ?? 0)),
+      tokens: spark(dayKeys.map((d) => tokens.get(d) ?? 0)),
+      sessions: spark(dayKeys.map((d) => started.get(d) ?? 0)),
     };
-  }, [usage.data, sessions, win]);
+  }, [usage.data, sessions, dayKeys]);
   const uncachedPrice = totals ? totals.cost_usd + totals.cache_savings_usd : 0;
   const savedShare = totals && uncachedPrice > 0 ? totals.cache_savings_usd / uncachedPrice : 0;
   const noUsage = !!totals && totals.calls === 0;

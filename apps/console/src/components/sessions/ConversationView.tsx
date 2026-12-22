@@ -931,7 +931,7 @@ const ERROR_TITLES: Record<string, string> = {
 /**
  * A failed turn. Leads with the cause in plain words and what to do next
  * (lib/failures.ts); the provider's exact response is folded under
- * "Provider response". The same failure reads the same on Operations.
+ * "Provider response" or "Error details". The same failure reads the same on Operations.
  */
 function ErrorCard({ block, ops }: { block: Extract<Block, { kind: "error" }>; ops: SessionOperations }) {
   const [confirm, setConfirm] = useState(false);
@@ -974,7 +974,7 @@ function ErrorCard({ block, ops }: { block: Extract<Block, { kind: "error" }>; o
                 {reading.next}
               </p>
             )}
-            {reading.raw && <ProviderResponse>{reading.raw}</ProviderResponse>}
+            {reading.raw && <ProviderResponse label={reading.rawLabel}>{reading.raw}</ProviderResponse>}
           </>
         ) : undefined}
       </EventCard>

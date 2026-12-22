@@ -13,6 +13,7 @@
 
 import {
   generateMemoryId,
+  generateMemoryVersionId,
 } from "@open-managed-agents/shared";
 import type {
   BlobMetadata,
@@ -28,6 +29,7 @@ import type {
   NewMemoryStoreInput,
   NewMemoryVersionInput,
 } from "./ports";
+import { memoryPathSpellings } from "./paths";
 import { MemoryStoreService } from "./service";
 import type { Actor, MemoryRow, MemoryStoreRow, MemoryVersionRow } from "./types";
 
@@ -188,10 +190,15 @@ export class InMemoryMemoryRepo implements MemoryRepo {
   }
 
   async findByPath(storeId: string, path: string): Promise<MemoryRow | null> {
-    for (const m of this.byId.values()) {
-      if (m.store_id === storeId && m.path === path) return toRow(m);
-    }
-    return null;
+    return (await this.findAllByPath(storeId, path))[0] ?? null;
+  }
+
+  async findAllByPath(storeId: string, path: string): Promise<MemoryRow[]> {
+    const spellings = memoryPathSpellings(path);
+    return Array.from(this.byId.values())
+      .filter((m) => m.store_id === storeId && spellings.includes(m.path))
+      .sort((a, b) => Number(b.path === path) - Number(a.path === path))
+      .map(toRow);
   }
 
   async findById(storeId: string, memoryId: string): Promise<MemoryRow | null> {
@@ -202,7 +209,12 @@ export class InMemoryMemoryRepo implements MemoryRepo {
   async list(storeId: string, opts: { pathPrefix?: string }): Promise<MemoryRow[]> {
     return Array.from(this.byId.values())
       .filter((m) => m.store_id === storeId)
-      .filter((m) => !opts.pathPrefix || m.path.startsWith(opts.pathPrefix))
+      .filter(
+        (m) =>
+          !opts.pathPrefix ||
+          opts.pathPrefix === "/" ||
+          memoryPathSpellings(opts.pathPrefix).some((prefix) => m.path.startsWith(prefix)),
+      )
       .sort((a, b) => a.path.localeCompare(b.path))
       .map(toRow);
   }
@@ -219,10 +231,15 @@ export class InMemoryMemoryRepo implements MemoryRepo {
     content: string;
     memoryId?: string;
   }): Promise<{ wrote: boolean; row: MemoryRow | null }> {
-    const existing = await this.findByPath(input.storeId, input.path);
-    if (existing && existing.etag === input.etag) return { wrote: false, row: existing };
-    if (existing) {
-      const row = await this.updateWithVersion(
+    const rows = await this.findAllByPath(input.storeId, input.path);
+    let wrote = false;
+    for (const existing of rows) {
+      if (existing.etag === input.etag) continue;
+      if (existing.content_sha256 === input.contentSha256) {
+        this.byId.get(existing.id)!.etag = input.etag;
+        continue;
+      }
+      await this.updateWithVersion(
         existing.id,
         {
           contentSha256: input.contentSha256,
@@ -231,11 +248,11 @@ export class InMemoryMemoryRepo implements MemoryRepo {
           updatedAt: input.nowMs,
         },
         {
-          id: input.versionId,
+          id: wrote ? generateMemoryVersionId() : input.versionId,
           memoryId: existing.id,
           storeId: input.storeId,
           operation: "modified",
-          path: input.path,
+          path: existing.path,
           content: input.content,
           contentSha256: input.contentSha256,
           sizeBytes: input.sizeBytes,
@@ -243,8 +260,9 @@ export class InMemoryMemoryRepo implements MemoryRepo {
           createdAt: input.nowMs,
         },
       );
-      return { wrote: true, row };
+      wrote = true;
     }
+    if (rows.length > 0) return { wrote, row: await this.findById(input.storeId, rows[0].id) };
     const memoryId = input.memoryId ?? generateMemoryId();
     const row = await this.createWithVersion(
       {
@@ -276,25 +294,29 @@ export class InMemoryMemoryRepo implements MemoryRepo {
   async deleteFromEvent(input: {
     storeId: string;
     path: string;
+    observed?: MemoryRow[];
     actor: Actor;
     nowMs: number;
     versionId: string;
   }): Promise<{ wrote: boolean }> {
-    const existing = await this.findByPath(input.storeId, input.path);
-    if (!existing) return { wrote: false };
-    await this.deleteWithVersion(existing.id, {
-      id: input.versionId,
-      memoryId: existing.id,
-      storeId: input.storeId,
-      operation: "deleted",
-      path: input.path,
-      content: "",
-      contentSha256: existing.content_sha256,
-      sizeBytes: existing.size_bytes,
-      actor: input.actor,
-      createdAt: input.nowMs,
-    });
-    return { wrote: true };
+    let wrote = false;
+    for (const row of input.observed ?? (await this.findAllByPath(input.storeId, input.path))) {
+      if (this.byId.get(row.id)?.etag !== row.etag) continue;
+      await this.deleteWithVersion(row.id, {
+        id: wrote ? generateMemoryVersionId() : input.versionId,
+        memoryId: row.id,
+        storeId: input.storeId,
+        operation: "deleted",
+        path: row.path,
+        content: "",
+        contentSha256: row.content_sha256,
+        sizeBytes: row.size_bytes,
+        actor: input.actor,
+        createdAt: input.nowMs,
+      });
+      wrote = true;
+    }
+    return { wrote };
   }
 
   // ── helpers used by InMemoryStoreRepo for cascade delete ──

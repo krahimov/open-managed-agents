@@ -15,6 +15,11 @@ describe("session OAuth", () => {
     expect(frozen.mcp_servers).toEqual([]);
     expect([...vaultByUrl]).toEqual([[url, "new"]]);
   });
+  it("gives the asking conversation an API key saved on its card", () => {
+    const { agent, vaultByUrl } = sessionOAuth(frozen, [{ ...req, auth_kind: "mcp_api_key" }, grant]);
+    expect(agent.mcp_servers).toEqual([{ name: "slack", type: "url", url }]);
+    expect([...vaultByUrl]).toEqual([[url, "v"]]);
+  });
   it("does not overwrite an existing server or its policy", () => {
     const { agent } = sessionOAuth(frozen, [req, grant]);
     expect(sessionOAuth(agent, [req, grant]).agent).toBe(agent);

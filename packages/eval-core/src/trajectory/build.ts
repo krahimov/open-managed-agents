@@ -60,21 +60,29 @@ function deriveOutcome(events: StoredEvent[], status: string | undefined): Traje
   //   session.status_terminated  → interrupted (operator/user-driven stop;
   //                                NOT a hard failure — distinct from
   //                                session.error which fires on real errors)
-  //   session.status_idle        → success
+  //   session.status_idle        → success, unless the run it ends had an
+  //                                error or was interrupted: the runtime
+  //                                goes idle after those too
   //   anything else (still running or only saw status_running) → running
   //
   // "timeout" is NOT detectable from the event stream alone — wall-clock
   // / max-turn limits live in the eval-runner / outcome-evaluator layer.
   // Callers that own that signal (e.g. eval-runner) mutate
   // `trajectory.outcome = "timeout"` after this function returns.
+  let wentIdle = false;
   for (let i = events.length - 1; i >= 0; i--) {
     const t = events[i].type;
+    // How a sub-agent's thread ended is not how the session did.
+    const thread = (parseEventData(events[i]) as { session_thread_id?: string } | null)?.session_thread_id;
+    if (thread && thread !== "sthr_primary") continue;
     if (t === "session.error") return "failure";
     if (t === "user.interrupt") return "interrupted";
-    if (t === "session.status_terminated") return "interrupted";
-    if (t === "session.status_idle") return "success";
+    if (wentIdle && (t === "session.status_running" || t === "session.status_idle")) return "success";
+    if (t === "session.status_terminated") return wentIdle ? "success" : "interrupted";
+    if (t === "session.status_idle") wentIdle = true;
     if (t === "session.status_running") return "running";
   }
+  if (wentIdle) return "success";
   if (status === "running") return "running";
   return "running";
 }

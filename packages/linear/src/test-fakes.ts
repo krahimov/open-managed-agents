@@ -20,8 +20,8 @@ import type {
  * In-memory fake of LinearIssueSessionRepo. Backs both PAT-mode `claim`
  * (autopilot sweep) and webhook-mode two-phase claim. Mirrors the SQL/D1
  * adapter semantics: INSERT writes status='active' for `claim` (with
- * conflict-on-active gate), INSERT OR IGNORE writes status='pending' for
- * `claimPending`.
+ * conflict-on-active gate), `claimPending` writes status='pending' over
+ * nothing or over a failed or stale claim.
  */
 export class InMemoryLinearIssueSessionRepo implements LinearIssueSessionRepo {
   private rows = new Map<string, LinearIssueSession>();
@@ -79,7 +79,9 @@ export class InMemoryLinearIssueSessionRepo implements LinearIssueSessionRepo {
     nowMs: number;
   }): Promise<boolean> {
     const k = this.key(args.publicationId, args.issueId);
-    if (this.rows.has(k)) return false;
+    const existing = this.rows.get(k);
+    if (existing?.status === "active") return false;
+    if (existing?.status === "pending" && existing.createdAt >= args.nowMs - 60_000) return false;
     this.rows.set(k, {
       tenantId: args.tenantId,
       publicationId: args.publicationId,
@@ -89,6 +91,11 @@ export class InMemoryLinearIssueSessionRepo implements LinearIssueSessionRepo {
       createdAt: args.nowMs,
     });
     return true;
+  }
+
+  async forgetSession(publicationId: string, issueId: string, sessionId: string): Promise<void> {
+    const k = this.key(publicationId, issueId);
+    if (this.rows.get(k)?.sessionId === sessionId) this.rows.delete(k);
   }
 
   async fulfillPending(

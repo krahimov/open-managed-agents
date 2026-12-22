@@ -85,6 +85,16 @@ export class SqlGitHubIssueSessionRepo implements GitHubIssueSessionRepo {
     return (result.meta?.changes ?? 0) > 0;
   }
 
+  async forgetSession(publicationId: string, issueId: string, sessionId: SessionId): Promise<void> {
+    await this.db
+      .prepare(
+        `DELETE FROM github_issue_sessions
+         WHERE publication_id = ? AND issue_id = ? AND session_id = ?`,
+      )
+      .bind(publicationId, issueId, sessionId)
+      .run();
+  }
+
   async releasePending(publicationId: string, issueId: string): Promise<void> {
     await this.db
       .prepare(
