@@ -6,6 +6,7 @@ import {
   MemoryNotFoundError,
   MemoryPreconditionFailedError,
   MemoryStoreNotFoundError,
+  MemoryValidationError,
   type Actor,
   type WritePrecondition,
 } from "@open-managed-agents/memory-store";
@@ -43,6 +44,12 @@ function handle(err: unknown): Response {
   if (err instanceof MemoryPreconditionFailedError) {
     return new Response(JSON.stringify({ error: err.code, detail: err.message }), {
       status: 409,
+      headers: { "content-type": "application/json" },
+    });
+  }
+  if (err instanceof MemoryValidationError) {
+    return new Response(JSON.stringify({ error: err.message }), {
+      status: 400,
       headers: { "content-type": "application/json" },
     });
   }

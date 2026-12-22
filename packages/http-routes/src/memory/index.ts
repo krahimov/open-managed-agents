@@ -1,11 +1,21 @@
-// Memory store routes — REST CRUD on memory_stores + memories. Wraps
-// services.memory directly; identical behaviour on CF (R2 + D1) and
-// Node (LocalFs/S3 + SqlClient).
+// Memory store routes — REST CRUD on memory_stores + memories + versions.
+// Wraps services.memory directly. Mounted by main-node; the CF worker serves
+// the same surface from apps/main/src/routes/memory.ts.
 
-import { Hono } from "hono";
+import { Hono, type Context } from "hono";
 import type { RouteServicesArg } from "../types";
 import { resolveServices } from "../types";
-import { MemoryStoreNotFoundError } from "@open-managed-agents/memory-store";
+import {
+  MemoryBlobStoreError,
+  MemoryContentTooLargeError,
+  MemoryNotFoundError,
+  MemoryPreconditionFailedError,
+  MemoryStoreNotFoundError,
+  MemoryValidationError,
+  type Actor,
+  type MemoryVersionRow,
+  type WritePrecondition,
+} from "@open-managed-agents/memory-store";
 
 interface Vars {
   Variables: { tenant_id: string; user_id?: string };
@@ -15,8 +25,53 @@ export interface MemoryRoutesDeps {
   services: RouteServicesArg;
 }
 
+/** Same statuses as the CF routes. Anything unexpected stays a 500. */
+function errorResponse(c: Context, err: unknown): Response {
+  if (err instanceof MemoryStoreNotFoundError || err instanceof MemoryNotFoundError) {
+    return c.json({ error: err.message }, 404);
+  }
+  if (err instanceof MemoryPreconditionFailedError) {
+    return c.json({ error: err.code, detail: err.message }, 409);
+  }
+  if (err instanceof MemoryValidationError || err instanceof MemoryContentTooLargeError) {
+    return c.json({ error: err.message }, 400);
+  }
+  if (err instanceof MemoryBlobStoreError) {
+    console.error("memory_blob_store_error:", err.message, err.cause);
+    return c.json({ error: err.code, detail: "blob store unavailable; try again" }, 503);
+  }
+  throw err;
+}
+
+/** At most `depth` path segments below `prefix`. Notes are stored with and
+ *  without a leading slash, so it does not count on either side. */
+function withinDepth(path: string, prefix: string, depth: number): boolean {
+  const rest = path.replace(/^\//, "").slice(prefix.replace(/^\//, "").length);
+  return rest.split("/").filter(Boolean).length <= depth;
+}
+
+/** Actor nested the way the SDK types it. */
+function toApiVersion(v: MemoryVersionRow, opts: { content: boolean }) {
+  const { actor_type, actor_id, content, redacted, ...rest } = v;
+  return {
+    ...rest,
+    ...(opts.content ? { content: content ?? undefined } : {}),
+    path: v.path ?? undefined,
+    content_sha256: v.content_sha256 ?? undefined,
+    size_bytes: v.size_bytes ?? undefined,
+    actor: { type: actor_type, id: actor_id },
+    redacted: redacted || undefined,
+  };
+}
+
 export function buildMemoryRoutes(deps: MemoryRoutesDeps) {
   const app = new Hono<Vars>();
+  app.onError((err, c) => errorResponse(c, err));
+
+  const actorOf = (c: Context<Vars>): Actor => ({
+    type: "user",
+    id: c.var.user_id ?? c.var.tenant_id,
+  });
 
   app.post("/", async (c) => {
     const services = resolveServices(deps.services, c);
@@ -130,35 +185,33 @@ export function buildMemoryRoutes(deps: MemoryRoutesDeps) {
     if (!body.path || body.content === undefined) {
       return c.json({ error: "path and content are required" }, 400);
     }
-    try {
-      const row = await services.memory.writeByPath({
-        tenantId: c.var.tenant_id,
-        storeId: c.req.param("id"),
-        path: body.path,
-        content: body.content,
-        precondition: body.precondition,
-        actor: { type: "user", id: c.var.user_id ?? c.var.tenant_id },
-      });
-      return c.json(row, 201);
-    } catch (err) {
-      if (err instanceof MemoryStoreNotFoundError) return c.json({ error: "Memory store not found" }, 404);
-      return c.json({ error: (err as Error).message }, 400);
-    }
+    if (typeof body.content !== "string") return c.json({ error: "content must be a string" }, 400);
+    const row = await services.memory.writeByPath({
+      tenantId: c.var.tenant_id,
+      storeId: c.req.param("id"),
+      path: body.path,
+      content: body.content,
+      precondition: body.precondition,
+      actor: actorOf(c),
+    });
+    return c.json(row, 201);
   });
 
   app.get("/:id/memories", async (c) => {
     const services = resolveServices(deps.services, c);
-    try {
-      const rows = await services.memory.listMemories({
-        tenantId: c.var.tenant_id,
-        storeId: c.req.param("id"),
-        pathPrefix: c.req.query("path_prefix") ?? undefined,
-      });
-      return c.json({ data: rows });
-    } catch (err) {
-      if (err instanceof MemoryStoreNotFoundError) return c.json({ error: "Memory store not found" }, 404);
-      throw err;
-    }
+    const pathPrefix = c.req.query("path_prefix") ?? undefined;
+    const depth = parseInt(c.req.query("depth") ?? "", 10);
+    const rows = await services.memory.listMemories({
+      tenantId: c.var.tenant_id,
+      storeId: c.req.param("id"),
+      pathPrefix,
+    });
+    return c.json({
+      data:
+        pathPrefix && depth >= 0
+          ? rows.filter((m) => withinDepth(m.path, pathPrefix, depth))
+          : rows,
+    });
   });
 
   app.get("/:id/memories/:mid", async (c) => {
@@ -173,6 +226,104 @@ export function buildMemoryRoutes(deps: MemoryRoutesDeps) {
     });
     if (!row) return c.json({ error: "Memory not found" }, 404);
     return c.json(row);
+  });
+
+  app.on(["PUT", "POST"], "/:id", async (c) => {
+    const services = resolveServices(deps.services, c);
+    const body = await c.req.json<{ name?: string; description?: string | null }>();
+    return c.json(
+      await services.memory.updateStore({
+        tenantId: c.var.tenant_id,
+        storeId: c.req.param("id"),
+        name: body.name,
+        description: body.description,
+      }),
+    );
+  });
+
+  app.post("/:id/archive", async (c) => {
+    const services = resolveServices(deps.services, c);
+    return c.json(
+      await services.memory.archiveStore({
+        tenantId: c.var.tenant_id,
+        storeId: c.req.param("id"),
+      }),
+    );
+  });
+
+  app.delete("/:id", async (c) => {
+    const services = resolveServices(deps.services, c);
+    await services.memory.deleteStore({
+      tenantId: c.var.tenant_id,
+      storeId: c.req.param("id"),
+    });
+    return c.json({ type: "memory_store_deleted", id: c.req.param("id") });
+  });
+
+  app.on(["PATCH", "POST"], "/:id/memories/:mid", async (c) => {
+    const services = resolveServices(deps.services, c);
+    const body = await c.req.json<{
+      path?: string;
+      content?: string;
+      precondition?: WritePrecondition;
+    }>();
+    if (body.content !== undefined && typeof body.content !== "string") {
+      return c.json({ error: "content must be a string" }, 400);
+    }
+    return c.json(
+      await services.memory.updateById({
+        tenantId: c.var.tenant_id,
+        storeId: c.req.param("id"),
+        memoryId: c.req.param("mid"),
+        path: body.path,
+        content: body.content,
+        precondition: body.precondition,
+        actor: actorOf(c),
+      }),
+    );
+  });
+
+  app.delete("/:id/memories/:mid", async (c) => {
+    const services = resolveServices(deps.services, c);
+    await services.memory.deleteById({
+      tenantId: c.var.tenant_id,
+      storeId: c.req.param("id"),
+      memoryId: c.req.param("mid"),
+      expectedSha: c.req.query("expected_content_sha256") ?? undefined,
+      actor: actorOf(c),
+    });
+    return c.json({ type: "memory_deleted", id: c.req.param("mid") });
+  });
+
+  app.get("/:id/memory_versions", async (c) => {
+    const services = resolveServices(deps.services, c);
+    const versions = await services.memory.listVersions({
+      tenantId: c.var.tenant_id,
+      storeId: c.req.param("id"),
+      memoryId: c.req.query("memory_id") ?? undefined,
+    });
+    return c.json({ data: versions.map((v) => toApiVersion(v, { content: false })) });
+  });
+
+  app.get("/:id/memory_versions/:vid", async (c) => {
+    const services = resolveServices(deps.services, c);
+    const version = await services.memory.getVersion({
+      tenantId: c.var.tenant_id,
+      storeId: c.req.param("id"),
+      versionId: c.req.param("vid"),
+    });
+    if (!version) return c.json({ error: "Memory version not found" }, 404);
+    return c.json(toApiVersion(version, { content: true }));
+  });
+
+  app.post("/:id/memory_versions/:vid/redact", async (c) => {
+    const services = resolveServices(deps.services, c);
+    const version = await services.memory.redactVersion({
+      tenantId: c.var.tenant_id,
+      storeId: c.req.param("id"),
+      versionId: c.req.param("vid"),
+    });
+    return c.json(toApiVersion(version, { content: true }));
   });
 
   return app;
