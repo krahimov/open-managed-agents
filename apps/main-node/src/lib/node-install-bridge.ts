@@ -784,6 +784,7 @@ class InProcessSessionCreator implements SessionCreator {
     // metadata (publicationId, issueId, etc.) rides under metadata.linear /
     // .github / .slack — same shape CF passes through SessionDO.append.
     const userMsg = {
+      ...(event.id ? { id: event.id } : {}),
       type: "user.message",
       content: event.content,
       ...(event.metadata ? { metadata: event.metadata } : {}),

@@ -56,6 +56,9 @@ export interface LinearContainer extends Container {
  *  is unpublishing, must not bring the bot back. */
 const UNPUBLISHED_DURING_INSTALL =
   "this agent was unpublished before the install finished; publish it again to start over";
+/** How long a queued event waits for its issue's session. Longer than a claim
+ *  left by a dead process (60s) takes to expire. */
+const UNDELIVERED_RETRY_MS = 10 * 60_000;
 const OAUTH_STATE_TTL_SECONDS = 30 * 60; // 30 min — covers slow OAuth UX
 const PROVIDER_ID: ProviderId = "linear";
 
@@ -880,9 +883,11 @@ export class LinearProvider implements IntegrationProvider {
     );
   }
 
+  /** Returns null when no session took the event; the caller must not drop it. */
   private async dispatchEvent(
     publication: Publication,
     event: NormalizedWebhookEvent,
+    deliveryId: string,
   ): Promise<string | null> {
     // Look up the installation to find the vault holding the access token.
     const installation = await this.container.installations.get(publication.installationId);
@@ -902,6 +907,9 @@ export class LinearProvider implements IntegrationProvider {
     );
 
     const sessionEvent = {
+      // Two server processes overlap during a deploy and can both pick up
+      // this delivery; the id lets the session keep a single copy.
+      id: `sevt-linear-${deliveryId}`,
       type: "user.message" as const,
       content: [
         {
@@ -920,9 +928,9 @@ export class LinearProvider implements IntegrationProvider {
       // + AppUserNotification fire concurrently for the same description-@)
       // has just won the (publication, issue) claim and is currently in
       // sessions.create. The pending row holds a placeholder session_id;
-      // resuming it would 404. Drop this delivery — the winner will deliver
-      // its own message. Stale pending rows (>60s, winner crashed) fall
-      // through to reassignIfInactive recovery below.
+      // resuming it would 404. Report it undelivered so the drain retries.
+      // Stale pending rows (>60s, winner crashed) are taken over by
+      // claimPending below.
       const PENDING_FRESH_MS = 60_000;
       const existing = await this.container.linearIssueSessions.getByIssue(
         publication.id,
@@ -961,11 +969,8 @@ export class LinearProvider implements IntegrationProvider {
         nowMs: this.container.clock.nowMs(),
       });
       if (!claimed) {
-        // A row already exists. Either we lost the race to a sibling
-        // (status='pending' fresh) or there's a stale/terminal row. Try
-        // stale-takeover; if that also fails, drop.
-        // Note: we don't try to reassign with a real session id here because
-        // we haven't created one yet. Just drop and let the next event retry.
+        // We lost the race to a sibling (status='pending' fresh), or the
+        // issue's active session refused the event above.
         return null;
       }
 
@@ -1422,18 +1427,19 @@ export class LinearProvider implements IntegrationProvider {
           continue;
         }
         const event = JSON.parse(row.payload) as NormalizedWebhookEvent;
-        const sessionId = await this.dispatchEvent(publication, event);
+        const sessionId = await this.dispatchEvent(publication, event, row.deliveryId);
+        if (sessionId === null) {
+          // Nothing was delivered: the issue's session is still being opened
+          // elsewhere, or cannot be reached. Leave the row for a later tick,
+          // for a bounded time so it cannot hold up the queue forever.
+          if (nowMs - row.receivedAt < UNDELIVERED_RETRY_MS) continue;
+          throw new Error("the issue's session could not take this event");
+        }
         // Linear stays the source of truth for issue state. Mark the row
         // processed with the spawned session id; 7-day retention sweep GCs
         // it later. Keeping it lets ops grep linear_events by delivery_id
-        // for "what happened to this webhook" debugging. sessionId is null
-        // when the dispatcher dropped the event (e.g. lost the two-phase
-        // claim race to a sibling); record empty string in that case.
-        await this.container.webhookEvents.markProcessed(
-          row.deliveryId,
-          sessionId ?? "",
-          nowMs,
-        );
+        // for "what happened to this webhook" debugging.
+        await this.container.webhookEvents.markProcessed(row.deliveryId, sessionId, nowMs);
         succeeded++;
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);

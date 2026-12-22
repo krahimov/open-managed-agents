@@ -144,6 +144,9 @@ export interface CreateSessionInput {
 }
 
 export interface SessionEventInput {
+  /** Set when the same event may be dispatched twice: a session keeps only
+   *  one event per id. */
+  id?: string;
   type: string;
   content: ReadonlyArray<{ type: string; text?: string; [k: string]: unknown }>;
   metadata?: Record<string, unknown>;

@@ -68,10 +68,11 @@ export interface LinearIssueSessionRepo {
   }): Promise<boolean>;
 
   /**
-   * Two-phase webhook claim — phase 1. INSERT OR IGNORE writes
-   * status='pending' with empty placeholder session_id. Concurrent
-   * webhooks see the pending row and short-circuit upstream. Returns
-   * true when this caller wrote the row (won the claim).
+   * Two-phase webhook claim — phase 1. Writes status='pending' with empty
+   * placeholder session_id, over nothing or over a claim nobody will finish
+   * (failed, or pending for more than 60s). Concurrent webhooks see the
+   * pending row and short-circuit upstream. Returns true when this caller
+   * wrote the row (won the claim).
    */
   claimPending(args: {
     tenantId: string;

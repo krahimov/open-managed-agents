@@ -4185,9 +4185,7 @@ const httpServer = serve({ fetch: app.fetch, port, hostname: host }, (info) => {
 desktopGateway.attach(httpServer as import("node:http").Server);
 
 // Cron — eval-tick + memory retention sweep + (when integrations schema is
-// applied) webhook-events retention. Linear dispatch is left un-wired here
-// because main-node doesn't construct a LinearProvider; pass `linearSweeper`
-// when an in-process gateway lands.
+// applied) webhook-events retention and Linear dispatch.
 const ambientDispatcher = new NodeAmbientDispatcher({
   resolveEnvironment: async (tenantId, environmentId) => {
     const environment = await environmentsService.get({ tenantId, environmentId });
@@ -4257,6 +4255,9 @@ const scheduler = buildNodeScheduler({
   integrationsSql: platformRootSecret ? sql : null,
   wakeups: { pump: () => sessionWakeups.pump() },
   sandboxSweeper,
+  linearSweeper: installBridge
+    ? async () => buildNodeProvidersForRequest(installBridge!, gatewayOrigin).linear
+    : null,
 });
 await scheduler.start();
 logger.info({ op: "main-node.scheduler.started" }, "scheduler started");
