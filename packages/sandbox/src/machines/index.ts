@@ -31,6 +31,7 @@ export {
   MachineConfigMismatchError,
   AgentDeletedError,
   isAgentMachineError,
+  attachmentKey,
   newAgentMachineRow,
   normalizeExpectedStates,
   InMemoryAgentMachineStore,

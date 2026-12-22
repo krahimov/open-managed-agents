@@ -118,7 +118,7 @@ export class AgentMachineManager {
       // Background work is checked against Daytona below; stale host
       // counters must not prevent an already completed machine from stopping.
       const busy = live.filter((a) => a.turnActive || a.viewers > 0);
-      if (busy.length) throw new MachineBusyError("agent machine has active work or viewers", { sessions: busy.map((a) => a.sessionId) });
+      if (busy.length) throw new MachineBusyError("agent machine has active work or viewers", { sessions: [...new Set(busy.map((a) => a.sessionId))] });
       await this.options.store.update(row.id, { state: "stopping", desiredState: "stopped" }, this.now());
       try {
         const box = row.providerRef
@@ -358,7 +358,8 @@ export class AgentMachineManager {
 
   async detach(provider: AgentBoxProvider): Promise<void> {
     this.providers.delete(provider);
-    await this.options.store.detach(provider.input.sessionId);
+    // Only this worker's attachment: another host may be running the session.
+    await this.options.store.detach(provider.input.sessionId, this.workerId);
   }
 
   tick(): Promise<void> {
