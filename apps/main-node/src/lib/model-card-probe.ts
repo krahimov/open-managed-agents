@@ -11,6 +11,8 @@
  * otherwise. Bounded to 6s; failures NEVER roll back the card (already
  * persisted) — the purpose is upfront feedback, not gating.
  */
+import { modelProbeUrl } from "@open-managed-agents/shared";
+
 const OUTPUT_LIMIT_RE = /max_tokens or model output limit|max_completion_tokens|output limit was reached/i;
 
 export async function probeModelCard(opts: {
@@ -25,9 +27,7 @@ export async function probeModelCard(opts: {
   const isOai = /^(oai|openai|oai-compatible)$/.test(provider);
   if (!isAnt && !isOai) return { ok: null, reason: "unsupported_provider" };
 
-  const url = isAnt
-    ? `${opts.baseUrl ?? "https://api.anthropic.com"}/v1/messages`
-    : `${opts.baseUrl ?? "https://api.openai.com"}/v1/chat/completions`;
+  const url = modelProbeUrl(isAnt ? "anthropic" : "openai", opts.baseUrl);
   const headers: Record<string, string> = {
     "content-type": "application/json",
     ...(opts.customHeaders ?? {}),

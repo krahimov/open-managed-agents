@@ -3,6 +3,7 @@ import { buildTelegramConnectRoutes } from "./lib/telegram-connect-routes.js";
 import { TelegramOnboarding } from "./lib/telegram-onboarding.js";
 import { ChannelKeyLinks, KEY_PAGE_PATH } from "./lib/channel-key-links.js";
 import { DesktopGateway } from "./lib/desktop-gateway.js";
+import { hasRunningSession } from "./lib/running-sessions.js";
 /**
  * apps/main-node — self-host Node entry for the Open Managed Agents API.
  *
@@ -2312,6 +2313,8 @@ v1.route("/agents", buildAgentRoutes({
   // Deleting an agent deletes its cloud computer; archiving stops and keeps it.
   onAgentDeleted: agentComputerCleanup.onAgentDeleted,
   onAgentArchived: agentComputerCleanup.onAgentArchived,
+  hasActiveSessionsByAgent: (tenantId, agentId) => hasRunningSession(sql, tenantId, { agentId }),
+  hasActiveEvalsByAgent: (tenantId, agentId) => evalsService.hasActiveByAgent({ tenantId, agentId }),
   sessionsApp: () => sessionRoutesApp,
   validateModel: validateNodeModel,
   // Auth-enabled deployments must not accept client-supplied approved_by on
@@ -2337,6 +2340,7 @@ const sessionRouter = new NodeSessionRouter({
   registry: sessionRegistry,
   newEventLog,
   workQueue: sessionWorkQueue,
+  recordedUsage: (sessionId) => usageTracker.sessionTotals(sessionId),
 });
 
 const channelMembership = async (userId: string, tenantId: string) =>
@@ -3885,12 +3889,28 @@ v1.get("/files", async (c) => {
   let requested = limitParam ? parseInt(limitParam, 10) : 100;
   if (isNaN(requested) || requested < 1) requested = 100;
   if (requested > 1000) requested = 1000;
-  const rows = await filesService.list({
-    tenantId: t,
-    sessionId: scopeId,
-    limit: requested,
-  });
-  return c.json({ data: rows.map(toFileRecord), has_more: false });
+  try {
+    const page = await filesService.listPage({
+      tenantId: t,
+      sessionId: scopeId,
+      beforeId: c.req.query("before_id") || undefined,
+      afterId: c.req.query("after_id") || undefined,
+      order: c.req.query("order") === "asc" ? "asc" : "desc",
+      limit: requested,
+    });
+    const data = page.items.map(toFileRecord);
+    return c.json({
+      data,
+      has_more: page.hasMore,
+      first_id: data[0]?.id,
+      last_id: data[data.length - 1]?.id,
+    });
+  } catch (err) {
+    if ((err as { code?: string }).code === "file_cursor_not_found") {
+      return c.json({ error: (err as Error).message }, 400);
+    }
+    throw err;
+  }
 });
 v1.get("/files/:id/content", async (c) => {
   const id = c.req.param("id");
@@ -4628,11 +4648,22 @@ function mountNodeEnvironmentRoutes(v1App: NodeV1App): void {
   });
 
   v1App.delete("/environments/:id", async (c) => {
+    const tenantId = c.get("tenant_id");
+    const environmentId = c.req.param("id");
+    if (await hasRunningSession(sql, tenantId, { environmentId })) {
+      return c.json(
+        { error: "Cannot delete environment while a session in it is running. Stop or archive the session first." },
+        409,
+      );
+    }
+    if (await evalsService.hasActiveByEnvironment({ tenantId, environmentId })) {
+      return c.json(
+        { error: "Cannot delete environment with active eval runs. Wait for them to finish first." },
+        409,
+      );
+    }
     try {
-      await environmentsService.delete({
-        tenantId: c.get("tenant_id"),
-        environmentId: c.req.param("id"),
-      });
+      await environmentsService.delete({ tenantId, environmentId });
       return c.json({ deleted: true });
     } catch (err) {
       if (err instanceof EnvironmentNotFoundError) {

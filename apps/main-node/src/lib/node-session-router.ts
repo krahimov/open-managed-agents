@@ -18,6 +18,7 @@ import {
   type SessionRecord,
   type EnvironmentConfig,
 } from "@open-managed-agents/shared";
+import { outcomeVerdictsFromEvents } from "@open-managed-agents/session-runtime";
 import { isSpecEvent } from "@open-managed-agents/api-types";
 import { getLogger } from "@open-managed-agents/observability";
 
@@ -44,6 +45,8 @@ interface NodeSessionRouterDeps {
   registry: SessionRegistry;
   newEventLog: (sessionId: string) => SqlEventLog;
   workQueue?: NodeSessionWorkQueue;
+  /** Tokens the usage ledger holds for a session, null when it has none. */
+  recordedUsage?: (sessionId: string) => Promise<{ input_tokens: number; output_tokens: number } | null>;
 }
 
 /** Events that queue a turn instead of landing in the log on arrival. */
@@ -463,9 +466,8 @@ export class NodeSessionRouter implements SessionRouter {
   }
 
   async getFullStatus(sessionId: string): Promise<SessionFullStatus | null> {
-    // Aggregate from session_events: usage from agent.message_stream_end,
-    // status from sessions.status. Cheap fallback — Node has no DO-side
-    // live state to consult.
+    // Node has no DO-side live state: status comes from the row, usage and
+    // verdicts from the event log.
     const sess = await this.deps.sql
       .prepare(`SELECT status FROM sessions WHERE id = ?`)
       .bind(sessionId)
@@ -475,17 +477,24 @@ export class NodeSessionRouter implements SessionRouter {
     const events = await log.getEventsAsync();
     let input = 0;
     let output = 0;
+    let spans = 0;
     for (const ev of events) {
-      const u = (ev as { usage?: { input_tokens?: number; output_tokens?: number } })
-        .usage;
-      if (u) {
-        input += u.input_tokens ?? 0;
-        output += u.output_tokens ?? 0;
-      }
+      if (ev.type !== "span.model_request_end" && ev.type !== "span.compaction_summarize_end") continue;
+      const u = (ev as { model_usage?: { input_tokens?: number; output_tokens?: number } }).model_usage;
+      if (!u) continue;
+      spans++;
+      input += u.input_tokens ?? 0;
+      output += u.output_tokens ?? 0;
     }
+    // The SDK harnesses emit no model spans; their tokens are only in the
+    // usage ledger.
+    const usage = spans > 0
+      ? { input_tokens: input, output_tokens: output }
+      : (await this.deps.recordedUsage?.(sessionId)) ?? { input_tokens: 0, output_tokens: 0 };
     return {
       status: sess.status,
-      usage: { input_tokens: input, output_tokens: output },
+      usage,
+      outcome_evaluations: outcomeVerdictsFromEvents(events) as SessionFullStatus["outcome_evaluations"],
     };
   }
 

@@ -2,7 +2,7 @@ import { Hono } from "hono";
 import type { Env } from "@open-managed-agents/shared";
 import { sessionOutputsPrefix } from "@open-managed-agents/shared";
 import { handleFileUpload, resolveUploadMaxBytes } from "@open-managed-agents/http-routes";
-import { toFileRecord, FileNotFoundError } from "@open-managed-agents/files-store";
+import { toFileRecord, FileCursorNotFoundError, FileNotFoundError } from "@open-managed-agents/files-store";
 import type { Services } from "@open-managed-agents/services";
 import { checkUploadFreq, checkUploadSize } from "../quotas";
 
@@ -131,27 +131,30 @@ app.get("/", async (c) => {
   const t = c.get("tenant_id");
   const scopeId = c.req.query("scope_id");
   const limitParam = c.req.query("limit");
-  const beforeId = c.req.query("before_id"); // returns files with id < before_id
-  const afterId = c.req.query("after_id");   // returns files with id > after_id
+  const beforeId = c.req.query("before_id"); // files older than before_id
+  const afterId = c.req.query("after_id");   // files newer than after_id
   const order = c.req.query("order") === "asc" ? "asc" : "desc";
 
   let requested = limitParam ? parseInt(limitParam, 10) : 100;
   if (isNaN(requested) || requested < 1) requested = 100;
   if (requested > 1000) requested = 1000;
 
-  // Ask for one extra row so we can derive `has_more` without a count query.
-  const rows = await c.var.services.files.list({
-    tenantId: t,
-    sessionId: scopeId,
-    beforeId,
-    afterId,
-    order,
-    limit: requested + 1,
-  });
-
-  const slice = rows.slice(0, requested);
-  const data: ApiFileRecord[] = slice.map(toFileRecord) as ApiFileRecord[];
-  let hasMore = rows.length > requested;
+  let page;
+  try {
+    page = await c.var.services.files.listPage({
+      tenantId: t,
+      sessionId: scopeId,
+      beforeId,
+      afterId,
+      order,
+      limit: requested,
+    });
+  } catch (err) {
+    if (err instanceof FileCursorNotFoundError) return c.json({ error: err.message }, 400);
+    throw err;
+  }
+  const data: ApiFileRecord[] = page.items.map(toFileRecord) as ApiFileRecord[];
+  let hasMore = page.hasMore;
 
   // When the caller scopes to a session, also list the R2 session-outputs
   // prefix and fold those in as synthesized rows. Pagination here is

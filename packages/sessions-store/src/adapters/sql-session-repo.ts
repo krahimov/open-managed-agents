@@ -1,6 +1,7 @@
-import { and, asc, desc, eq, inArray, isNull, like, lt, or, sql } from "drizzle-orm";
+import { and, asc, desc, eq, inArray, isNull, lt, or, sql } from "drizzle-orm";
 import {
   asBuilder,
+  containsText,
   atomicWrite,
   getAll,
   getOne,
@@ -19,7 +20,7 @@ import type {
   SessionResource,
   SessionStatus,
 } from "@open-managed-agents/shared";
-import { escapeLikePattern, fetchN, trimPage } from "@open-managed-agents/shared";
+import { fetchN, trimPage } from "@open-managed-agents/shared";
 import { SessionNotFoundError } from "../errors";
 import type {
   NewSessionInput,
@@ -131,11 +132,7 @@ export class SqlSessionRepo implements SessionRepo {
     if (!opts.includeArchived) conds.push(isNull(sessions.archived_at));
     if (opts.status) conds.push(eq(sessions.status, opts.status));
     if (opts.q) {
-      // title is a regular TEXT column, no json_extract needed. SQLite LIKE
-      // is ASCII-case-insensitive; ESCAPE '\' keeps any user-supplied %/_
-      // literal (see escapeLikePattern).
-      const pattern = `%${escapeLikePattern(opts.q)}%`;
-      conds.push(like(sessions.title, pattern));
+      conds.push(containsText(sessions.title, opts.q));
     }
     if (opts.after) {
       const c = opts.after;

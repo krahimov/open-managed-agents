@@ -36,6 +36,20 @@ export interface DerivedOutcome {
   }>;
 }
 
+/** Every terminal verdict in the log, oldest first: what the session detail
+ *  reports as `outcome_evaluations`. */
+export function outcomeVerdictsFromEvents(events: SessionEvent[]): DerivedOutcome["evaluations"] {
+  const verdicts: DerivedOutcome["evaluations"] = [];
+  for (const e of events) {
+    if (e.type !== "span.outcome_evaluation_end") continue;
+    const end = e as unknown as DerivedOutcome["evaluations"][number];
+    if (!TERMINAL.has(end.result)) continue;
+    const { outcome_id, result, iteration, explanation, feedback, usage, processed_at } = end;
+    verdicts.push({ outcome_id, result, iteration, explanation, feedback, usage, processed_at });
+  }
+  return verdicts;
+}
+
 /** Active (non-terminal) outcome, or null when none is pending. */
 export function activeOutcomeFromEvents(events: SessionEvent[]): DerivedOutcome | null {
   let def: Record<string, unknown> | null = null;

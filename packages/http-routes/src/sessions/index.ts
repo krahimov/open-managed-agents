@@ -431,6 +431,8 @@ export function buildSessionRoutes(deps: SessionRoutesDeps) {
       environment?: string | { id: string };
       title?: string;
       vault_ids?: string[];
+      /** false = attach only `vault_ids`, not the agent's default vaults. */
+      include_default_vaults?: boolean;
       metadata?: Record<string, unknown>;
       resources?: Array<{
         type: "file" | "memory_store" | "github_repository" | "github_repo" | "env" | "env_secret";
@@ -452,6 +454,8 @@ export function buildSessionRoutes(deps: SessionRoutesDeps) {
     const wrappedEnv =
       typeof body.environment === "string" ? body.environment : body.environment?.id;
     if (!agentId) return c.json({ error: "agent is required" }, 400);
+    const fieldError = invalidCreateField(body);
+    if (fieldError) return c.json({ error: fieldError }, 400);
     const overrideError = invalidSessionModelOverride(body.metadata);
     if (overrideError) return c.json({ error: overrideError }, 400);
 
@@ -544,10 +548,22 @@ export function buildSessionRoutes(deps: SessionRoutesDeps) {
     if (!agentIsLocalRuntime && !envSnap) {
       return c.json({ error: "Environment not found" }, 404);
     }
+    // The agent's default vaults are added to `vault_ids` unless the caller
+    // opts out, which is how the console starts a session with one unchecked.
     const vaultIds = uniqueStrings([
-      ...defaultVaultIdsFromAgent(agentRow),
+      ...(body.include_default_vaults === false ? [] : defaultVaultIdsFromAgent(agentRow)),
       ...(body.vault_ids ?? []),
     ]);
+
+    // Refuse unknown files before anything is created: a session that quietly
+    // starts without its input produces confident, wrong work.
+    if (services.files) {
+      for (const res of body.resources ?? []) {
+        if (res.type !== "file" || !res.file_id) continue;
+        const file = await services.files.get({ tenantId: t, fileId: res.file_id });
+        if (!file) return c.json({ error: `File not found: ${res.file_id}` }, 404);
+      }
+    }
 
     // GitHub fast-path: pre-mint installation tokens for unbound repo refs.
     // Tokens are stored only as per-session resource secrets after the
@@ -718,21 +734,28 @@ export function buildSessionRoutes(deps: SessionRoutesDeps) {
             sessionId,
             sourceFileId: res.file_id,
           });
-          if (cloned) {
-            try {
-              const added = await services.sessions.addResource({
-                tenantId: t,
-                sessionId,
-                resource: {
-                  type: "file",
-                  file_id: cloned.fileId,
-                  mount_path: res.mount_path,
-                } as never,
-              });
-              createdResources.push(added as never);
-            } catch (err) {
-              return mapSessionError(c, err);
-            }
+          if (!cloned) {
+            // The row exists but its bytes are gone. Undo the session rather
+            // than start it without the file.
+            await router.destroy(sessionId).catch(() => undefined);
+            await services.sessions.delete({ tenantId: t, sessionId }).catch(() => undefined);
+            await deps.lifecycle.cascadeDeleteFiles?.({ tenantId: t, sessionId })
+              .catch(() => undefined);
+            return c.json({ error: `File content not found: ${res.file_id}` }, 404);
+          }
+          try {
+            const added = await services.sessions.addResource({
+              tenantId: t,
+              sessionId,
+              resource: {
+                type: "file",
+                file_id: cloned.fileId,
+                mount_path: res.mount_path,
+              } as never,
+            });
+            createdResources.push(added as never);
+          } catch (err) {
+            return mapSessionError(c, err);
           }
         }
       }
@@ -813,6 +836,10 @@ export function buildSessionRoutes(deps: SessionRoutesDeps) {
       response.usage = live.usage;
       if (live.outcome_evaluations) response.outcome_evaluations = live.outcome_evaluations;
       if (live.resources) response.resources = live.resources;
+    }
+    if (!live?.resources) {
+      const rows = await services.sessions.listResources({ tenantId: c.var.tenant_id, sessionId: id });
+      response.resources = rows.map((r) => r.resource);
     }
     return c.json(response);
   });
@@ -902,6 +929,7 @@ export function buildSessionRoutes(deps: SessionRoutesDeps) {
       return c.json({ error: "events array is required" }, 400);
     }
     for (const ev of body.events) {
+      if (!isPlainObject(ev)) return c.json({ error: "each event must be an object" }, 400);
       if (!ALLOWED_EVENT_TYPES.has(ev.type)) {
         return c.json({ error: `Unsupported event type: ${ev.type}` }, 400);
       }
@@ -1600,6 +1628,31 @@ async function openSse(
       "x-accel-buffering": "no",
     },
   });
+}
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+/** Shape check for the fields POST /v1/sessions iterates or stores. */
+function invalidCreateField(body: {
+  title?: unknown;
+  vault_ids?: unknown;
+  metadata?: unknown;
+  resources?: unknown;
+}): string | null {
+  if (body.title != null && typeof body.title !== "string") return "title must be a string";
+  if (
+    body.vault_ids != null &&
+    !(Array.isArray(body.vault_ids) && body.vault_ids.every((v) => typeof v === "string"))
+  ) {
+    return "vault_ids must be an array of strings";
+  }
+  if (body.metadata != null && !isPlainObject(body.metadata)) return "metadata must be an object";
+  if (body.resources != null && !(Array.isArray(body.resources) && body.resources.every(isPlainObject))) {
+    return "resources must be an array of objects";
+  }
+  return null;
 }
 
 function isExpectedStreamCloseError(err: unknown): boolean {

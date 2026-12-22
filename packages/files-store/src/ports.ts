@@ -31,9 +31,11 @@ export interface FileListOptions {
    * When undefined, returns ALL files for the tenant (both scopes).
    */
   sessionId?: string;
-  /** Cursor: return files with id < beforeId (lexicographic). */
+  /** Cursor: only files older than this one. Ids are random, so age is
+   *  (created_at, id), never a comparison of ids alone. Unknown id → throws
+   *  FileCursorNotFoundError. */
   beforeId?: string;
-  /** Cursor: return files with id > afterId (lexicographic). */
+  /** Cursor: only files newer than this one. */
   afterId?: string;
   /** Sort by created_at — desc matches the GET list default (files.ts:99). */
   order: "asc" | "desc";

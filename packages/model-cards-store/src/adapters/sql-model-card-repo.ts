@@ -1,6 +1,7 @@
-import { and, asc, desc, eq, gte, isNull, like, lt, ne, or, sql } from "drizzle-orm";
+import { and, asc, desc, eq, gte, isNull, lt, ne, or, sql } from "drizzle-orm";
 import {
   asBuilder,
+  containsText,
   atomicWrite,
   getAll,
   getOne,
@@ -10,7 +11,6 @@ import {
 } from "@open-managed-agents/db-schema";
 import { model_cards } from "@open-managed-agents/db-schema/cf-auth";
 import {
-  escapeLikePattern,
   fetchN,
   trimPage,
   type PageCursor,
@@ -120,11 +120,10 @@ export class SqlModelCardRepo implements ModelCardRepo {
       // Match either the user-facing handle (model_id) OR the wire-level
       // model string — users sometimes search for the underlying provider
       // name (e.g. "claude-sonnet") rather than their own handle.
-      const pattern = `%${escapeLikePattern(opts.q)}%`;
       conds.push(
         or(
-          like(model_cards.model_id, pattern),
-          like(model_cards.model, pattern),
+          containsText(model_cards.model_id, opts.q),
+          containsText(model_cards.model, opts.q),
         )!,
       );
     }

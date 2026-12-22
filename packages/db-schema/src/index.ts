@@ -29,3 +29,4 @@ export * as nodePg from "./node-pg";
 // awaitable chains). Adapters import `OmaDb` and `getOne`/`getAll`/`runOnce`
 // from here and depend on no concrete driver.
 export * from "./_shared/oma-db";
+export * from "./_shared/text-search";

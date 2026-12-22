@@ -31,6 +31,7 @@ import {
 import {
   AgentNotFoundError,
   AgentVersionMismatchError,
+  AgentVersionSnapshotConflictError,
   AmbientRuleNotFoundError,
 } from "@open-managed-agents/agents-store";
 import type { RouteServicesArg } from "../types";
@@ -840,7 +841,7 @@ export function buildAgentRoutes(deps: AgentRoutesDeps) {
       });
       return c.json(toApiAgent(row));
     } catch (err) {
-      if (err instanceof AgentVersionMismatchError) {
+      if (err instanceof AgentVersionMismatchError || err instanceof AgentVersionSnapshotConflictError) {
         return c.json(
           { error: "Version mismatch. Agent has been updated since you last read it." },
           409,
