@@ -28,7 +28,7 @@
 // events / stream behavior stays byte-identical with the private API.
 
 import { Hono, type Context } from "hono";
-import type { KvStore } from "@open-managed-agents/kv-store";
+import { listAll, type KvStore } from "@open-managed-agents/kv-store";
 import { resolveServices, type RouteServicesArg } from "../types";
 import { apiKeyMintForbidden } from "../api-keys";
 
@@ -81,22 +81,26 @@ export interface DeploymentStorage {
 
 const REC = (id: string) => `deploy:rec:${id}`;
 const KEY = (hash: string) => `deploy:key:${hash}`;
-const IDX = (tenantId: string) => `deploy:idx:${tenantId}`;
+/** Listing index: one key per deployment, so concurrent creates and deletes
+ *  cannot overwrite each other. A deployment missing from the list would
+ *  keep a working public key that nobody can see or revoke. */
+const IDX_ENTRY = (tenantId: string, id: string) => `deploy:idx:${tenantId}:${id}`;
+/** The older index: one JSON array per tenant. Still read, and pruned on delete. */
+const LEGACY_IDX = (tenantId: string) => `deploy:idx:${tenantId}`;
 const SESS = (sessionId: string) => `deploy:sess:${sessionId}`;
 
 /** KV-backed storage — works on CF (CONFIG_KV) and Node (SqlKvStore). */
 export function kvDeploymentStorage(kv: KvStore): DeploymentStorage {
-  async function readIndex(tenantId: string): Promise<string[]> {
-    const raw = await kv.get(IDX(tenantId));
+  async function readLegacyIndex(tenantId: string): Promise<string[]> {
+    const raw = await kv.get(LEGACY_IDX(tenantId));
     return raw ? (JSON.parse(raw) as string[]) : [];
   }
   return {
     async insert(record) {
       await kv.put(REC(record.id), JSON.stringify(record));
+      // Listed before its key works: never a live key without a list entry.
+      await kv.put(IDX_ENTRY(record.tenant_id, record.id), record.id);
       await kv.put(KEY(record.key_hash), record.id);
-      const idx = await readIndex(record.tenant_id);
-      if (!idx.includes(record.id)) idx.push(record.id);
-      await kv.put(IDX(record.tenant_id), JSON.stringify(idx));
     },
     async get(tenantId, id) {
       const raw = await kv.get(REC(id));
@@ -105,13 +109,17 @@ export function kvDeploymentStorage(kv: KvStore): DeploymentStorage {
       return rec.tenant_id === tenantId ? rec : null;
     },
     async listByTenant(tenantId) {
-      const idx = await readIndex(tenantId);
+      const prefix = IDX_ENTRY(tenantId, "");
+      const entries = (await listAll(kv, prefix))
+        .filter((k) => k.name.startsWith(prefix))
+        .map((k) => k.name.slice(prefix.length));
+      const ids = new Set([...(await readLegacyIndex(tenantId)), ...entries]);
       const out: DeploymentRecord[] = [];
-      for (const id of idx) {
+      for (const id of ids) {
         const raw = await kv.get(REC(id));
         if (raw) out.push(JSON.parse(raw) as DeploymentRecord);
       }
-      return out;
+      return out.sort((a, b) => a.created_at.localeCompare(b.created_at));
     },
     async findByKeyHash(hash) {
       const id = await kv.get(KEY(hash));
@@ -131,10 +139,14 @@ export function kvDeploymentStorage(kv: KvStore): DeploymentStorage {
       if (!raw) return false;
       const rec = JSON.parse(raw) as DeploymentRecord;
       if (rec.tenant_id !== tenantId) return false;
-      await kv.delete(REC(id));
+      // The key first: if a later step fails, access is already gone.
       await kv.delete(KEY(rec.key_hash));
-      const idx = await readIndex(tenantId);
-      await kv.put(IDX(tenantId), JSON.stringify(idx.filter((x) => x !== id)));
+      await kv.delete(REC(id));
+      await kv.delete(IDX_ENTRY(tenantId, id));
+      const legacy = await readLegacyIndex(tenantId);
+      if (legacy.includes(id)) {
+        await kv.put(LEGACY_IDX(tenantId), JSON.stringify(legacy.filter((x) => x !== id)));
+      }
       return true;
     },
     async bindSession(sessionId, deploymentId) {

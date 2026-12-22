@@ -29,6 +29,7 @@ import { serve } from "@hono/node-server";
 import { mountConsoleUi } from "./lib/console-static";
 import { Hono } from "hono";
 import { bodyLimit } from "hono/body-limit";
+import { HTTPException } from "hono/http-exception";
 import {
   createNodeLogger,
 } from "@open-managed-agents/observability/logger/node";
@@ -139,6 +140,7 @@ import {
   routerCarryOver,
   ComposioRouterRefresher,
   buildSessionRoutes,
+  jsonObjectBodies,
   buildDeploymentRoutes,
   buildPublicGatewayRoutes,
   buildMemoryRoutes,
@@ -1926,6 +1928,7 @@ const v1 = new Hono<{
   Variables: { tenant_id: string; user_id?: string };
 }>();
 v1.use("*", authMw);
+v1.use("*", jsonObjectBodies);
 v1.use("*", async (c, next) => {
   await ensureTenantDefaults(c.var.tenant_id);
   await next();
@@ -4143,8 +4146,11 @@ if (consoleDir) {
 
 app.notFound((c) => c.json({ error: "not found" }, 404));
 app.onError((err, c) => {
+  if (err instanceof HTTPException) return err.getResponse();
   logger.error({ err, op: "main-node.unhandled" }, "unhandled error");
-  return c.json({ error: "internal_error", message: err.message }, 500);
+  // A database error's message carries the SQL and its parameters.
+  const message = err.message.startsWith("Failed query:") ? "Database error" : err.message;
+  return c.json({ error: "internal_error", message }, 500);
 });
 
 // ─── Listen ──────────────────────────────────────────────────────────────

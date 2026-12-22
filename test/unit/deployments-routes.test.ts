@@ -461,3 +461,47 @@ describe("deployments — public gateway", () => {
     );
   });
 });
+
+describe("deployment index", () => {
+  const manage = (kv: InMemoryKvStore) => {
+    const app = new Hono<{ Variables: { tenant_id: string } }>();
+    app.use("*", async (c, next) => {
+      c.set("tenant_id", c.req.header("x-tenant") ?? TENANT);
+      await next();
+    });
+    app.route("/", buildDeploymentRoutes({
+      services: { kv, agents: { get: async () => ({ id: "agent_1", name: "A" }) } } as never,
+    }) as never);
+    return app;
+  };
+  const create = (app: ReturnType<typeof manage>, name: string, tenant = TENANT) =>
+    app.request("/", { method: "POST", headers: { "content-type": "application/json", "x-tenant": tenant }, body: JSON.stringify({ name, agent_id: "agent_1" }) });
+  const names = async (app: ReturnType<typeof manage>, tenant = TENANT) =>
+    ((await (await app.request("/", { headers: { "x-tenant": tenant } })).json()) as { data: Array<{ name: string }> }).data.map((d) => d.name).sort();
+
+  it("lists every deployment created at the same moment", async () => {
+    const app = manage(new InMemoryKvStore());
+    await Promise.all(["a", "b", "c", "d"].map((n) => create(app, n)));
+    expect(await names(app)).toEqual(["a", "b", "c", "d"]);
+  });
+
+  it("keeps tenants apart when one id is a prefix or a LIKE pattern of the other", async () => {
+    const app = manage(new InMemoryKvStore());
+    await create(app, "mine", "tn_1");
+    await create(app, "other", "tn_1:x");
+    await create(app, "another", "tnA1");
+    expect(await names(app, "tn_1")).toEqual(["mine"]);
+  });
+
+  it("still lists and deletes deployments from the older per-tenant index", async () => {
+    const kv = new InMemoryKvStore();
+    const app = manage(kv);
+    const { id } = (await (await create(app, "old")).json()) as { id: string };
+    await kv.delete(`deploy:idx:${TENANT}:${id}`);
+    await kv.put(`deploy:idx:${TENANT}`, JSON.stringify([id]));
+    expect(await names(app)).toEqual(["old"]);
+    expect((await app.request(`/${id}`, { method: "DELETE" })).status).toBe(200);
+    expect(await names(app)).toEqual([]);
+    expect(await kv.get(`deploy:idx:${TENANT}`)).toBe("[]");
+  });
+});

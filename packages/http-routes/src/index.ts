@@ -129,3 +129,5 @@ export type {
   WebhookHandlers,
   RateLimitHooks,
 } from "./integrations/gateway";
+
+export { jsonObjectBodies } from "./json-body";
