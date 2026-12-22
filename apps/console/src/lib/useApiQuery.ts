@@ -7,7 +7,7 @@ import {
   type UseMutationOptions,
   type UseQueryOptions,
 } from "@tanstack/react-query";
-import { useCallback, useMemo, useRef } from "react";
+import { useCallback, useEffect, useMemo, useRef } from "react";
 import { ApiError, useApi } from "./api";
 import { reportReadFailure } from "./read-failures";
 
@@ -284,11 +284,31 @@ export function useInfiniteApiQuery<T>(
   }, [query.data]);
 
   const lostCursor = useRef<unknown>(undefined);
+  const failures = useRef(0);
+  const retryTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  useEffect(() => () => {
+    if (retryTimer.current) clearTimeout(retryTimer.current);
+    retryTimer.current = null;
+  }, [endpoint, paramsKey]);
+  const latestLoadMore = useRef(() => {});
   const loadMore = useCallback(() => {
     if (!query.hasNextPage || query.isFetchingNextPage) return;
+    // The end of a list asks again as soon as a request is over. After a
+    // failure it has to wait, or a server in trouble is asked without pause.
+    const wait = query.isFetchNextPageError
+      ? query.errorUpdatedAt + Math.min(60_000, 5_000 * 2 ** Math.max(0, failures.current - 1)) - Date.now()
+      : 0;
+    if (wait > 0) {
+      retryTimer.current ??= setTimeout(() => {
+        retryTimer.current = null;
+        latestLoadMore.current();
+      }, wait);
+      return;
+    }
     const pages = query.data?.pages ?? [];
     const cursor = getNextCursor(pages[pages.length - 1]);
     void query.fetchNextPage().then((after) => {
+      failures.current = after.isFetchNextPageError ? failures.current + 1 : 0;
       // The row the cursor names was deleted meanwhile. The rows on screen
       // are out of date, so read them again; that gives a cursor that works.
       // Once per cursor: a server that refuses every cursor is not asked forever.
@@ -297,6 +317,9 @@ export function useInfiniteApiQuery<T>(
       void query.refetch();
     });
   }, [query, getNextCursor]);
+  useEffect(() => {
+    latestLoadMore.current = loadMore;
+  }, [loadMore]);
 
   const refresh = useCallback(() => {
     void query.refetch();

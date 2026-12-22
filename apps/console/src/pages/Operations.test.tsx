@@ -68,6 +68,28 @@ describe("Workspace operations", () => {
     expect(screen.queryByRole("tablist")).not.toBeInTheDocument();
   });
 
+  it("does not call Operations missing when the server could not be asked", async () => {
+    let up = false;
+    respond(async (path: string) => {
+      if (path === "/v1/workspace/access") return { authorization: { role: "operator", kind: "session" } };
+      if (path === "/v1/operations") return report;
+      return { data: [] };
+    });
+    const answers = () => (up ? HttpResponse.json({ features: SERVER_FEATURE_KEYS }) : new HttpResponse("down", { status: 503 }));
+    server.use(http.get("*/v1/server_features", answers));
+    const rest = api.getMockImplementation()!;
+    api.mockImplementation(async (path: string, init?: RequestInit) => {
+      if (path === "/v1/server_features" && !up) throw new ApiError({ status: 503, code: "unavailable", message: "down" });
+      return rest(path, init);
+    });
+    show(<Operations />);
+    expect(await screen.findByRole("alert", undefined, { timeout: 4_000 })).toHaveTextContent("Activity could not be loaded");
+    expect(screen.queryByText("Operations is not available on this server")).not.toBeInTheDocument();
+    up = true;
+    await userEvent.click(screen.getByRole("button", { name: "Try again" }));
+    expect(await screen.findByRole("tablist", undefined, { timeout: 4_000 })).toBeInTheDocument();
+  }, 15_000);
+
   it("on a server without the report, says so and never asks for it", async () => {
     respond(async (path: string) => {
       if (path === "/v1/workspace/access") return { authorization: { role: "owner", kind: "session" }, budgets_supported: false };
